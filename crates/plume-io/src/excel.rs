@@ -173,14 +173,14 @@ impl SpreadsheetCodec for IronCalcCodec {
         match fmt {
             DocumentFormat::Xlsx => {
                 let path_str = path.to_string_lossy();
-                let mut model = ironcalc::import::load_from_xlsx(
+                // IronCalc 导入已遵循工作簿 fullCalcOnLoad 标志并保留 Excel/WPS 缓存公式结果（含 EVALUATE 等扩展函数），不强制全量重算以免冲掉缓存值
+                let model = ironcalc::import::load_from_xlsx(
                     &path_str,
                     self.locale,
                     self.timezone,
                     self.language,
                 )
                 .map_err(|e| PlumeError::Ooxml(format!("IronCalc 读取 XLSX 失败: {e:?}")))?;
-                model.evaluate();
                 Ok(model)
             }
             DocumentFormat::Xls | DocumentFormat::Ods | DocumentFormat::Xlsb => {
@@ -194,7 +194,7 @@ impl SpreadsheetCodec for IronCalcCodec {
     }
 
     fn open_bytes(&self, bytes: &[u8], name: &str) -> PlumeResult<Self::Model> {
-        let mut model = ironcalc::import::load_from_xlsx_bytes(
+        let model = ironcalc::import::load_from_xlsx_bytes(
             bytes,
             name,
             self.locale,
@@ -202,7 +202,6 @@ impl SpreadsheetCodec for IronCalcCodec {
             self.language,
         )
         .map_err(|e| PlumeError::Ooxml(format!("IronCalc 解析 XLSX 字节流失败: {e:?}")))?;
-        model.evaluate();
         Ok(model)
     }
 

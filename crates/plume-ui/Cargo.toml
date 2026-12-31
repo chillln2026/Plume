@@ -11,6 +11,7 @@ plume-io.workspace = true
 plume-sheet.workspace = true
 plume-doc.workspace = true
 gpui.workspace = true
+rustc-hash.workspace = true
 unicode-segmentation.workspace = true
 serde_json.workspace = true
 

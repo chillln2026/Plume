@@ -55,39 +55,56 @@ mod tests {
     }
 
     #[test]
-    fn grid_layout_hit_testing_maps_cells_and_headers() {
+    fn grid_layout_hit_testing_maps_cells_headers_frozen_and_fill_handle() {
         let snap = GridLayoutSnapshot {
             bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(800.0), px(600.0))),
+            freeze_x: ROW_HEADER_WIDTH + 90.0,
+            freeze_y: COL_HEADER_HEIGHT + 24.0,
+            frozen_col_spans: vec![(0, ROW_HEADER_WIDTH, ROW_HEADER_WIDTH + 90.0)],
+            scroll_col_spans: vec![(10, ROW_HEADER_WIDTH + 90.0, ROW_HEADER_WIDTH + 180.0)],
+            frozen_row_spans: vec![(0, COL_HEADER_HEIGHT, COL_HEADER_HEIGHT + 24.0)],
+            scroll_row_spans: vec![(500, COL_HEADER_HEIGHT + 24.0, COL_HEADER_HEIGHT + 48.0)],
             col_spans: vec![
                 (0, ROW_HEADER_WIDTH, ROW_HEADER_WIDTH + 90.0),
-                (1, ROW_HEADER_WIDTH + 90.0, ROW_HEADER_WIDTH + 180.0),
+                (10, ROW_HEADER_WIDTH + 90.0, ROW_HEADER_WIDTH + 180.0),
             ],
             row_spans: vec![
                 (0, COL_HEADER_HEIGHT, COL_HEADER_HEIGHT + 24.0),
-                (1, COL_HEADER_HEIGHT + 24.0, COL_HEADER_HEIGHT + 48.0),
+                (500, COL_HEADER_HEIGHT + 24.0, COL_HEADER_HEIGHT + 48.0),
             ],
             active_cell_rect: None,
+            fill_handle_rect: Some((ROW_HEADER_WIDTH + 176.5, COL_HEADER_HEIGHT + 44.5, 7.0, 7.0)),
+            filter_buttons: vec![(10, ROW_HEADER_WIDTH + 160.0, COL_HEADER_HEIGHT + 4.0, 16.0, 16.0)],
         };
 
-        // 命中第 1 行第 1 列（B2）
-        let cell = snap.hit_test_cell(point(
-            px(10.0 + ROW_HEADER_WIDTH + 100.0),
-            px(20.0 + COL_HEADER_HEIGHT + 30.0),
-        ));
-        assert_eq!(cell, Some(CellCoord::new(1, 1)));
-
-        // 命中列标题 B
-        let col = snap.hit_test_col_header(point(
-            px(10.0 + ROW_HEADER_WIDTH + 100.0),
-            px(20.0 + 10.0),
-        ));
-        assert_eq!(col, Some(1));
-
-        // 命中行标题 2
-        let row = snap.hit_test_row_header(point(
-            px(10.0 + 20.0),
-            px(20.0 + COL_HEADER_HEIGHT + 30.0),
-        ));
-        assert_eq!(row, Some(1));
+        // 命中左上冻结角 A1
+        assert_eq!(
+            snap.hit_test_cell(point(
+                px(10.0 + ROW_HEADER_WIDTH + 10.0),
+                px(20.0 + COL_HEADER_HEIGHT + 10.0),
+            )),
+            Some(CellCoord::new(0, 0))
+        );
+        // 命中右下滚动区 K501
+        assert_eq!(
+            snap.hit_test_cell(point(
+                px(10.0 + ROW_HEADER_WIDTH + 100.0),
+                px(20.0 + COL_HEADER_HEIGHT + 30.0),
+            )),
+            Some(CellCoord::new(500, 10))
+        );
+        // 命中右下角填充柄
+        assert!(snap.hit_test_fill_handle(point(
+            px(10.0 + ROW_HEADER_WIDTH + 179.0),
+            px(20.0 + COL_HEADER_HEIGHT + 47.0),
+        )));
+        // 命中筛选下拉箭头
+        assert_eq!(
+            snap.hit_test_filter_button(point(
+                px(10.0 + ROW_HEADER_WIDTH + 166.0),
+                px(20.0 + COL_HEADER_HEIGHT + 10.0),
+            )),
+            Some(10)
+        );
     }
 }

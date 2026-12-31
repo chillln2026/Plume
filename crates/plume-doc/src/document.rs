@@ -7,8 +7,8 @@ use plume_core::{ColorRgb, Command, PlumeError, PlumeResult, UndoStack};
 
 use crate::layout::{CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy};
 use crate::model::{
-    BodyBlockView, DocStats, FindMatch, PageMargins, ParagraphStyleKind, ParagraphView,
-    TextAlignKind, WordState,
+    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphStyleKind,
+    ParagraphView, TextAlignKind, WordState,
 };
 
 /// 单段文本修改命令。
@@ -108,6 +108,45 @@ impl Command<WordState> for BatchReplaceTextCmd {
     }
 }
 
+/// 跨段落或含换行符的全文连续范围替换命令（单次原子撤销可完整还原所有拆分/合并段落）。
+#[derive(Debug)]
+struct ReplaceDocRangeCmd {
+    label: String,
+    start_para: usize,
+    old_first_text: String,
+    removed_tail_texts: Vec<String>,
+    new_first_text: String,
+    inserted_tail_texts: Vec<String>,
+}
+
+impl Command<WordState> for ReplaceDocRangeCmd {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        for _ in 0..self.removed_tail_texts.len() {
+            target.remove_paragraph(self.start_para + 1);
+        }
+        target.set_paragraph_text(self.start_para, &self.new_first_text)?;
+        for (i, text) in self.inserted_tail_texts.iter().enumerate() {
+            target.insert_paragraph_after(self.start_para + i, text);
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        for _ in 0..self.inserted_tail_texts.len() {
+            target.remove_paragraph(self.start_para + 1);
+        }
+        target.set_paragraph_text(self.start_para, &self.old_first_text)?;
+        for (i, text) in self.removed_tail_texts.iter().enumerate() {
+            target.insert_paragraph_after(self.start_para + i, text);
+        }
+        Ok(())
+    }
+}
+
 /// 嵌入式表格单元格修改命令。
 #[derive(Debug)]
 struct EditTableCellCmd {
@@ -156,6 +195,8 @@ pub struct WordDocument {
     pub page_margins: PageMargins,
     /// 懒分页当前已展开排版的页数上限（首屏优先排版前 4 页，滚动按需增量扩展）。
     pub rendered_page_limit: usize,
+    /// 非撤销栈格式/表格结构变更脏标记（确保仅修改格式或插表后退出同样触发未保存提示）。
+    format_dirty: bool,
 }
 
 impl WordDocument {
@@ -197,6 +238,7 @@ impl WordDocument {
             show_ruler: true,
             page_margins: PageMargins::NORMAL,
             rendered_page_limit: 4,
+            format_dirty: false,
         }
     }
 
@@ -217,6 +259,7 @@ impl WordDocument {
             self.title = name.to_string();
         }
         self.undo_stack.mark_saved();
+        self.format_dirty = false;
         Ok(())
     }
 
@@ -233,6 +276,136 @@ impl WordDocument {
             new_text,
         };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)
+    }
+
+    /// 跨段落连续范围替换（统一承载整篇文档打字、跨段删除、Enter 分段、Backspace/Delete 合并与多行粘贴，全部支持原子 Ctrl+Z 撤销）。
+    pub fn replace_doc_range(&mut self, range: DocRange, replacement: &str) -> Result<DocCursor> {
+        let p_count = self.state.paragraph_count();
+        if p_count == 0 {
+            return Ok(DocCursor::default());
+        }
+        let (mut start, mut end) = range.ordered();
+        start.para = start.para.min(p_count - 1);
+        end.para = end.para.min(p_count - 1);
+
+        let first_old = self.state.paragraph_text(start.para);
+        let last_old = if end.para == start.para {
+            first_old.clone()
+        } else {
+            self.state.paragraph_text(end.para)
+        };
+        start.offset = clamp_utf8_boundary(&first_old, start.offset);
+        end.offset = clamp_utf8_boundary(&last_old, end.offset);
+
+        let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
+        let parts: Vec<&str> = normalized.split('\n').collect();
+
+        let prefix = &first_old[..start.offset];
+        let suffix = &last_old[end.offset..];
+
+        // 快速路径：单段内且不含换行符
+        if start.para == end.para && parts.len() == 1 {
+            let new_text = format!("{prefix}{}{suffix}", parts[0]);
+            let new_cursor = DocCursor::new(start.para, prefix.len() + parts[0].len());
+            self.commit_paragraph_text(start.para, new_text)?;
+            self.active_paragraph = start.para;
+            return Ok(new_cursor);
+        }
+
+        let mut removed_tail_texts = Vec::new();
+        for p in (start.para + 1)..=end.para {
+            removed_tail_texts.push(self.state.paragraph_text(p));
+        }
+
+        let (new_first_text, inserted_tail_texts, new_cursor) = if parts.len() == 1 {
+            let merged = format!("{prefix}{}{suffix}", parts[0]);
+            (
+                merged,
+                Vec::new(),
+                DocCursor::new(start.para, prefix.len() + parts[0].len()),
+            )
+        } else {
+            let new_first = format!("{prefix}{}", parts[0]);
+            let mut tails = Vec::with_capacity(parts.len() - 1);
+            for mid in &parts[1..parts.len() - 1] {
+                tails.push((*mid).to_string());
+            }
+            let last_part = *parts.last().unwrap_or(&"");
+            tails.push(format!("{last_part}{suffix}"));
+            let final_para = start.para + tails.len();
+            let final_off = last_part.len();
+            (new_first, tails, DocCursor::new(final_para, final_off))
+        };
+
+        let label = if parts.len() > 1 {
+            "分段/粘贴多段"
+        } else if !removed_tail_texts.is_empty() {
+            "跨段编辑"
+        } else {
+            "编辑文档"
+        };
+
+        let cmd = ReplaceDocRangeCmd {
+            label: label.to_string(),
+            start_para: start.para,
+            old_first_text: first_old,
+            removed_tail_texts,
+            new_first_text,
+            inserted_tail_texts,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.active_paragraph = new_cursor
+            .para
+            .min(self.state.paragraph_count().saturating_sub(1));
+        Ok(new_cursor)
+    }
+
+    /// 提取指定跨段选区对应的纯文本内容（段落间以 `\r\n` 分隔，供复制/剪切使用）。
+    pub fn extract_range_text(&self, range: DocRange) -> String {
+        if range.is_empty() {
+            return String::new();
+        }
+        let p_count = self.state.paragraph_count();
+        if p_count == 0 {
+            return String::new();
+        }
+        let (mut start, mut end) = range.ordered();
+        start.para = start.para.min(p_count - 1);
+        end.para = end.para.min(p_count - 1);
+        if start.para == end.para {
+            let txt = self.state.paragraph_text(start.para);
+            let s = clamp_utf8_boundary(&txt, start.offset);
+            let e = clamp_utf8_boundary(&txt, end.offset).max(s);
+            return txt[s..e].to_string();
+        }
+        let mut lines = Vec::with_capacity(end.para - start.para + 1);
+        for p in start.para..=end.para {
+            let txt = self.state.paragraph_text(p);
+            if p == start.para {
+                let s = clamp_utf8_boundary(&txt, start.offset);
+                lines.push(txt[s..].to_string());
+            } else if p == end.para {
+                let e = clamp_utf8_boundary(&txt, end.offset);
+                lines.push(txt[..e].to_string());
+            } else {
+                lines.push(txt);
+            }
+        }
+        lines.join("\r\n")
+    }
+
+    /// 对跨段落闭区间批量应用格式修改操作（确保框选多段后点击加粗/字号/对齐同时生效）。
+    pub fn apply_to_para_span(&mut self, span: (usize, usize), mut f: impl FnMut(&mut WordState, usize)) {
+        let count = self.state.paragraph_count();
+        if count == 0 {
+            return;
+        }
+        let lo = span.0.min(span.1).min(count - 1);
+        let hi = span.0.max(span.1).min(count - 1);
+        for p in lo..=hi {
+            f(&mut self.state, p);
+        }
+        self.format_dirty = true;
     }
 
     /// 在当前段落后插入新段落（可撤销）。
@@ -273,36 +446,42 @@ impl WordDocument {
     /// 设置当前活动段落样式（正文 / 标题 1 / 标题 2 / 标题 3）。
     pub fn set_active_style(&mut self, style: ParagraphStyleKind) {
         self.state.set_paragraph_style(self.active_paragraph, style);
+        self.format_dirty = true;
     }
 
     /// 设置当前活动段落对齐方式。
     pub fn set_active_alignment(&mut self, align: TextAlignKind) {
         self.state
             .set_paragraph_alignment(self.active_paragraph, align);
+        self.format_dirty = true;
     }
 
     /// 设置当前活动段落中文字号（0.1 磅为单位）。
     pub fn set_active_font_size(&mut self, tenth_pt: u16) {
         self.state
             .set_paragraph_font_size(self.active_paragraph, tenth_pt);
+        self.format_dirty = true;
     }
 
     /// 设置当前活动段落字体族。
     pub fn set_active_font_family(&mut self, font_name: &str) {
         self.state
             .set_paragraph_font_family(self.active_paragraph, font_name);
+        self.format_dirty = true;
     }
 
     /// 设置当前活动段落字体颜色。
     pub fn set_active_text_color(&mut self, color: Option<ColorRgb>) {
         self.state
             .set_paragraph_text_color(self.active_paragraph, color);
+        self.format_dirty = true;
     }
 
     /// 设置当前活动段落倍距行高（1.0 / 1.5 / 2.0）。
     pub fn set_active_line_spacing(&mut self, multiple: f32) {
         self.state
             .set_paragraph_line_spacing(self.active_paragraph, multiple);
+        self.format_dirty = true;
     }
 
     /// 切换当前活动段落中文两字符首行缩进（21pt）。
@@ -315,6 +494,7 @@ impl WordDocument {
         let enable = cur <= 0.5;
         self.state
             .set_paragraph_first_line_indent(self.active_paragraph, if enable { 21.0 } else { 0.0 });
+        self.format_dirty = true;
         enable
     }
 
@@ -323,10 +503,12 @@ impl WordDocument {
         let delta = if increase { 18.0 } else { -18.0 };
         self.state
             .adjust_paragraph_left_indent(self.active_paragraph, delta);
+        self.format_dirty = true;
     }
 
     /// 切换当前活动段落前的分页符。
     pub fn toggle_active_page_break(&mut self) -> bool {
+        self.format_dirty = true;
         self.state
             .toggle_paragraph_page_break_before(self.active_paragraph)
     }
@@ -334,16 +516,19 @@ impl WordDocument {
     /// 切换当前段落加粗。
     pub fn toggle_bold(&mut self) {
         self.state.toggle_paragraph_bold(self.active_paragraph);
+        self.format_dirty = true;
     }
 
     /// 切换当前段落斜体。
     pub fn toggle_italic(&mut self) {
         self.state.toggle_paragraph_italic(self.active_paragraph);
+        self.format_dirty = true;
     }
 
     /// 切换当前段落下划线。
     pub fn toggle_underline(&mut self) {
         self.state.toggle_paragraph_underline(self.active_paragraph);
+        self.format_dirty = true;
     }
 
     // ==================== 嵌入式表格控制 ====================
@@ -354,6 +539,7 @@ impl WordDocument {
             .state
             .insert_table_after_paragraph(self.active_paragraph, rows, cols);
         self.active_table = Some(idx);
+        self.format_dirty = true;
         idx
     }
 
@@ -382,7 +568,9 @@ impl WordDocument {
 
     /// 为指定表格追加一行。
     pub fn add_row_to_table(&mut self, table_index: usize) -> PlumeResult<usize> {
-        self.state.add_table_row(table_index)
+        let res = self.state.add_table_row(table_index)?;
+        self.format_dirty = true;
+        Ok(res)
     }
 
     /// 删除指定表格末行。
@@ -399,19 +587,28 @@ impl WordDocument {
         if cur <= 1 {
             return Ok(false);
         }
-        self.state.remove_table_row(table_index, cur - 1)
+        let ok = self.state.remove_table_row(table_index, cur - 1)?;
+        if ok {
+            self.format_dirty = true;
+        }
+        Ok(ok)
     }
 
     /// 为指定表格追加一列。
     pub fn add_col_to_table(&mut self, table_index: usize) -> PlumeResult<()> {
-        self.state.add_table_column(table_index)
+        self.state.add_table_column(table_index)?;
+        self.format_dirty = true;
+        Ok(())
     }
 
     /// 删除指定表格。
     pub fn delete_table(&mut self, table_index: usize) -> bool {
         let ok = self.state.remove_table(table_index);
-        if ok && self.active_table == Some(table_index) {
-            self.active_table = None;
+        if ok {
+            self.format_dirty = true;
+            if self.active_table == Some(table_index) {
+                self.active_table = None;
+            }
         }
         ok
     }
@@ -507,7 +704,7 @@ impl WordDocument {
 
     /// 是否存在未保存更改。
     pub fn is_dirty(&self) -> bool {
-        self.undo_stack.is_dirty()
+        self.undo_stack.is_dirty() || self.format_dirty
     }
 
     /// 获取全部段落渲染视图。
@@ -524,4 +721,14 @@ impl WordDocument {
     pub fn stats(&self) -> DocStats {
         self.state.stats()
     }
+}
+
+/// 将字节偏移安全收敛到合法 UTF-8 字符边界。
+#[inline]
+fn clamp_utf8_boundary(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }

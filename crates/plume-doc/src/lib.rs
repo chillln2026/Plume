@@ -11,8 +11,8 @@ pub use layout::{
     paragraph_metrics_px, wrap_cjk_mixed_lines,
 };
 pub use model::{
-    BodyBlockView, DocStats, FindMatch, PageMargins, ParagraphStyleKind, ParagraphView, TableView,
-    TextAlignKind, WordState,
+    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphStyleKind,
+    ParagraphView, TableView, TextAlignKind, WordState,
 };
 
 #[cfg(test)]
@@ -169,5 +169,53 @@ mod tests {
         doc.undo().unwrap();
         assert!(doc.paragraphs_view()[0].text.contains("Plume 引擎"));
         assert!(doc.paragraphs_view()[1].text.contains("Plume 关键字"));
+    }
+
+    #[test]
+    fn continuous_doc_range_split_merge_and_multiline_paste_undo() {
+        // 先验证全新空白 Word 文档可直接逐字输入、脏状态准确联动与撤销
+        let mut blank = WordDocument::new_blank("新建空白.docx");
+        assert!(!blank.is_dirty());
+        assert_eq!(blank.state.paragraph_count(), 1);
+        let b1 = blank
+            .replace_doc_range(DocRange::collapsed(DocCursor::new(0, 0)), "你")
+            .unwrap();
+        let b2 = blank.replace_doc_range(DocRange::collapsed(b1), "好").unwrap();
+        assert_eq!(blank.state.paragraph_text(0), "你好");
+        assert_eq!(b2, DocCursor::new(0, "你好".len()));
+        assert!(blank.is_dirty());
+        // 仅改格式同样触发未保存退出确认标记
+        let mut fmt_only = WordDocument::new_blank("格式脏标记.docx");
+        assert!(!fmt_only.is_dirty());
+        fmt_only.apply_to_para_span((0, 0), |st, p| st.toggle_paragraph_bold(p));
+        assert!(fmt_only.is_dirty());
+
+        let mut doc = WordDocument::new_blank("连续编辑.docx");
+        let c1 = doc
+            .replace_doc_range(DocRange::collapsed(DocCursor::new(0, 0)), "第一段内容\n第二段内容\n第三段结尾")
+            .unwrap();
+        assert_eq!(doc.state.paragraph_count(), 3);
+        assert_eq!(c1.para, 2);
+        assert_eq!(doc.state.paragraph_text(0), "第一段内容");
+        assert_eq!(doc.state.paragraph_text(1), "第二段内容");
+        assert_eq!(doc.state.paragraph_text(2), "第三段结尾");
+
+        // 跨段选区提取（从第 1 段“内容”跨到第 3 段“第三段”）
+        let sel = DocRange::new(
+            DocCursor::new(0, "第一段".len()),
+            DocCursor::new(2, "第三段".len()),
+        );
+        assert_eq!(doc.extract_range_text(sel), "内容\r\n第二段内容\r\n第三段");
+
+        // 跨段替换并合并为 1 段
+        let c2 = doc.replace_doc_range(sel, "合体").unwrap();
+        assert_eq!(doc.state.paragraph_count(), 1);
+        assert_eq!(doc.state.paragraph_text(0), "第一段合体结尾");
+        assert_eq!(c2, DocCursor::new(0, "第一段合体".len()));
+
+        // 单次原子撤销精确恢复全部 3 段
+        doc.undo().unwrap();
+        assert_eq!(doc.state.paragraph_count(), 3);
+        assert_eq!(doc.state.paragraph_text(1), "第二段内容");
     }
 }

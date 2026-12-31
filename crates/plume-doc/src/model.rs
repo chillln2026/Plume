@@ -192,6 +192,98 @@ pub struct FindMatch {
     pub char_col: usize,
 }
 
+/// Word 全文连续编辑光标位置（段落序号 + 段落内 UTF-8 字节偏移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct DocCursor {
+    /// 段落序号（从 0 开始）。
+    pub para: usize,
+    /// 段落内 UTF-8 字符边界字节偏移。
+    pub offset: usize,
+}
+
+impl DocCursor {
+    /// 构造指定段落与字节偏移的光标位置。
+    #[inline]
+    pub const fn new(para: usize, offset: usize) -> Self {
+        Self { para, offset }
+    }
+}
+
+/// Word 全文连续选区（支持单段内与跨多段落自由拖选、`Ctrl+A` 全选及跨段编辑）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocRange {
+    /// 选区锚点（拖选起点）。
+    pub anchor: DocCursor,
+    /// 选区活动端（当前光标位置）。
+    pub head: DocCursor,
+}
+
+impl DocRange {
+    /// 构造折叠光标选区。
+    #[inline]
+    pub const fn collapsed(cursor: DocCursor) -> Self {
+        Self {
+            anchor: cursor,
+            head: cursor,
+        }
+    }
+
+    /// 构造起止选区。
+    #[inline]
+    pub const fn new(anchor: DocCursor, head: DocCursor) -> Self {
+        Self { anchor, head }
+    }
+
+    /// 判断选区是否为空（仅光标）。
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+
+    /// 返回按文档先后顺序规范化的 `(起点, 终点)`。
+    #[inline]
+    pub fn ordered(self) -> (DocCursor, DocCursor) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// 返回选区覆盖的段落闭区间 `(起始段, 结束段)`。
+    #[inline]
+    pub fn para_span(self) -> (usize, usize) {
+        let (s, e) = self.ordered();
+        (s.para, e.para)
+    }
+
+    /// 计算选区落在指定段落内的字节区间（若未覆盖该段则返回 `None`）。
+    pub fn byte_range_in_para(self, para_idx: usize, para_len: usize) -> Option<std::ops::Range<usize>> {
+        if self.is_empty() {
+            return None;
+        }
+        let (s, e) = self.ordered();
+        if para_idx < s.para || para_idx > e.para {
+            return None;
+        }
+        let start = if para_idx == s.para {
+            s.offset.min(para_len)
+        } else {
+            0
+        };
+        let end = if para_idx == e.para {
+            e.offset.min(para_len)
+        } else {
+            para_len
+        };
+        if start < end || (s.para < e.para && para_idx > s.para && para_idx < e.para) {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+}
+
 /// 文档实时统计指标（供状态栏显示页码、节、段落、表格与实时中英文字数）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DocStats {

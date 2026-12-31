@@ -89,9 +89,9 @@ pub fn render_horizontal_ruler(
         .bg(theme.surface_white)
         .flex()
         .flex_row()
-        .items_end()
+        .items_center()
         .justify_between()
-        .px_1();
+        .px(px(6.0));
 
     for i in 1..=ticks {
         ruler_ticks = ruler_ticks.child(
@@ -99,39 +99,44 @@ pub fn render_horizontal_ruler(
                 .flex()
                 .flex_col()
                 .items_center()
+                .justify_center()
                 .gap(px(1.0))
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(px(8.5))
+                        .line_height(px(10.0))
                         .text_color(theme.text_muted)
                         .child(format!("{i}")),
                 )
-                .child(div().w(px(1.0)).h(px(5.0)).bg(rgb(0xB8C0CC))),
+                .child(div().w(px(1.0)).h(px(4.0)).bg(rgb(0xC2CAD6))),
         );
     }
 
+    // 顶部首行缩进滑标与底部左缩进滑标（紧贴边缘精准对齐，避免裁切或遮挡数字刻度）
     ruler_ticks = ruler_ticks
         .child(
             div()
                 .absolute()
-                .top(px(-2.0))
+                .top(px(0.0))
                 .left(px(first_indent_px))
-                .text_size(px(7.0))
-                .text_color(theme.accent)
-                .child("▼"),
+                .w(px(7.0))
+                .h(px(4.0))
+                .rounded_b(px(2.0))
+                .bg(theme.accent),
         )
         .child(
             div()
                 .absolute()
-                .bottom(px(-2.0))
+                .bottom(px(0.0))
                 .left(px(left_indent_px))
-                .text_size(px(7.0))
-                .text_color(rgb(0x64748B))
-                .child("▲"),
+                .w(px(7.0))
+                .h(px(4.0))
+                .rounded_t(px(2.0))
+                .bg(rgb(0x64748B)),
         );
 
     div()
-        .h(px(26.0))
+        .h(px(24.0))
         .w_full()
         .bg(theme.header_bg)
         .border_b_1()
@@ -142,8 +147,8 @@ pub fn render_horizontal_ruler(
         .child(
             div()
                 .w(px(paper_w))
-                .h(px(20.0))
-                .bg(rgb(0xE1E6EE))
+                .h(px(18.0))
+                .bg(rgb(0xE4E9F0))
                 .border_1()
                 .border_color(theme.border_subtle)
                 .flex()
@@ -726,11 +731,14 @@ fn render_embedded_table(
         grid = grid.child(row_div);
     }
 
+    // 仅当用户激活或正在编辑该表格时显示紧凑微工具条，浏览/编辑正文时保持纯白 A4 纸面所见即所得
+    let show_toolbar = is_active || editing_cell.is_some_and(|(et, _, _)| et == t_idx);
+
     div()
         .w_full()
         .my(px(8.0 * zoom))
         .flex()
         .flex_col()
-        .child(toolbar)
+        .when(show_toolbar, |d| d.child(toolbar))
         .child(grid)
 }

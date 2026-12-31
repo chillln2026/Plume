@@ -1531,12 +1531,14 @@ impl gpui::Element for DocParagraphElement {
             }
         }
 
-        // 若光标位于本段且选区折叠且文档处于焦点态，绘制 1.5px 锐利光标
+        // 若光标位于本段且选区折叠且文档处于焦点态，按实际字号垂直居中绘制 1.5px 锐利光标（杜绝 1.5x 行距下光标过长错位）
         let cursor = if is_focused && selection.is_empty() && selection.head.para == self.para_index {
             let pt = snapshot.local_position_for_offset(selection.head.offset);
             let cx_pos = (bounds.left() + pt.x).min((bounds.right() - px(1.5)).max(bounds.left()));
-            let cy_pos = bounds.top() + pt.y + px(2.0);
-            let ch = (self.line_height - px(4.0)).max(px(12.0));
+            let ch = (self.font_size * 1.18)
+                .min(self.line_height - px(2.0))
+                .max(px(12.0));
+            let cy_pos = bounds.top() + pt.y + ((self.line_height - ch) * 0.45).max(px(0.0));
             Some(fill(
                 Bounds::new(point(cx_pos, cy_pos), size(px(1.5), ch)),
                 rgb(0x1F2329),

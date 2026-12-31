@@ -25,8 +25,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, Subscription, Window, div,
-    prelude::*, px, rgb,
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use plume_core::{CellStyle, WalJournal, WalRecord};
 use plume_doc::WordDocument;
@@ -41,6 +41,54 @@ use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
+
+actions!(
+    plume_workspace,
+    [
+        WsUndo,
+        WsRedo,
+        WsSave,
+        WsSaveAs,
+        WsOpen,
+        WsCloseTab,
+        WsCopy,
+        WsCut,
+        WsPaste,
+        WsSelectAll,
+        WsBold,
+        WsItalic,
+        WsUnderline,
+        WsFind,
+        WsReplace,
+        WsNewSheet,
+        WsNewDoc,
+    ]
+);
+
+/// 注册 Plume Office 主工作台级全局快捷键（无论表格、文字、功能区或侧栏聚焦均可稳定响应 Ctrl+Z / Ctrl+Y 等快捷键）。
+pub fn register_workspace_keybindings(cx: &mut App) {
+    let ctx = Some("PlumeWorkspace");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-z", WsUndo, ctx),
+        KeyBinding::new("ctrl-y", WsRedo, ctx),
+        KeyBinding::new("ctrl-shift-z", WsRedo, ctx),
+        KeyBinding::new("ctrl-s", WsSave, ctx),
+        KeyBinding::new("ctrl-shift-s", WsSaveAs, ctx),
+        KeyBinding::new("ctrl-o", WsOpen, ctx),
+        KeyBinding::new("ctrl-w", WsCloseTab, ctx),
+        KeyBinding::new("ctrl-c", WsCopy, ctx),
+        KeyBinding::new("ctrl-x", WsCut, ctx),
+        KeyBinding::new("ctrl-v", WsPaste, ctx),
+        KeyBinding::new("ctrl-a", WsSelectAll, ctx),
+        KeyBinding::new("ctrl-b", WsBold, ctx),
+        KeyBinding::new("ctrl-i", WsItalic, ctx),
+        KeyBinding::new("ctrl-u", WsUnderline, ctx),
+        KeyBinding::new("ctrl-f", WsFind, ctx),
+        KeyBinding::new("ctrl-h", WsReplace, ctx),
+        KeyBinding::new("ctrl-n", WsNewSheet, ctx),
+        KeyBinding::new("ctrl-shift-n", WsNewDoc, ctx),
+    ]);
+}
 
 /// 单个已打开的文档标签页。
 pub enum DocumentTab {
@@ -207,6 +255,10 @@ pub struct PlumeWorkspace {
     editing_coord: CellCoord,
     /// 表格鼠标拖选状态标志。
     grid_dragging: bool,
+    /// 水平滚动条拇指拖拽状态：`(拖拽起始鼠标 X, 起始 scroll_x, 轨道可用行程 px, 当前滚动范围上限 px)`。
+    h_scroll_drag: Option<(f32, f32, f32, f32)>,
+    /// 垂直滚动条拇指拖拽状态：`(拖拽起始鼠标 Y, 起始 scroll_y, 轨道可用行程 px, 当前滚动范围上限 px)`。
+    v_scroll_drag: Option<(f32, f32, f32, f32)>,
     /// 正在拖拽列标题右侧分隔线调宽：`(列索引, 起始鼠标 X, 起始未缩放列宽 px)`。
     resizing_col: Option<(u32, f32, f32)>,
     /// 正在拖拽行号底部分隔线调高：`(行索引, 起始鼠标 Y, 起始未缩放行高 px)`。
@@ -380,6 +432,29 @@ impl PlumeWorkspace {
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown => {}
+                TextInputEvent::Undo => {
+                    let cur_txt = this.formula_input.read(cx).text().to_string();
+                    let orig_txt = match this.current_tab() {
+                        DocumentTab::Sheet(s) => s.active_formula_bar_text(),
+                        DocumentTab::Doc(_) => String::new(),
+                    };
+                    if this.cell_editing && cur_txt != orig_txt {
+                        this.cell_editing = false;
+                        this.sync_formula_bar_from_active_cell(Some(window), cx);
+                        window.focus(&this.workspace_focus, cx);
+                        this.status_hint = "已取消当前单元格编辑".to_string();
+                        cx.notify();
+                    } else {
+                        this.cell_editing = false;
+                        this.undo_action(window, cx);
+                        window.focus(&this.workspace_focus, cx);
+                    }
+                }
+                TextInputEvent::Redo => {
+                    this.cell_editing = false;
+                    this.redo_action(window, cx);
+                    window.focus(&this.workspace_focus, cx);
+                }
             },
         );
 
@@ -413,6 +488,16 @@ impl PlumeWorkspace {
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown => {}
+                TextInputEvent::Undo => {
+                    let cur_val = this.doc_input.read(cx).text().to_string();
+                    this.commit_active_doc_editor(cur_val, window, cx);
+                    this.undo_action(window, cx);
+                }
+                TextInputEvent::Redo => {
+                    let cur_val = this.doc_input.read(cx).text().to_string();
+                    this.commit_active_doc_editor(cur_val, window, cx);
+                    this.redo_action(window, cx);
+                }
             },
         );
 
@@ -437,7 +522,9 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::Undo
+                | TextInputEvent::Redo => {}
             },
         );
 
@@ -478,6 +565,8 @@ impl PlumeWorkspace {
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown => {}
+                TextInputEvent::Undo => this.undo_action(window, cx),
+                TextInputEvent::Redo => this.redo_action(window, cx),
             },
         );
         let sub_doc_replace = cx.subscribe_in(
@@ -510,6 +599,8 @@ impl PlumeWorkspace {
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown => {}
+                TextInputEvent::Undo => this.undo_action(window, cx),
+                TextInputEvent::Redo => this.redo_action(window, cx),
             },
         );
         let sub_sheet_comment = cx.subscribe_in(
@@ -532,7 +623,9 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::Undo
+                | TextInputEvent::Redo => {}
             },
         );
 
@@ -586,6 +679,8 @@ impl PlumeWorkspace {
             cell_editing: false,
             editing_coord: CellCoord::new(2, 4),
             grid_dragging: false,
+            h_scroll_drag: None,
+            v_scroll_drag: None,
             resizing_col: None,
             resizing_row: None,
             resize_guide: None,
@@ -668,6 +763,28 @@ impl PlumeWorkspace {
                         }
                     }
                 }
+                "doc_edit" => {
+                    if let (Some(para), Some(txt)) = (
+                        rec.payload.get("para").and_then(|v| v.as_u64()),
+                        rec.payload.get("text").and_then(|v| v.as_str()),
+                    ) {
+                        let target_idx = self
+                            .tabs
+                            .iter()
+                            .position(|t| matches!(t, DocumentTab::Doc(d) if d.title == rec.doc_id))
+                            .or_else(|| {
+                                self.tabs
+                                    .iter()
+                                    .position(|t| matches!(t, DocumentTab::Doc(_)))
+                            });
+                        if let Some(idx) = target_idx
+                            && let Some(DocumentTab::Doc(doc)) = self.tabs.get_mut(idx)
+                            && doc.commit_paragraph_text(para as usize, txt).is_ok()
+                        {
+                            replayed += 1;
+                        }
+                    }
+                }
                 "doc_replace_all" => {
                     if let (Some(needle), Some(rep)) = (
                         rec.payload.get("needle").and_then(|v| v.as_str()),
@@ -688,13 +805,19 @@ impl PlumeWorkspace {
             }
         }
 
+        // 恢复完成后自动归档清空旧 WAL 队列，避免重复提示
+        if let Some(wal) = self.wal.as_mut() {
+            let _ = wal.checkpoint_clear();
+        }
+        self.wal_entry_count = 0;
+
         self.sync_formula_bar_from_active_cell(Some(window), cx);
         self.sync_doc_editor_from_active_doc(None, Some(window), cx);
-        self.status_hint = format!(
-            "已完成 WAL 自动恢复（共扫描 {} 条日志，重放 {} 项变更）",
-            records.len(),
-            replayed
-        );
+        self.status_hint = if replayed > 0 {
+            format!("已完成 WAL 自动恢复（成功重放 {replayed} 项未保存变更）")
+        } else {
+            "已清理上次旧会话的备份日志".to_string()
+        };
         cx.notify();
     }
 
@@ -751,7 +874,37 @@ impl Render for PlumeWorkspace {
             .bg(theme.app_bg)
             .font_family("Microsoft YaHei")
             .text_color(theme.text_primary)
+            .key_context("PlumeWorkspace")
             .track_focus(&self.workspace_focus)
+            .on_action(cx.listener(|this, _: &WsUndo, w, cx| this.undo_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsRedo, w, cx| this.redo_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsSave, w, cx| {
+                this.flush_pending_inline_edits(w, cx);
+                this.save_action(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WsSaveAs, w, cx| {
+                this.flush_pending_inline_edits(w, cx);
+                this.save_action(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WsOpen, w, cx| this.open_file_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsCloseTab, w, cx| {
+                let idx = this.active_tab;
+                this.request_close_tab(idx, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WsCopy, _, cx| this.copy_action(cx)))
+            .on_action(cx.listener(|this, _: &WsCut, w, cx| this.cut_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsPaste, w, cx| this.paste_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsSelectAll, w, cx| this.select_all_action(w, cx)))
+            .on_action(cx.listener(|this, _: &WsBold, w, cx| this.toggle_bold_shortcut(w, cx)))
+            .on_action(cx.listener(|this, _: &WsItalic, w, cx| this.toggle_italic_shortcut(w, cx)))
+            .on_action(cx.listener(|this, _: &WsUnderline, w, cx| this.toggle_underline_shortcut(w, cx)))
+            .on_action(cx.listener(|this, _: &WsFind, w, cx| this.open_doc_find_bar(false, w, cx)))
+            .on_action(cx.listener(|this, _: &WsReplace, w, cx| this.open_doc_find_bar(true, w, cx)))
+            .on_action(cx.listener(|this, _: &WsNewSheet, w, cx| this.create_new_sheet(false, w, cx)))
+            .on_action(cx.listener(|this, _: &WsNewDoc, w, cx| this.create_new_doc(false, w, cx)))
+            .on_mouse_move(cx.listener(Self::on_root_scrollbar_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_scrollbar_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_scrollbar_mouse_up))
             .on_key_down(cx.listener(Self::on_workspace_key_down))
             // 1. 顶部融合标题栏（32px）
             .child(self.render_titlebar(mode, theme, window, cx))

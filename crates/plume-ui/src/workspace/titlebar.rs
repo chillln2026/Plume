@@ -46,7 +46,7 @@ impl PlumeWorkspace {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, w, cx| {
                         if this.ribbon_tab == tab && !this.ribbon_collapsed {
                             // 保持当前展开
                         } else {
@@ -54,6 +54,7 @@ impl PlumeWorkspace {
                             this.ribbon_collapsed = false;
                         }
                         this.file_menu_open = false;
+                        this.restore_primary_focus(w, cx);
                         cx.notify();
                     }),
                 )

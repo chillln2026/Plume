@@ -27,7 +27,7 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 表格键盘导航、快捷键与直接键入编辑处理。
+    /// 表格键盘导航、快捷键兜底与直接键入编辑处理。
     pub(super) fn on_workspace_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -37,8 +37,9 @@ impl PlumeWorkspace {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
+        let key_lower = ks.key.to_ascii_lowercase();
 
-        // 当任意行内输入框或 Word 连续编辑器处于焦点态时，将常规字符与文本剪贴板键完整交由编辑器自身处理
+        // 当任意行内输入框或 Word 连续编辑器处于焦点态时，常规字符与文本快捷键交由各自 on_action 处理，绝不重复触发
         let input_focused = self.formula_input.focus_handle(cx).is_focused(window)
             || self.doc_editor.focus_handle(cx).is_focused(window)
             || self.doc_input.focus_handle(cx).is_focused(window)
@@ -47,97 +48,16 @@ impl PlumeWorkspace {
             || self.doc_replace_input.focus_handle(cx).is_focused(window)
             || self.sheet_comment_input.focus_handle(cx).is_focused(window);
 
-        if ctrl {
-            match ks.key.as_str() {
-                "s" => {
-                    self.flush_pending_inline_edits(window, cx);
-                    self.save_action(shift, cx);
-                    return;
-                }
-                "w" => {
-                    let idx = self.active_tab;
-                    self.request_close_tab(idx, window, cx);
-                    return;
-                }
-                "o" if !input_focused => {
-                    self.open_file_action(window, cx);
-                    return;
-                }
-                "z" if !input_focused => {
-                    if shift {
-                        self.redo_action(window, cx);
-                    } else {
-                        self.undo_action(window, cx);
-                    }
-                    return;
-                }
-                "y" if !input_focused => {
-                    self.redo_action(window, cx);
-                    return;
-                }
-                "c" if !input_focused => {
-                    self.copy_action(cx);
-                    return;
-                }
-                "x" if !input_focused => {
-                    self.cut_action(window, cx);
-                    return;
-                }
-                "v" if !input_focused => {
-                    self.paste_action(window, cx);
-                    return;
-                }
-                "b" => {
-                    match self.current_tab_mut() {
-                        DocumentTab::Sheet(s) => {
-                            let _ = s.toggle_bold();
-                        }
-                        DocumentTab::Doc(d) => d.toggle_bold(),
-                    }
-                    cx.notify();
-                    return;
-                }
-                "i" => {
-                    match self.current_tab_mut() {
-                        DocumentTab::Sheet(s) => {
-                            let _ = s.toggle_italic();
-                        }
-                        DocumentTab::Doc(d) => d.toggle_italic(),
-                    }
-                    cx.notify();
-                    return;
-                }
-                "u" => {
-                    match self.current_tab_mut() {
-                        DocumentTab::Sheet(s) => {
-                            let _ = s.toggle_underline();
-                        }
-                        DocumentTab::Doc(d) => d.toggle_underline(),
-                    }
-                    cx.notify();
-                    return;
-                }
-                "f" => {
-                    self.open_doc_find_bar(false, window, cx);
-                    return;
-                }
-                "h" => {
-                    self.open_doc_find_bar(true, window, cx);
-                    return;
-                }
-                "enter" => {
-                    if self.doc_editing_table_cell.is_some() {
-                        let cur_val = self.doc_input.read(cx).text().to_string();
-                        self.commit_active_doc_editor(cur_val, window, cx);
-                    }
-                    if let DocumentTab::Doc(d) = self.current_tab_mut() {
-                        d.add_paragraph_after_active("");
-                        let idx = d.active_paragraph;
-                        self.begin_doc_paragraph_edit(idx, window, cx);
-                        return;
-                    }
-                }
-                _ => {}
+        if ctrl && key_lower == "enter" {
+            if self.doc_editing_table_cell.is_some() {
+                let cur_val = self.doc_input.read(cx).text().to_string();
+                self.commit_active_doc_editor(cur_val, window, cx);
+            }
+            if let DocumentTab::Doc(d) = self.current_tab_mut() {
+                d.add_paragraph_after_active("");
+                let idx = d.active_paragraph;
+                self.begin_doc_paragraph_edit(idx, window, cx);
+                return;
             }
         }
 
@@ -145,7 +65,7 @@ impl PlumeWorkspace {
             return;
         }
 
-        if ks.key == "escape" {
+        if key_lower == "escape" {
             self.file_menu_open = false;
             self.context_menu = None;
             self.close_prompt = None;
@@ -157,6 +77,8 @@ impl PlumeWorkspace {
             self.resizing_col = None;
             self.resizing_row = None;
             self.resize_guide = None;
+            self.h_scroll_drag = None;
+            self.v_scroll_drag = None;
             self.renaming_sheet_idx = None;
             self.doc_find_open = false;
             self.sheet_comment_open = false;
@@ -170,7 +92,7 @@ impl PlumeWorkspace {
             return;
         }
 
-        match ks.key.as_str() {
+        match key_lower.as_str() {
             "up" => self.move_sheet_selection(-1, 0, shift, window, cx),
             "down" => self.move_sheet_selection(1, 0, shift, window, cx),
             "left" => self.move_sheet_selection(0, -1, shift, window, cx),
@@ -197,6 +119,54 @@ impl PlumeWorkspace {
                     self.begin_cell_edit(Some(ch.clone()), window, cx);
                 }
             }
+        }
+    }
+
+    /// 根容器全局鼠标移动：驱动表格水平/垂直滚动条拇指流畅拖拽（光标移出窄轨道亦不中断）。
+    pub(super) fn on_root_scrollbar_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((start_mx, start_sx, travel_px, max_scroll_x)) = self.h_scroll_drag {
+            if !event.dragging() {
+                self.h_scroll_drag = None;
+                return;
+            }
+            let dx = f32::from(event.position.x) - start_mx;
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.scroll_x = (start_sx + dx / travel_px.max(1.0) * max_scroll_x)
+                    .clamp(0.0, max_scroll_x);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some((start_my, start_sy, travel_px, max_scroll_y)) = self.v_scroll_drag {
+            if !event.dragging() {
+                self.v_scroll_drag = None;
+                return;
+            }
+            let dy = f32::from(event.position.y) - start_my;
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.scroll_y = (start_sy + dy / travel_px.max(1.0) * max_scroll_y)
+                    .clamp(0.0, max_scroll_y);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 根容器释放左键：结束水平/垂直滚动条拇指拖拽。
+    pub(super) fn on_root_scrollbar_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.h_scroll_drag.is_some() || self.v_scroll_drag.is_some() {
+            self.h_scroll_drag = None;
+            self.v_scroll_drag = None;
+            cx.notify();
         }
     }
 

@@ -187,7 +187,12 @@ impl PlumeWorkspace {
                             .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.save_action(false, cx)),
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    this.flush_pending_inline_edits(w, cx);
+                                    this.save_action(false, cx);
+                                    this.restore_primary_focus(w, cx);
+                                }),
                             )
                             .child(lucide_icon(LucideIcon::Save, 13.0, theme.accent))
                             .child("保存"),
@@ -209,7 +214,10 @@ impl PlumeWorkspace {
                                     .hover(move |s| s.bg(theme.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, w, cx| this.undo_action(w, cx)),
+                                        cx.listener(|this, _, w, cx| {
+                                            w.prevent_default();
+                                            this.undo_action(w, cx);
+                                        }),
                                     )
                             })
                             .when(!can_undo, |d| d.text_color(theme.text_muted))
@@ -241,7 +249,10 @@ impl PlumeWorkspace {
                                     .hover(move |s| s.bg(theme.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, w, cx| this.redo_action(w, cx)),
+                                        cx.listener(|this, _, w, cx| {
+                                            w.prevent_default();
+                                            this.redo_action(w, cx);
+                                        }),
                                     )
                             })
                             .when(!can_redo, |d| d.text_color(theme.text_muted))
@@ -505,8 +516,16 @@ impl PlumeWorkspace {
             );
         }
 
-        // 水平滚动快捷控制与指示轨
-        let scroll_pct = (sheet.scroll_x / 2000.0).clamp(0.0, 0.8);
+        // 动态计算真实可拖拽水平滚动条行程（按当前已用列宽 + 缓冲列自适应扩展）
+        let (_, used_c) = sheet.state.used_bounds(sheet.active_sheet);
+        let max_scroll_x = ((used_c + 24) as f32 * plume_sheet::DEFAULT_COL_WIDTH_PX * sheet.zoom)
+            .max(sheet.scroll_x + 900.0)
+            .max(2200.0);
+        let track_w = 320.0f32;
+        let thumb_w = ((900.0 / (max_scroll_x + 900.0)) * track_w).clamp(42.0, track_w * 0.65);
+        let travel_x = (track_w - thumb_w).max(1.0);
+        let thumb_left = ((sheet.scroll_x / max_scroll_x).clamp(0.0, 1.0)) * travel_x;
+        let h_dragging = self.h_scroll_drag.is_some();
 
         div()
             .h(px(26.0))
@@ -601,7 +620,7 @@ impl PlumeWorkspace {
                         div()
                             .id("sheet-rename-btn")
                             .h(px(20.0))
-                            .px(px(6.0))
+                            .px(px(5.0))
                             .rounded(px(3.0))
                             .flex()
                             .flex_row()
@@ -609,15 +628,15 @@ impl PlumeWorkspace {
                             .gap(px(3.0))
                             .cursor_pointer()
                             .text_size(px(10.5))
-                            .text_color(theme.text_secondary)
-                            .hover(move |s| s.bg(theme.hover_bg))
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.hover_bg).text_color(theme.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     this.begin_sheet_rename(w, cx);
                                 }),
                             )
-                            .child(lucide_icon(LucideIcon::Pencil, 11.0, theme.text_secondary))
+                            .child(lucide_icon(LucideIcon::Pencil, 11.0, theme.text_muted))
                             .child("重命名"),
                     )
                     .when(can_delete_sheet, |d| {
@@ -625,7 +644,7 @@ impl PlumeWorkspace {
                             div()
                                 .id("sheet-delete-btn")
                                 .h(px(20.0))
-                                .px(px(6.0))
+                                .px(px(5.0))
                                 .rounded(px(3.0))
                                 .flex()
                                 .flex_row()
@@ -633,8 +652,8 @@ impl PlumeWorkspace {
                                 .gap(px(3.0))
                                 .cursor_pointer()
                                 .text_size(px(10.5))
-                                .text_color(rgb(0xC62828))
-                                .hover(|s| s.bg(rgb(0xFDECEA)))
+                                .text_color(theme.text_muted)
+                                .hover(|s| s.bg(rgb(0xFDECEA)).text_color(rgb(0xC62828)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, w, cx| {
@@ -654,7 +673,7 @@ impl PlumeWorkspace {
                                         cx.notify();
                                     }),
                                 )
-                                .child(lucide_icon(LucideIcon::Trash2, 11.0, rgb(0xC62828)))
+                                .child(lucide_icon(LucideIcon::Trash2, 11.0, theme.text_muted))
                                 .child("删表"),
                         )
                     })
@@ -673,29 +692,134 @@ impl PlumeWorkspace {
                         )
                     }),
             )
+            // 右侧真实可交互 WPS 风格水平滚动条（支持箭头步进、点轨跳转与拇指流畅拖拽）
             .child(
                 div()
-                    .w(px(220.0))
-                    .h(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0xE1E6EE))
-                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
                     .child(
                         div()
-                            .absolute()
-                            .left(px(scroll_pct * 220.0))
-                            .top_0()
-                            .w(px(48.0))
-                            .h_full()
-                            .rounded(px(4.0))
-                            .bg(rgb(0xB3BDC9)),
+                            .id("hscroll-step-left")
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_x = (s.scroll_x - 160.0).max(0.0);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::ChevronLeft, 11.5, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("hscroll-track")
+                            .w(px(track_w))
+                            .h(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE8ECF2))
+                            .border_1()
+                            .border_color(rgb(0xDCE2EA))
+                            .relative()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                    w.prevent_default();
+                                    let vp_w = f32::from(w.viewport_size().width);
+                                    let track_right = vp_w - 28.0;
+                                    let track_left = track_right - track_w;
+                                    let rel = (f32::from(ev.position.x) - track_left - thumb_w * 0.5)
+                                        .clamp(0.0, travel_x);
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_x = (rel / travel_x) * max_scroll_x;
+                                        this.h_scroll_drag = Some((
+                                            f32::from(ev.position.x),
+                                            s.scroll_x,
+                                            travel_x,
+                                            max_scroll_x,
+                                        ));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("hscroll-thumb")
+                                    .absolute()
+                                    .left(px(thumb_left))
+                                    .top(px(1.0))
+                                    .w(px(thumb_w))
+                                    .h(px(8.0))
+                                    .rounded(px(4.0))
+                                    .bg(if h_dragging {
+                                        theme.accent
+                                    } else {
+                                        rgb(0xAAB5C4)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x8896A8)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                            cx.stop_propagation();
+                                            w.prevent_default();
+                                            if let DocumentTab::Sheet(s) = this.current_tab() {
+                                                this.h_scroll_drag = Some((
+                                                    f32::from(ev.position.x),
+                                                    s.scroll_x,
+                                                    travel_x,
+                                                    max_scroll_x,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("hscroll-step-right")
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_x += 160.0;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::ChevronRight, 11.5, theme.text_secondary)),
                     ),
             )
             .into_any_element()
     }
 
     pub(super) fn render_status_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let zoom_pct = (self.current_tab().zoom() * 100.0).round() as i32;
+        let zoom = self.current_tab().zoom();
+        let zoom_pct = (zoom * 100.0).round() as i32;
+        let zoom_ratio = ((zoom - 0.5) / 1.5).clamp(0.0, 1.0);
+        let slider_w = 88.0f32;
+        let slider_thumb_x = (zoom_ratio * (slider_w - 10.0)).clamp(0.0, slider_w - 10.0);
 
         let left_info = match self.current_tab() {
             DocumentTab::Sheet(sheet) => {
@@ -703,10 +827,10 @@ impl PlumeWorkspace {
                 let mut text = self.status_hint.clone();
                 if stats.numeric_count > 0 {
                     text.push_str(&format!(
-                        "   |   平均值: {:.2}   计数: {}   求和: {:.2}",
-                        stats.average.unwrap_or(0.0),
+                        "   |   平均值: {}   计数: {}   求和: {}",
+                        format_number_commas(stats.average.unwrap_or(0.0)),
                         stats.count,
-                        stats.sum
+                        format_number_commas(stats.sum)
                     ));
                 } else if stats.count > 1 {
                     text.push_str(&format!("   |   计数: {}", stats.count));
@@ -751,10 +875,11 @@ impl PlumeWorkspace {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .text_color(theme.text_muted)
+                            .pr_1()
                             .child(match self.current_tab() {
                                 DocumentTab::Sheet(_) => "普通视图",
                                 DocumentTab::Doc(_) => "页面视图",
@@ -773,30 +898,66 @@ impl PlumeWorkspace {
                             .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
                                     let z = this.current_tab().zoom();
                                     this.current_tab_mut().set_zoom(z - 0.1);
                                     cx.notify();
                                 }),
                             )
-                            .child(lucide_icon(LucideIcon::Minus, 12.0, theme.text_secondary)),
+                            .child(lucide_icon(LucideIcon::Minus, 11.5, theme.text_secondary)),
                     )
+                    // WPS 风格可点击缩放滑块（50% ~ 200%）
                     .child(
                         div()
-                            .id("zoom-reset-btn")
-                            .w(px(40.0))
-                            .text_center()
+                            .id("zoom-slider-track")
+                            .w(px(slider_w))
+                            .h(px(14.0))
+                            .flex()
+                            .items_center()
+                            .relative()
                             .cursor_pointer()
-                            .rounded(px(3.0))
-                            .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.current_tab_mut().set_zoom(1.0);
+                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                    w.prevent_default();
+                                    let vp_w = f32::from(w.viewport_size().width);
+                                    // 右侧距视口右边距约 76px（+ 按钮 + 100% 文本 + padding）
+                                    let slider_right = vp_w - 76.0;
+                                    let slider_left = slider_right - slider_w;
+                                    let ratio = ((f32::from(ev.position.x) - slider_left) / slider_w)
+                                        .clamp(0.0, 1.0);
+                                    let next_z = (0.5 + ratio * 1.5 * 10.0).round() / 10.0;
+                                    this.current_tab_mut().set_zoom(next_z);
                                     cx.notify();
                                 }),
                             )
-                            .child(format!("{zoom_pct}%")),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(0xD3DAE4))
+                                    .child(
+                                        div()
+                                            .w(px(slider_thumb_x + 5.0))
+                                            .h_full()
+                                            .rounded(px(2.0))
+                                            .bg(theme.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(slider_thumb_x))
+                                    .top(px(2.0))
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.surface_white)
+                                    .border_2()
+                                    .border_color(theme.accent),
+                            ),
                     )
                     .child(
                         div()
@@ -811,14 +972,54 @@ impl PlumeWorkspace {
                             .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
                                     let z = this.current_tab().zoom();
                                     this.current_tab_mut().set_zoom(z + 0.1);
                                     cx.notify();
                                 }),
                             )
-                            .child(lucide_icon(LucideIcon::Plus, 12.0, theme.text_secondary)),
+                            .child(lucide_icon(LucideIcon::Plus, 11.5, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-reset-btn")
+                            .w(px(40.0))
+                            .text_center()
+                            .cursor_pointer()
+                            .rounded(px(3.0))
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    this.current_tab_mut().set_zoom(1.0);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{zoom_pct}%")),
                     ),
             )
+    }
+}
+
+/// 将浮点数格式化为带千分位逗号的两位小数（如 `302220.0` -> `"302,220.00"`），贴合 WPS/Excel 状态栏规范。
+fn format_number_commas(val: f64) -> String {
+    let neg = val < 0.0;
+    let abs_s = format!("{:.2}", val.abs());
+    let (int_part, frac_part) = abs_s.split_once('.').unwrap_or((&abs_s, "00"));
+    let mut rev_chunks = Vec::new();
+    let bytes = int_part.as_bytes();
+    let mut idx = bytes.len();
+    while idx > 0 {
+        let start = idx.saturating_sub(3);
+        rev_chunks.push(&int_part[start..idx]);
+        idx = start;
+    }
+    rev_chunks.reverse();
+    if neg {
+        format!("-{}.{}", rev_chunks.join(","), frac_part)
+    } else {
+        format!("{}.{}", rev_chunks.join(","), frac_part)
     }
 }

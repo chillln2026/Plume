@@ -1,8 +1,8 @@
 //! 区域 5：核心 GPU 画布容器以及 Word 查找替换、表格自动筛选与公式函数自动补全浮层。
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
-    Window, div, prelude::*, px,
+    AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ScrollDelta, ScrollEvent, Window, div, prelude::*, px, rgb,
 };
 use plume_io::col_to_name;
 use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions};
@@ -118,7 +118,152 @@ impl PlumeWorkspace {
                     container = container.child(self.render_sheet_comment_overlay(&a1, theme, cx));
                 }
 
-                container.into_any_element()
+                // 右侧 WPS 风格真实可拖拽垂直滚动条
+                let (used_r, _) = sheet.state.used_bounds(sheet.active_sheet);
+                let max_scroll_y = ((used_r + 60) as f32
+                    * plume_sheet::DEFAULT_ROW_HEIGHT_PX
+                    * sheet.zoom)
+                    .max(sheet.scroll_y + 1000.0)
+                    .max(2000.0);
+                let est_track_h = (f32::from(vp.height) - 246.0).max(160.0);
+                let v_thumb_h =
+                    ((640.0 / (max_scroll_y + 640.0)) * est_track_h).clamp(36.0, est_track_h * 0.65);
+                let v_travel = (est_track_h - v_thumb_h).max(1.0);
+                let v_thumb_top = ((sheet.scroll_y / max_scroll_y).clamp(0.0, 1.0)) * v_travel;
+                let v_dragging = self.v_scroll_drag.is_some();
+
+                let v_scrollbar = div()
+                    .w(px(14.0))
+                    .h_full()
+                    .bg(rgb(0xF1F3F7))
+                    .border_l_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .py(px(2.0))
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("vscroll-step-up")
+                            .w(px(12.0))
+                            .h(px(14.0))
+                            .rounded(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_y = (s.scroll_y - 120.0).max(0.0);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::ChevronUp, 10.5, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("vscroll-track")
+                            .flex_1()
+                            .w(px(10.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(0xE8ECF2))
+                            .relative()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                    w.prevent_default();
+                                    let track_top = 186.0f32;
+                                    let rel = (f32::from(ev.position.y) - track_top - v_thumb_h * 0.5)
+                                        .clamp(0.0, v_travel);
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_y = (rel / v_travel) * max_scroll_y;
+                                        this.v_scroll_drag = Some((
+                                            f32::from(ev.position.y),
+                                            s.scroll_y,
+                                            v_travel,
+                                            max_scroll_y,
+                                        ));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("vscroll-thumb")
+                                    .absolute()
+                                    .left(px(1.0))
+                                    .top(px(v_thumb_top))
+                                    .w(px(8.0))
+                                    .h(px(v_thumb_h))
+                                    .rounded(px(4.0))
+                                    .bg(if v_dragging {
+                                        theme.accent
+                                    } else {
+                                        rgb(0xAAB5C4)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x8896A8)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                            cx.stop_propagation();
+                                            w.prevent_default();
+                                            if let DocumentTab::Sheet(s) = this.current_tab() {
+                                                this.v_scroll_drag = Some((
+                                                    f32::from(ev.position.y),
+                                                    s.scroll_y,
+                                                    v_travel,
+                                                    max_scroll_y,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("vscroll-step-down")
+                            .w(px(12.0))
+                            .h(px(14.0))
+                            .rounded(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_y += 120.0;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(
+                                LucideIcon::ChevronDown,
+                                10.5,
+                                theme.text_secondary,
+                            )),
+                    );
+
+                div()
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(container)
+                    .child(v_scrollbar)
+                    .into_any_element()
             }
             DocumentTab::Doc(doc) => {
                 // 每帧重绘前重置段落屏幕坐标缓存，确保跨段拖选与中文 IME 锚框实时精确

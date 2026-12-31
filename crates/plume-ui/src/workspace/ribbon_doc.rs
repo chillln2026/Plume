@@ -527,7 +527,7 @@ impl PlumeWorkspace {
                     .flex_row()
                     .items_stretch()
                     .gap(px(2.0))
-                    // 1. 剪贴板与段落增删
+                    // 1. 剪贴板与格式清理（现代 WPS 布局：粘贴 / 复制 / 剪切 / 清除格式）
                     .child(Self::ribbon_group(
                         "剪贴板",
                         theme,
@@ -563,48 +563,29 @@ impl PlumeWorkspace {
                                                 cx,
                                             ))
                                             .child(Self::ribbon_icon_btn(
-                                                "doc-del-para",
-                                                LucideIcon::Trash2,
-                                                "删段",
+                                                "doc-cut",
+                                                LucideIcon::Scissors,
+                                                "剪切",
                                                 false,
                                                 theme,
-                                                |this, w, cx| {
-                                                    if let DocumentTab::Doc(d) =
-                                                        this.current_tab_mut()
-                                                        && d.delete_active_paragraph()
-                                                            .unwrap_or(false)
-                                                    {
-                                                        this.status_hint = "已删除当前段落".to_string();
-                                                    }
-                                                    this.sync_doc_editor_from_active_doc(
-                                                        None,
-                                                        Some(w),
-                                                        cx,
-                                                    );
-                                                    this.focus_doc_editor(w, cx);
-                                                    cx.notify();
-                                                },
+                                                |this, w, cx| this.cut_action(w, cx),
                                                 cx,
                                             )),
                                     )
                                     .child(Self::ribbon_icon_btn(
-                                        "doc-add-para",
-                                        LucideIcon::Plus,
-                                        "新增段落",
+                                        "doc-clear-fmt",
+                                        LucideIcon::Eraser,
+                                        "清除格式",
                                         false,
                                         theme,
                                         |this, w, cx| {
-                                            let next_idx = if let DocumentTab::Doc(d) =
-                                                this.current_tab_mut()
-                                            {
-                                                d.add_paragraph_after_active("");
-                                                Some(d.active_paragraph)
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(idx) = next_idx {
-                                                this.begin_doc_paragraph_edit(idx, w, cx);
-                                            }
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.clear_paragraph_format(p),
+                                                w,
+                                                cx,
+                                            );
+                                            this.status_hint = "已恢复默认正文格式（Ctrl+Z 可撤销）".to_string();
+                                            cx.notify();
                                         },
                                         cx,
                                     )),
@@ -673,6 +654,20 @@ impl PlumeWorkspace {
                                         cx,
                                     ))
                                     .child(Self::ribbon_small_btn(
+                                        "doc-fn-kai",
+                                        "楷体",
+                                        cur_font.eq_ignore_ascii_case("KaiTi"),
+                                        theme,
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_family(p, "KaiTi"),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
                                         "doc-sz-wuhao",
                                         "五号",
                                         cur_size == 105,
@@ -722,6 +717,20 @@ impl PlumeWorkspace {
                                         |this, w, cx| {
                                             this.apply_doc_format_to_selection(
                                                 |st, p| st.set_paragraph_font_size(p, 160),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-sz-erhao",
+                                        "二号",
+                                        cur_size == 220,
+                                        theme,
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_size(p, 220),
                                                 w,
                                                 cx,
                                             );
@@ -1045,11 +1054,18 @@ impl PlumeWorkspace {
                                 true,
                                 cx,
                             ))
+                            .child(style_card(
+                                "doc-style-h3",
+                                ParagraphStyleKind::Heading3,
+                                12.0,
+                                true,
+                                cx,
+                            ))
                             .into_any_element(),
                     ))
-                    // 5. 查找替换与快捷插表
+                    // 5. 查找替换与快捷插入
                     .child(Self::ribbon_group(
-                        "查找与表格",
+                        "工具与插入",
                         theme,
                         div()
                             .flex()
@@ -1074,6 +1090,25 @@ impl PlumeWorkspace {
                                         this.status_hint =
                                             format!("已插入 3×3 表格 #{}", idx + 1);
                                     }
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(Self::ribbon_tall_btn(
+                                "doc-quick-pb",
+                                LucideIcon::SeparatorHorizontal,
+                                if has_page_break { "取消分页" } else { "分页符" },
+                                theme,
+                                |this, w, cx| {
+                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        let on = d.toggle_active_page_break();
+                                        this.status_hint = if on {
+                                            "已在当前段前插入强制分页符（Ctrl+Z 可撤销）".to_string()
+                                        } else {
+                                            "已取消当前段前分页符".to_string()
+                                        };
+                                    }
+                                    this.focus_doc_editor(w, cx);
                                     cx.notify();
                                 },
                                 cx,

@@ -16,10 +16,13 @@ pub use doc_editor::{DocEditorEvent, PlumeDocEditor, register_doc_editor_keybind
 pub use icons::{LucideIcon, PlumeAssets, lucide_icon};
 pub use text_input::{PlumeTextInput, TextInputEvent, register_text_input_keybindings};
 pub use theme::{OfficeMode, OfficeTheme};
-pub use workspace::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind};
+pub use workspace::{
+    DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind, register_workspace_keybindings,
+};
 
 /// 注册 Plume Office 界面所需的全部全局快捷键绑定。
 pub fn register_keybindings(cx: &mut App) {
+    register_workspace_keybindings(cx);
     register_text_input_keybindings(cx);
     register_doc_editor_keybindings(cx);
 }
@@ -41,6 +44,30 @@ mod tests {
         assert_eq!(doc_theme.accent, rgb(0x2B579A));
         assert_eq!(RibbonTab::tabs_for_mode(OfficeMode::Sheet).len(), 7);
         assert_eq!(RibbonTab::tabs_for_mode(OfficeMode::Doc).len(), 6);
+    }
+
+    #[test]
+    fn global_ctrl_keybindings_parse_cleanly_on_windows() {
+        for spec in [
+            "ctrl-z",
+            "ctrl-y",
+            "ctrl-shift-z",
+            "ctrl-s",
+            "ctrl-shift-s",
+            "ctrl-a",
+            "ctrl-c",
+            "ctrl-x",
+            "ctrl-v",
+            "ctrl-b",
+            "ctrl-i",
+            "ctrl-u",
+            "ctrl-f",
+            "ctrl-h",
+            "ctrl-w",
+        ] {
+            let ks = gpui::Keystroke::parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            assert!(ks.modifiers.control, "{spec} 应包含 control 修饰键");
+        }
     }
 
     #[test]

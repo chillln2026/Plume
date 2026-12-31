@@ -96,6 +96,103 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
+    /// 将焦点平滑交回当前模式对应的主编辑容器（Word 交回整篇编辑器，表格交回工作区焦点），保障快捷键与键入永不失效。
+    pub(super) fn restore_primary_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab() {
+            DocumentTab::Doc(_) => {
+                if self.doc_editing_table_cell.is_none() && !self.doc_find_open {
+                    self.focus_doc_editor(window, cx);
+                }
+            }
+            DocumentTab::Sheet(_) => {
+                if !self.cell_editing && !self.doc_find_open && !self.sheet_comment_open {
+                    window.focus(&self.workspace_focus, cx);
+                }
+            }
+        }
+    }
+
+    /// 快捷键 `Ctrl+A` 全选（表格选中当前已用数据区，Word 全选整篇正文）。
+    pub(super) fn select_all_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab_mut() {
+            DocumentTab::Sheet(sheet) => {
+                let (max_r, max_c) = sheet.state.used_bounds(sheet.active_sheet);
+                let end_r = max_r.max(20);
+                let end_c = max_c.max(10);
+                sheet.active_cell = plume_sheet::CellCoord::new(0, 0);
+                sheet.selection = plume_sheet::CellRange::new(
+                    plume_sheet::CellCoord::new(0, 0),
+                    plume_sheet::CellCoord::new(end_r, end_c),
+                );
+                self.status_hint = format!("已全选工作表区域 {}", sheet.selection.to_a1());
+                self.sync_formula_bar_from_active_cell(Some(window), cx);
+            }
+            DocumentTab::Doc(_) => {
+                self.doc_editor
+                    .update(cx, |ed, cx| ed.select_all_document(window, cx));
+                self.focus_doc_editor(window, cx);
+                self.status_hint = "已全选整篇文档".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 快捷键 `Ctrl+B` 切换加粗（支持表格选区与 Word 跨段选区）。
+    pub(super) fn toggle_bold_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    let _ = s.toggle_bold();
+                }
+            }
+            DocumentTab::Doc(_) => {
+                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 快捷键 `Ctrl+I` 切换斜体（支持表格选区与 Word 跨段选区）。
+    pub(super) fn toggle_italic_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    let _ = s.toggle_italic();
+                }
+            }
+            DocumentTab::Doc(_) => {
+                self.apply_doc_format_to_selection(
+                    |st, p| st.toggle_paragraph_italic(p),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 快捷键 `Ctrl+U` 切换下划线（支持表格选区与 Word 跨段选区）。
+    pub(super) fn toggle_underline_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    let _ = s.toggle_underline();
+                }
+            }
+            DocumentTab::Doc(_) => {
+                self.apply_doc_format_to_selection(
+                    |st, p| st.toggle_paragraph_underline(p),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     /// 将焦点平滑交回 Word 整篇直接编辑器（保持光标常驻可键入状态）。
     pub(super) fn focus_doc_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.current_tab(), DocumentTab::Doc(_)) && self.doc_editing_table_cell.is_none()
@@ -193,9 +290,13 @@ impl PlumeWorkspace {
                     }
                 }
                 if let Some(cur) = next_cursor {
+                    let latest_para_text = match self.current_tab() {
+                        DocumentTab::Doc(doc) => doc.state.paragraph_text(cur.para),
+                        DocumentTab::Sheet(_) => String::new(),
+                    };
                     self.record_wal(
                         "doc_edit",
-                        serde_json::json!({ "para": cur.para, "len": text.chars().count() }),
+                        serde_json::json!({ "para": cur.para, "text": latest_para_text }),
                     );
                     self.sync_doc_editor_from_active_doc(
                         Some(DocRange::collapsed(cur)),
@@ -822,7 +923,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 执行撤销操作并刷新视图、公式栏与 Word 连续编辑器镜像。
+    /// 执行撤销操作并刷新视图、公式栏与 Word 连续编辑器镜像（保持输入焦点不丢失）。
     pub(super) fn undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let res = match self.current_tab_mut() {
             DocumentTab::Sheet(s) => s.undo(),
@@ -834,13 +935,16 @@ impl PlumeWorkspace {
                 DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
                 DocumentTab::Doc(_) => {
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
+                    self.focus_doc_editor(window, cx);
                 }
             }
+        } else {
+            self.restore_primary_focus(window, cx);
         }
         cx.notify();
     }
 
-    /// 执行重做操作并刷新视图、公式栏与 Word 连续编辑器镜像。
+    /// 执行重做操作并刷新视图、公式栏与 Word 连续编辑器镜像（保持输入焦点不丢失）。
     pub(super) fn redo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let res = match self.current_tab_mut() {
             DocumentTab::Sheet(s) => s.redo(),
@@ -852,8 +956,11 @@ impl PlumeWorkspace {
                 DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
                 DocumentTab::Doc(_) => {
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
+                    self.focus_doc_editor(window, cx);
                 }
             }
+        } else {
+            self.restore_primary_focus(window, cx);
         }
         cx.notify();
     }

@@ -33,6 +33,8 @@ actions!(
         InputTab,
         InputShiftTab,
         InputCancel,
+        InputUndo,
+        InputRedo,
     ]
 );
 
@@ -58,6 +60,9 @@ pub fn register_text_input_keybindings(cx: &mut App) {
         KeyBinding::new("tab", InputTab, ctx),
         KeyBinding::new("shift-tab", InputShiftTab, ctx),
         KeyBinding::new("escape", InputCancel, ctx),
+        KeyBinding::new("ctrl-z", InputUndo, ctx),
+        KeyBinding::new("ctrl-y", InputRedo, ctx),
+        KeyBinding::new("ctrl-shift-z", InputRedo, ctx),
     ]);
 }
 
@@ -78,6 +83,10 @@ pub enum TextInputEvent {
     MoveOutUp,
     /// 多行模式下光标位于末行继续按下方向键（用于 Word 跨段向下移动光标）。
     MoveOutDown,
+    /// 用户在输入框聚焦状态下按下 `Ctrl+Z`（交由上层撤销或还原当前行内编辑）。
+    Undo,
+    /// 用户在输入框聚焦状态下按下 `Ctrl+Y` / `Ctrl+Shift+Z`（交由上层重做）。
+    Redo,
 }
 
 /// 轻量自研 GPUI 文本输入框（同时支持单行公式/查找编辑与多行无边框所见即所得 Word 段落编辑）。
@@ -349,6 +358,14 @@ impl PlumeTextInput {
             ));
             self.replace_text_in_range(None, "", window, cx);
         }
+    }
+
+    fn undo(&mut self, _: &InputUndo, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::Undo);
+    }
+
+    fn redo(&mut self, _: &InputRedo, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::Redo);
     }
 
     fn on_mouse_down(
@@ -1127,6 +1144,8 @@ impl Render for PlumeTextInput {
             .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::shift_tab))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

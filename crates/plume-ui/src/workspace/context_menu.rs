@@ -179,6 +179,12 @@ impl PlumeWorkspace {
                                     w.prevent_default();
                                     this.context_menu = None;
                                     handler(this, w, cx);
+                                    if matches!(this.current_tab(), DocumentTab::Doc(_))
+                                        && this.doc_editing_table_cell.is_none()
+                                        && !this.doc_find_open
+                                    {
+                                        this.focus_doc_editor(w, cx);
+                                    }
                                 }),
                             )
                             .child(
@@ -208,15 +214,17 @@ impl PlumeWorkspace {
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, w, cx| {
                     this.context_menu = None;
+                    this.restore_primary_focus(w, cx);
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, w, cx| {
                     this.context_menu = None;
+                    this.restore_primary_focus(w, cx);
                     cx.notify();
                 }),
             )

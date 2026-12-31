@@ -3946,6 +3946,7 @@ dependencies = [
  "plume-doc",
  "plume-io",
  "plume-sheet",
+ "rustc-hash 2.1.5",
  "serde_json",
  "unicode-segmentation",
  "windows 0.62.2",

@@ -21,7 +21,9 @@ use plume_sheet::{
 };
 
 use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
-use crate::doc_canvas::{render_doc_canvas, render_horizontal_ruler};
+use crate::doc_canvas::{
+    DocCanvasAction, DocCanvasOptions, render_doc_canvas, render_horizontal_ruler,
+};
 use crate::native_dialog::{open_office_file_dialog, save_office_file_dialog};
 use crate::sheet_canvas::{GridLayoutSnapshot, SheetPaintPayload, build_sheet_canvas};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
@@ -208,6 +210,8 @@ pub struct PlumeWorkspace {
     grid_layout: Rc<RefCell<GridLayoutSnapshot>>,
     /// 当前正在编辑的 Word 段落索引。
     doc_editing_para: Option<usize>,
+    /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
+    doc_editing_table_cell: Option<(usize, usize, usize)>,
     /// 状态栏即时提示消息（如保存成功、已撤销、公式插入等）。
     status_hint: String,
     /// 本地 WAL 预写日志器。
@@ -273,7 +277,7 @@ impl PlumeWorkspace {
             },
         );
 
-        // 订阅 Word 段落原位编辑器事件
+        // 订阅 Word 段落与表格单元格原位编辑器事件
         let sub_doc = cx.subscribe_in(
             &doc_input,
             window,
@@ -282,13 +286,14 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
-                    this.commit_active_doc_paragraph(val.clone(), window, cx);
+                    this.commit_active_doc_editor(val.clone(), window, cx);
                 }
                 TextInputEvent::TabSubmitted { value, .. } => {
-                    this.commit_active_doc_paragraph(value.clone(), window, cx);
+                    this.commit_active_doc_editor(value.clone(), window, cx);
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_editing_para = None;
+                    this.doc_editing_table_cell = None;
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
@@ -350,6 +355,7 @@ impl PlumeWorkspace {
             renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
             doc_editing_para: None,
+            doc_editing_table_cell: None,
             status_hint: "就绪".to_string(),
             wal,
             wal_entry_count,
@@ -475,10 +481,12 @@ impl PlumeWorkspace {
         let text = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
                 doc.active_paragraph = para_idx;
+                doc.active_table = None;
                 doc.state.paragraph_text(para_idx)
             }
             DocumentTab::Sheet(_) => return,
         };
+        self.doc_editing_table_cell = None;
         self.doc_editing_para = Some(para_idx);
         self.doc_input.update(cx, |input, cx| {
             input.set_text(text, Some(window), cx);
@@ -488,13 +496,60 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 提交当前 Word 段落编辑。
-    fn commit_active_doc_paragraph(
+    /// 激活指定嵌入式 Word 表格单元格的行内编辑。
+    fn begin_doc_table_cell_edit(
+        &mut self,
+        table_idx: usize,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match self.current_tab_mut() {
+            DocumentTab::Doc(doc) => {
+                doc.active_table = Some(table_idx);
+                doc.state.table_cell_text(table_idx, row, col)
+            }
+            DocumentTab::Sheet(_) => return,
+        };
+        self.doc_editing_para = None;
+        self.doc_editing_table_cell = Some((table_idx, row, col));
+        self.doc_input.update(cx, |input, cx| {
+            input.set_text(text, Some(window), cx);
+        });
+        let handle = self.doc_input.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// 提交当前 Word 段落或嵌入式表格单元格编辑。
+    fn commit_active_doc_editor(
         &mut self,
         value: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((t_idx, row, col)) = self.doc_editing_table_cell.take() {
+            if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                match doc.commit_table_cell_text(t_idx, row, col, value.clone()) {
+                    Ok(()) => {
+                        self.status_hint =
+                            format!("已更新表格 #{} 单元格 ({},{})", t_idx + 1, row + 1, col + 1);
+                    }
+                    Err(e) => {
+                        self.status_hint = format!("编辑表格失败: {e}");
+                    }
+                }
+            }
+            self.record_wal(
+                "edit_doc_table_cell",
+                serde_json::json!({ "table": t_idx, "row": row, "col": col }),
+            );
+            window.focus(&self.workspace_focus, cx);
+            cx.notify();
+            return;
+        }
+
         let Some(idx) = self.doc_editing_para.take() else {
             return;
         };
@@ -513,6 +568,80 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
+    /// 处理来自 A4 文档画布的段落、表格与懒分页回调事件。
+    fn handle_doc_canvas_action(
+        &mut self,
+        action: DocCanvasAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DocCanvasAction::EditParagraph(idx) => {
+                self.begin_doc_paragraph_edit(idx, window, cx);
+            }
+            DocCanvasAction::EditTableCell(t_idx, r, c) => {
+                self.begin_doc_table_cell_edit(t_idx, r, c, window, cx);
+            }
+            DocCanvasAction::AddTableRow(t_idx) => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    doc.active_table = Some(t_idx);
+                    match doc.add_row_to_table(t_idx) {
+                        Ok(rows) => {
+                            self.status_hint =
+                                format!("表格 #{} 已追加行（当前 {rows} 行）", t_idx + 1);
+                        }
+                        Err(e) => self.status_hint = format!("新增表格行失败: {e}"),
+                    }
+                }
+                cx.notify();
+            }
+            DocCanvasAction::RemoveTableRow(t_idx) => {
+                self.doc_editing_table_cell = None;
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    doc.active_table = Some(t_idx);
+                    match doc.remove_last_row_from_table(t_idx) {
+                        Ok(true) => {
+                            self.status_hint = format!("表格 #{} 已删除末行", t_idx + 1);
+                        }
+                        Ok(false) => {
+                            self.status_hint = "表格至少保留 1 行".to_string();
+                        }
+                        Err(e) => self.status_hint = format!("删除表格行失败: {e}"),
+                    }
+                }
+                cx.notify();
+            }
+            DocCanvasAction::AddTableCol(t_idx) => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    doc.active_table = Some(t_idx);
+                    match doc.add_col_to_table(t_idx) {
+                        Ok(()) => {
+                            self.status_hint = format!("表格 #{} 已新增一列", t_idx + 1);
+                        }
+                        Err(e) => self.status_hint = format!("新增表格列失败: {e}"),
+                    }
+                }
+                cx.notify();
+            }
+            DocCanvasAction::DeleteTable(t_idx) => {
+                self.doc_editing_table_cell = None;
+                if let DocumentTab::Doc(doc) = self.current_tab_mut()
+                    && doc.delete_table(t_idx)
+                {
+                    self.status_hint = format!("已删除嵌入式表格 #{}", t_idx + 1);
+                }
+                cx.notify();
+            }
+            DocCanvasAction::LoadMorePages => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    doc.load_more_pages();
+                    self.status_hint = format!("已扩展懒分页窗口至前 {} 页", doc.rendered_page_limit);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     /// 切换文档标签页并自动同步主题色、Ribbon 页签与公式栏状态。
     fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
@@ -520,6 +649,7 @@ impl PlumeWorkspace {
         }
         self.cell_editing = false;
         self.doc_editing_para = None;
+        self.doc_editing_table_cell = None;
         self.file_menu_open = false;
         self.filter_popup_col = None;
         self.format_painter = None;
@@ -3603,7 +3733,13 @@ impl PlumeWorkspace {
             }
             DocumentTab::Doc(doc) => {
                 if doc.show_ruler {
-                    render_horizontal_ruler(theme, doc.zoom)
+                    let active_p = doc.state.paragraph_view(doc.active_paragraph);
+                    let left_ind = active_p.as_ref().map(|p| p.indent_left_pt).unwrap_or(0.0);
+                    let first_ind = active_p
+                        .as_ref()
+                        .map(|p| p.first_line_indent_pt)
+                        .unwrap_or(0.0);
+                    render_horizontal_ruler(theme, doc.zoom, doc.page_margins, left_ind, first_ind)
                 } else {
                     div().into_any_element()
                 }
@@ -3691,17 +3827,19 @@ impl PlumeWorkspace {
             }
             DocumentTab::Doc(doc) => {
                 let ws_entity = cx.entity().downgrade();
-                render_doc_canvas(
-                    doc,
-                    theme,
-                    self.doc_editing_para,
-                    &self.doc_input,
-                    move |para_idx, window, cx| {
-                        let _ = ws_entity.update(cx, |this, cx| {
-                            this.begin_doc_paragraph_edit(para_idx, window, cx);
-                        });
-                    },
-                )
+                let opts = DocCanvasOptions {
+                    editing_para: self.doc_editing_para,
+                    editing_table_cell: self.doc_editing_table_cell,
+                    editor: &self.doc_input,
+                    find_query: "",
+                    find_matches: &[],
+                    active_match_index: 0,
+                };
+                render_doc_canvas(doc, theme, opts, move |action, window, cx| {
+                    let _ = ws_entity.update(cx, |this, cx| {
+                        this.handle_doc_canvas_action(action, window, cx);
+                    });
+                })
             }
         }
     }

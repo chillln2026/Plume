@@ -1,7 +1,8 @@
 //! 文字处理多页 A4 懒分页纸张画布、中文标点避头尾排版渲染、嵌入式表格与水平厘米标尺组件。
 
 use gpui::{
-    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, Pixels, Point, Window, div,
+    prelude::*, px, rgb,
 };
 use plume_doc::{
     A4_HEIGHT_PX, A4_WIDTH_PX, DocPage, FindMatch, PageBlock, PageMargins, ParagraphView,
@@ -13,12 +14,12 @@ use crate::text_input::PlumeTextInput;
 use crate::theme::{OfficeTheme, color_rgb_to_hsla};
 
 /// A4 文档画布向主工作台回调的用户交互动作。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DocCanvasAction {
-    /// 点击段落启动所见即所得行内编辑。
-    EditParagraph(usize),
-    /// 点击嵌入式表格单元格启动行内编辑 `(表格序号, 行, 列)`。
-    EditTableCell(usize, usize, usize),
+    /// 点击段落启动无边框所见即所得行内编辑 `(段落序号, 鼠标点击坐标)`。
+    EditParagraph(usize, Point<Pixels>),
+    /// 点击嵌入式表格单元格启动无边框行内编辑 `(表格序号, 行, 列, 鼠标点击坐标)`。
+    EditTableCell(usize, usize, usize, Point<Pixels>),
     /// 点击纸张空白区提交当前活动段落/单元格编辑并退出编辑态。
     CommitActiveEdit,
     /// 向指定表格末尾追加一行。
@@ -328,16 +329,13 @@ fn render_single_a4_page(
                     );
                 }
 
+                // 无边框、无底色跳变的 WPS / Word 纸面原位编辑：padding 与字体样式和静态渲染完全像素对齐
                 let para_el = if is_editing {
                     div()
                         .id(("doc-para-edit", p_idx))
                         .w_full()
-                        .px_2()
-                        .py(px(6.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(0xF6F9FE))
-                        .border_1()
-                        .border_color(theme.accent)
+                        .px_1()
+                        .py(px(1.5))
                         .font_family(para.font_family.clone())
                         .text_color(
                             para.text_color
@@ -346,6 +344,7 @@ fn render_single_a4_page(
                         )
                         .when(para.bold, |d| d.font_weight(FontWeight::BOLD))
                         .when(para.italic, |d| d.italic())
+                        .when(para.underline, |d| d.underline())
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             cx.stop_propagation();
                             window.prevent_default();
@@ -364,10 +363,14 @@ fn render_single_a4_page(
                     )
                     .id(("doc-para", p_idx))
                     .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         cx.stop_propagation();
                         window.prevent_default();
-                        on_click(DocCanvasAction::EditParagraph(p_idx), window, cx);
+                        on_click(
+                            DocCanvasAction::EditParagraph(p_idx, event.position),
+                            window,
+                            cx,
+                        );
                     })
                     .into_any_element()
                 };
@@ -463,6 +466,7 @@ fn render_wrapped_paragraph(
         container = container.underline();
     }
 
+    let _ = is_active;
     if is_focused_match {
         container = container
             .bg(rgb(0xFEF08A))
@@ -470,17 +474,10 @@ fn render_wrapped_paragraph(
             .border_color(rgb(0xD97706));
     } else if match_count > 0 {
         container = container.bg(rgb(0xFEF9C3));
-    } else if is_active {
-        container = container.bg(rgb(0xF3F7FD));
     }
 
     if para.text.is_empty() {
-        container = container.text_color(theme.text_muted).child(
-            div()
-                .w_full()
-                .pl(px(first_indent_px))
-                .child("（点击此处输入段落内容...）"),
-        );
+        container = container.child(div().w_full().min_h(px(line_h)));
     } else {
         for line in lines {
             let mut line_div = div().w_full().min_h(px(line_h)).whitespace_nowrap();
@@ -676,10 +673,8 @@ fn render_embedded_table(
                 .when(!is_header, |d| d.text_color(theme.text_primary));
 
             let cell_el = if is_cell_editing {
+                // 表格单元格原位编辑同样保持无额外蓝框，与 WPS / Word 表格体验一致
                 cell_box
-                    .bg(rgb(0xF6F9FE))
-                    .border_1()
-                    .border_color(theme.accent)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         cx.stop_propagation();
                         window.prevent_default();
@@ -688,11 +683,14 @@ fn render_embedded_table(
             } else {
                 cell_box
                     .cursor_text()
-                    .hover(|s| s.bg(rgb(0xF8FAFC)))
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, w, cx| {
                         cx.stop_propagation();
                         w.prevent_default();
-                        on_cell_click(DocCanvasAction::EditTableCell(t_idx, r_idx, c_idx), w, cx);
+                        on_cell_click(
+                            DocCanvasAction::EditTableCell(t_idx, r_idx, c_idx, event.position),
+                            w,
+                            cx,
+                        );
                     })
                     .child(
                         div()

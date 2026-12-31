@@ -1,7 +1,7 @@
 //! 文档编辑、文件读写、多标签切换、剪贴板互通、工作表重命名与 Word 查找替换动作。
 
-use gpui::{ClipboardItem, Context, Focusable, Window};
-use plume_doc::WordDocument;
+use gpui::{ClipboardItem, Context, Focusable, Pixels, Point, TextAlign, Window, rgb};
+use plume_doc::{TextAlignKind, WordDocument, paragraph_metrics_px};
 use plume_io::DocumentFormat;
 use plume_sheet::SheetDocument;
 
@@ -95,10 +95,22 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 激活指定 Word 段落的所见即所得行内编辑（切换段落前自动提交当前未保存的段落/表格编辑）。
+    /// 激活指定 Word 段落的所见即所得无边框行内编辑（光标默认落于段尾）。
     pub(super) fn begin_doc_paragraph_edit(
         &mut self,
         para_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_doc_paragraph_edit_at(para_idx, None, None, window, cx);
+    }
+
+    /// 激活指定 Word 段落的所见即所得无边框行内编辑（支持指定点击落点或光标字节偏移）。
+    pub(super) fn begin_doc_paragraph_edit_at(
+        &mut self,
+        para_idx: usize,
+        click_pos: Option<Point<Pixels>>,
+        cursor_override: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -106,26 +118,47 @@ impl PlumeWorkspace {
             let cur_val = self.doc_input.read(cx).text().to_string();
             self.commit_active_doc_editor(cur_val, window, cx);
         }
-        let (text, font_px) = match self.current_tab_mut() {
+        let (clamped_idx, text, font_px, line_h, text_align) = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
-                doc.active_paragraph = para_idx;
+                let clamped_idx = para_idx.min(doc.state.paragraph_count().saturating_sub(1));
+                doc.active_paragraph = clamped_idx;
                 doc.active_table = None;
                 let zoom = doc.zoom.clamp(0.6, 1.8);
-                let sz_pt = doc
+                let (font_px, line_h, align) = doc
                     .state
-                    .paragraph_view(para_idx)
-                    .map(|p| p.font_size_tenth_pt as f32 / 10.0)
-                    .unwrap_or(10.5);
-                let px_sz = (sz_pt * 1.333 * zoom).clamp(12.0, 42.0);
-                (doc.state.paragraph_text(para_idx), px_sz)
+                    .paragraph_view(clamped_idx)
+                    .map(|p| {
+                        let (base_f, base_lh) = paragraph_metrics_px(&p);
+                        let f = (base_f * zoom).clamp(10.0, 56.0);
+                        let lh = (base_lh * zoom).max(f + 4.0);
+                        let al = match p.alignment {
+                            TextAlignKind::Center => TextAlign::Center,
+                            TextAlignKind::Right => TextAlign::Right,
+                            _ => TextAlign::Left,
+                        };
+                        (f, lh, al)
+                    })
+                    .unwrap_or((14.0 * zoom, 21.0 * zoom, TextAlign::Left));
+                (
+                    clamped_idx,
+                    doc.state.paragraph_text(clamped_idx),
+                    font_px,
+                    line_h,
+                    align,
+                )
             }
             DocumentTab::Sheet(_) => return,
         };
+        let target_cursor = cursor_override.unwrap_or(text.len());
         self.doc_editing_table_cell = None;
-        self.doc_editing_para = Some(para_idx);
+        self.doc_editing_para = Some(clamped_idx);
         self.doc_input.update(cx, |input, cx| {
             input.font_size_px = font_px;
-            input.set_text(text, Some(window), cx);
+            input.custom_line_height_px = Some(line_h);
+            input.text_align = text_align;
+            input.accent_color = rgb(0x1F2329);
+            input.set_text_with_cursor(text, target_cursor, Some(window), cx);
+            input.pending_click_pos = click_pos;
         });
         let handle = self.doc_input.focus_handle(cx);
         window.focus(&handle, cx);
@@ -134,7 +167,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 激活指定嵌入式 Word 表格单元格的行内编辑（切换前自动提交原编辑内容）。
+    /// 激活指定嵌入式 Word 表格单元格的无边框行内编辑（光标默认落于末尾）。
     pub(super) fn begin_doc_table_cell_edit(
         &mut self,
         table_idx: usize,
@@ -143,16 +176,33 @@ impl PlumeWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_doc_table_cell_edit_at(table_idx, row, col, None, window, cx);
+    }
+
+    /// 激活指定嵌入式 Word 表格单元格的无边框行内编辑（支持精准点击落点）。
+    pub(super) fn begin_doc_table_cell_edit_at(
+        &mut self,
+        table_idx: usize,
+        row: usize,
+        col: usize,
+        click_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
             let cur_val = self.doc_input.read(cx).text().to_string();
             self.commit_active_doc_editor(cur_val, window, cx);
         }
-        let (text, font_px) = match self.current_tab_mut() {
+        let (text, font_px, line_h) = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
                 doc.active_table = Some(table_idx);
                 let zoom = doc.zoom.clamp(0.6, 1.8);
-                let px_sz = (12.5 * zoom).clamp(11.0, 22.0);
-                (doc.state.table_cell_text(table_idx, row, col), px_sz)
+                let px_sz = (12.5 * zoom).clamp(10.0, 22.0);
+                (
+                    doc.state.table_cell_text(table_idx, row, col),
+                    px_sz,
+                    (px_sz * 1.45).max(px_sz + 4.0),
+                )
             }
             DocumentTab::Sheet(_) => return,
         };
@@ -160,12 +210,154 @@ impl PlumeWorkspace {
         self.doc_editing_table_cell = Some((table_idx, row, col));
         self.doc_input.update(cx, |input, cx| {
             input.font_size_px = font_px;
+            input.custom_line_height_px = Some(line_h);
+            input.text_align = TextAlign::Left;
+            input.accent_color = rgb(0x1F2329);
             input.set_text(text, Some(window), cx);
+            input.pending_click_pos = click_pos;
         });
         let handle = self.doc_input.focus_handle(cx);
         window.focus(&handle, cx);
         window.prevent_default();
         cx.notify();
+    }
+
+    /// Word 段落按 `Enter` 在光标处自然分段并无缝跳转至新段首（与 WPS / Word 一致）。
+    pub(super) fn split_active_doc_paragraph_on_enter(
+        &mut self,
+        full_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_editing_table_cell.is_some() {
+            self.commit_active_doc_editor(full_text, window, cx);
+            return;
+        }
+        let Some(p_idx) = self.doc_editing_para else {
+            return;
+        };
+        let split_at = self.doc_input.read(cx).cursor_offset().min(full_text.len());
+        let split_at = if full_text.is_char_boundary(split_at) {
+            split_at
+        } else {
+            full_text.len()
+        };
+        let left = full_text[..split_at].to_string();
+        let right = full_text[split_at..].to_string();
+
+        self.doc_editing_para = None;
+        let next_idx = if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            let _ = doc.commit_paragraph_text(p_idx, left);
+            doc.active_paragraph = p_idx;
+            doc.add_paragraph_after_active(&right);
+            Some(doc.active_paragraph)
+        } else {
+            None
+        };
+        self.record_wal(
+            "split_paragraph",
+            serde_json::json!({ "paragraph": p_idx }),
+        );
+        if let Some(idx) = next_idx {
+            self.begin_doc_paragraph_edit_at(idx, None, Some(0), window, cx);
+        }
+    }
+
+    /// Word 段落段首按 `Backspace` 时无缝向上合并到前一段末尾。
+    pub(super) fn merge_doc_paragraph_with_prev(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p_idx) = self.doc_editing_para else {
+            return;
+        };
+        if p_idx == 0 {
+            return;
+        }
+        let cur_text = self.doc_input.read(cx).text().to_string();
+        self.doc_editing_para = None;
+        let join_pos = if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            let prev_text = doc.state.paragraph_text(p_idx - 1);
+            let join_offset = prev_text.len();
+            let merged = format!("{prev_text}{cur_text}");
+            doc.active_paragraph = p_idx;
+            let _ = doc.delete_active_paragraph();
+            let _ = doc.commit_paragraph_text(p_idx - 1, merged);
+            doc.active_paragraph = p_idx - 1;
+            Some(join_offset)
+        } else {
+            None
+        };
+        if let Some(offset) = join_pos {
+            self.begin_doc_paragraph_edit_at(p_idx - 1, None, Some(offset), window, cx);
+        }
+    }
+
+    /// Word 段落按 `↑` / `↓` 到达首行/末行边界时平滑跨段移动光标。
+    pub(super) fn step_doc_paragraph_vertical(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p_idx) = self.doc_editing_para else {
+            return;
+        };
+        let para_count = match self.current_tab() {
+            DocumentTab::Doc(doc) => doc.state.paragraph_count(),
+            DocumentTab::Sheet(_) => return,
+        };
+        let target = p_idx as isize + delta;
+        if target < 0 || target as usize >= para_count {
+            return;
+        }
+        let target_idx = target as usize;
+        // 向上进入前一段落末尾，向下进入下一段落开头
+        let cursor_opt = if delta > 0 { Some(0) } else { None };
+        self.begin_doc_paragraph_edit_at(target_idx, None, cursor_opt, window, cx);
+    }
+
+    /// 嵌入式 Word 表格编辑态按 `Tab` / `Shift+Tab` 自动跳转相邻单元格。
+    pub(super) fn handle_doc_editor_tab(
+        &mut self,
+        value: String,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((t_idx, r, c)) = self.doc_editing_table_cell {
+            self.commit_active_doc_editor(value, window, cx);
+            let next_cell = match self.current_tab() {
+                DocumentTab::Doc(doc) => doc
+                    .state
+                    .body_blocks_view()
+                    .into_iter()
+                    .find_map(|b| match b {
+                        plume_doc::BodyBlockView::Table(t) if t.table_index == t_idx => {
+                            let rows = t.rows.len();
+                            let cols = t.rows.first().map(Vec::len).unwrap_or(0);
+                            if rows == 0 || cols == 0 {
+                                return None;
+                            }
+                            let flat = r * cols + c;
+                            let next_flat = if shift {
+                                flat.checked_sub(1)?
+                            } else {
+                                (flat + 1 < rows * cols).then_some(flat + 1)?
+                            };
+                            Some((t_idx, next_flat / cols, next_flat % cols))
+                        }
+                        _ => None,
+                    }),
+                DocumentTab::Sheet(_) => None,
+            };
+            if let Some((nt, nr, nc)) = next_cell {
+                self.begin_doc_table_cell_edit(nt, nr, nc, window, cx);
+            }
+            return;
+        }
+        self.commit_active_doc_editor(value, window, cx);
     }
 
     /// 提交当前 Word 段落或嵌入式表格单元格编辑。
@@ -222,11 +414,11 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         match action {
-            DocCanvasAction::EditParagraph(idx) => {
-                self.begin_doc_paragraph_edit(idx, window, cx);
+            DocCanvasAction::EditParagraph(idx, pos) => {
+                self.begin_doc_paragraph_edit_at(idx, Some(pos), None, window, cx);
             }
-            DocCanvasAction::EditTableCell(t_idx, r, c) => {
-                self.begin_doc_table_cell_edit(t_idx, r, c, window, cx);
+            DocCanvasAction::EditTableCell(t_idx, r, c, pos) => {
+                self.begin_doc_table_cell_edit_at(t_idx, r, c, Some(pos), window, cx);
             }
             DocCanvasAction::CommitActiveEdit => {
                 if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {

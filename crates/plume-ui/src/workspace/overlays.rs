@@ -2,8 +2,9 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
-    Window, div, prelude::*, px,
+    TextAlign, Window, div, prelude::*, px,
 };
+use plume_doc::{TextAlignKind, paragraph_metrics_px};
 use plume_io::col_to_name;
 use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions};
 
@@ -96,6 +97,26 @@ impl PlumeWorkspace {
                 container.into_any_element()
             }
             DocumentTab::Doc(doc) => {
+                // 编辑态下实时同步字号、行高与对齐方式（用户在功能区修改居中/字号/行距时即刻生效）
+                if let Some(p_idx) = self.doc_editing_para
+                    && let Some(para) = doc.state.paragraph_view(p_idx)
+                {
+                    let zoom = doc.zoom.clamp(0.6, 1.8);
+                    let (base_f, base_lh) = paragraph_metrics_px(&para);
+                    let font_px = (base_f * zoom).clamp(10.0, 56.0);
+                    let line_h = (base_lh * zoom).max(font_px + 4.0);
+                    let align = match para.alignment {
+                        TextAlignKind::Center => TextAlign::Center,
+                        TextAlignKind::Right => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    self.doc_input.update(cx, |input, _| {
+                        input.font_size_px = font_px;
+                        input.custom_line_height_px = Some(line_h);
+                        input.text_align = align;
+                    });
+                }
+
                 let ws_entity = cx.entity().downgrade();
                 let find_query = if self.doc_find_open {
                     self.doc_find_input.read(cx).text().to_string()

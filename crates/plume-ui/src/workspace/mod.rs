@@ -266,10 +266,10 @@ impl PlumeWorkspace {
         let workspace_focus = cx.focus_handle();
         let formula_input = cx.new(|cx| PlumeTextInput::new("输入数值、文本或 =公式...", cx));
         let doc_input = cx.new(|cx| {
-            let mut input = PlumeTextInput::new("在此输入段落内容，Enter 确认，Esc 取消...", cx);
+            let mut input = PlumeTextInput::new("", cx);
             input.font_size_px = 14.0;
             input.multiline = true;
-            input.accent_color = rgb(0x2B579A);
+            input.accent_color = rgb(0x1F2329);
             input
         });
         let sheet_rename_input = cx.new(|cx| {
@@ -346,10 +346,13 @@ impl PlumeWorkspace {
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
             },
         );
 
-        // 订阅 Word 段落与表格单元格原位编辑器事件
+        // 订阅 Word 段落与表格单元格无边框原位编辑器事件（支持 Enter 分段、Backspace 合并、↑↓ 跨段与 Tab 切格）
         let sub_doc = cx.subscribe_in(
             &doc_input,
             window,
@@ -358,16 +361,23 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
-                    this.commit_active_doc_editor(val.clone(), window, cx);
+                    this.split_active_doc_paragraph_on_enter(val.clone(), window, cx);
                 }
-                TextInputEvent::TabSubmitted { value, .. } => {
-                    this.commit_active_doc_editor(value.clone(), window, cx);
+                TextInputEvent::TabSubmitted { value, shift } => {
+                    this.handle_doc_editor_tab(value.clone(), *shift, window, cx);
+                }
+                TextInputEvent::BackspaceAtStart => {
+                    this.merge_doc_paragraph_with_prev(window, cx);
+                }
+                TextInputEvent::MoveOutUp => {
+                    this.step_doc_paragraph_vertical(-1, window, cx);
+                }
+                TextInputEvent::MoveOutDown => {
+                    this.step_doc_paragraph_vertical(1, window, cx);
                 }
                 TextInputEvent::Cancelled => {
-                    this.doc_editing_para = None;
-                    this.doc_editing_table_cell = None;
-                    window.focus(&this.workspace_focus, cx);
-                    cx.notify();
+                    let cur_val = this.doc_input.read(cx).text().to_string();
+                    this.commit_active_doc_editor(cur_val, window, cx);
                 }
             },
         );
@@ -391,6 +401,9 @@ impl PlumeWorkspace {
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
             },
         );
 
@@ -416,6 +429,9 @@ impl PlumeWorkspace {
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
             },
         );
         let sub_doc_replace = cx.subscribe_in(
@@ -437,6 +453,9 @@ impl PlumeWorkspace {
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
             },
         );
 

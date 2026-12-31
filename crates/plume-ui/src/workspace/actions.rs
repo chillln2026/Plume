@@ -44,6 +44,8 @@ impl PlumeWorkspace {
         });
         let handle = self.formula_input.focus_handle(cx);
         window.focus(&handle, cx);
+        // 阻止鼠标事件冒泡至根容器触发 track_focus 抢回焦点
+        window.prevent_default();
         cx.notify();
     }
 
@@ -93,32 +95,46 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 激活指定 Word 段落的所见即所得行内编辑。
+    /// 激活指定 Word 段落的所见即所得行内编辑（切换段落前自动提交当前未保存的段落/表格编辑）。
     pub(super) fn begin_doc_paragraph_edit(
         &mut self,
         para_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = match self.current_tab_mut() {
+        if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+            let cur_val = self.doc_input.read(cx).text().to_string();
+            self.commit_active_doc_editor(cur_val, window, cx);
+        }
+        let (text, font_px) = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
                 doc.active_paragraph = para_idx;
                 doc.active_table = None;
-                doc.state.paragraph_text(para_idx)
+                let zoom = doc.zoom.clamp(0.6, 1.8);
+                let sz_pt = doc
+                    .state
+                    .paragraph_view(para_idx)
+                    .map(|p| p.font_size_tenth_pt as f32 / 10.0)
+                    .unwrap_or(10.5);
+                let px_sz = (sz_pt * 1.333 * zoom).clamp(12.0, 42.0);
+                (doc.state.paragraph_text(para_idx), px_sz)
             }
             DocumentTab::Sheet(_) => return,
         };
         self.doc_editing_table_cell = None;
         self.doc_editing_para = Some(para_idx);
         self.doc_input.update(cx, |input, cx| {
+            input.font_size_px = font_px;
             input.set_text(text, Some(window), cx);
         });
         let handle = self.doc_input.focus_handle(cx);
         window.focus(&handle, cx);
+        // 阻止鼠标事件冒泡至 plume-root 时由 track_focus 抢走输入框焦点
+        window.prevent_default();
         cx.notify();
     }
 
-    /// 激活指定嵌入式 Word 表格单元格的行内编辑。
+    /// 激活指定嵌入式 Word 表格单元格的行内编辑（切换前自动提交原编辑内容）。
     pub(super) fn begin_doc_table_cell_edit(
         &mut self,
         table_idx: usize,
@@ -127,20 +143,28 @@ impl PlumeWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = match self.current_tab_mut() {
+        if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+            let cur_val = self.doc_input.read(cx).text().to_string();
+            self.commit_active_doc_editor(cur_val, window, cx);
+        }
+        let (text, font_px) = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
                 doc.active_table = Some(table_idx);
-                doc.state.table_cell_text(table_idx, row, col)
+                let zoom = doc.zoom.clamp(0.6, 1.8);
+                let px_sz = (12.5 * zoom).clamp(11.0, 22.0);
+                (doc.state.table_cell_text(table_idx, row, col), px_sz)
             }
             DocumentTab::Sheet(_) => return,
         };
         self.doc_editing_para = None;
         self.doc_editing_table_cell = Some((table_idx, row, col));
         self.doc_input.update(cx, |input, cx| {
+            input.font_size_px = font_px;
             input.set_text(text, Some(window), cx);
         });
         let handle = self.doc_input.focus_handle(cx);
         window.focus(&handle, cx);
+        window.prevent_default();
         cx.notify();
     }
 
@@ -203,6 +227,12 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::EditTableCell(t_idx, r, c) => {
                 self.begin_doc_table_cell_edit(t_idx, r, c, window, cx);
+            }
+            DocCanvasAction::CommitActiveEdit => {
+                if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+                    let cur_val = self.doc_input.read(cx).text().to_string();
+                    self.commit_active_doc_editor(cur_val, window, cx);
+                }
             }
             DocCanvasAction::AddTableRow(t_idx) => {
                 if let DocumentTab::Doc(doc) = self.current_tab_mut() {
@@ -543,6 +573,7 @@ impl PlumeWorkspace {
         });
         let handle = self.sheet_rename_input.focus_handle(cx);
         window.focus(&handle, cx);
+        window.prevent_default();
         cx.notify();
     }
 
@@ -587,6 +618,7 @@ impl PlumeWorkspace {
         });
         let handle = self.formula_input.focus_handle(cx);
         window.focus(&handle, cx);
+        window.prevent_default();
         self.status_hint = format!("已补全函数 {func_name}()");
         cx.notify();
     }
@@ -606,6 +638,7 @@ impl PlumeWorkspace {
             self.doc_find_input.focus_handle(cx)
         };
         window.focus(&target, cx);
+        window.prevent_default();
         cx.notify();
     }
 

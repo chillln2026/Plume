@@ -268,6 +268,8 @@ impl PlumeWorkspace {
         let doc_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("在此输入段落内容，Enter 确认，Esc 取消...", cx);
             input.font_size_px = 14.0;
+            input.multiline = true;
+            input.accent_color = rgb(0x2B579A);
             input
         });
         let sheet_rename_input = cx.new(|cx| {

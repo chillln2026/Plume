@@ -19,6 +19,8 @@ pub enum DocCanvasAction {
     EditParagraph(usize),
     /// 点击嵌入式表格单元格启动行内编辑 `(表格序号, 行, 列)`。
     EditTableCell(usize, usize, usize),
+    /// 点击纸张空白区提交当前活动段落/单元格编辑并退出编辑态。
+    CommitActiveEdit,
     /// 向指定表格末尾追加一行。
     AddTableRow(usize),
     /// 删除指定表格末行。
@@ -93,29 +95,29 @@ pub fn render_horizontal_ruler(
         );
     }
 
-    // 首行缩进上三角滑标（▼）与左缩进下三角滑标（▲）
+    // 首行缩进上三角滑标（▼）与左缩进下三角滑标（▲）分置上下边缘避免遮挡刻度数字
     ruler_ticks = ruler_ticks
         .child(
             div()
                 .absolute()
-                .top(px(-1.0))
+                .top(px(-2.0))
                 .left(px(first_indent_px))
-                .text_size(px(8.0))
+                .text_size(px(7.0))
                 .text_color(theme.accent)
                 .child("▼"),
         )
         .child(
             div()
                 .absolute()
-                .bottom(px(-1.0))
+                .bottom(px(-2.0))
                 .left(px(left_indent_px))
-                .text_size(px(8.0))
+                .text_size(px(7.0))
                 .text_color(rgb(0x64748B))
                 .child("▲"),
         );
 
     div()
-        .h(px(24.0))
+        .h(px(26.0))
         .w_full()
         .bg(theme.header_bg)
         .border_b_1()
@@ -126,7 +128,7 @@ pub fn render_horizontal_ruler(
         .child(
             div()
                 .w(px(paper_w))
-                .h(px(18.0))
+                .h(px(20.0))
                 .bg(rgb(0xE1E6EE))
                 .border_1()
                 .border_color(theme.border_subtle)
@@ -241,6 +243,9 @@ pub fn render_doc_canvas(
         );
     }
 
+    let has_active_edit = opts.editing_para.is_some() || opts.editing_table_cell.is_some();
+    let on_bg_commit = on_action.clone();
+
     div()
         .id("doc-workspace-scroll")
         .flex_1()
@@ -252,6 +257,11 @@ pub fn render_doc_canvas(
         .items_center()
         .py(px(24.0))
         .px(px(24.0))
+        .when(has_active_edit, |d| {
+            d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_bg_commit(DocCanvasAction::CommitActiveEdit, window, cx);
+            })
+        })
         .child(pages_stack)
         .into_any_element()
 }
@@ -322,13 +332,24 @@ fn render_single_a4_page(
                     div()
                         .id(("doc-para-edit", p_idx))
                         .w_full()
-                        .min_h(px(30.0 * zoom))
                         .px_2()
-                        .py_1()
-                        .rounded(px(3.0))
+                        .py(px(6.0))
+                        .rounded(px(4.0))
                         .bg(rgb(0xF6F9FE))
                         .border_1()
                         .border_color(theme.accent)
+                        .font_family(para.font_family.clone())
+                        .text_color(
+                            para.text_color
+                                .map(color_rgb_to_hsla)
+                                .unwrap_or_else(|| theme.text_primary.into()),
+                        )
+                        .when(para.bold, |d| d.font_weight(FontWeight::BOLD))
+                        .when(para.italic, |d| d.italic())
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        })
                         .child(opts.editor.clone())
                         .into_any_element()
                 } else {
@@ -344,6 +365,8 @@ fn render_single_a4_page(
                     .id(("doc-para", p_idx))
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
                         on_click(DocCanvasAction::EditParagraph(p_idx), window, cx);
                     })
                     .into_any_element()
@@ -460,7 +483,7 @@ fn render_wrapped_paragraph(
         );
     } else {
         for line in lines {
-            let mut line_div = div().w_full().min_h(px(line_h));
+            let mut line_div = div().w_full().min_h(px(line_h)).whitespace_nowrap();
             if line.is_first_line && first_indent_px > 0.5 {
                 line_div = line_div.pl(px(first_indent_px));
             }
@@ -657,19 +680,31 @@ fn render_embedded_table(
                     .bg(rgb(0xF6F9FE))
                     .border_1()
                     .border_color(theme.accent)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    })
                     .child(editor.clone())
             } else {
                 cell_box
                     .cursor_text()
                     .hover(|s| s.bg(rgb(0xF8FAFC)))
                     .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        w.prevent_default();
                         on_cell_click(DocCanvasAction::EditTableCell(t_idx, r_idx, c_idx), w, cx);
                     })
-                    .child(if cell_text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        cell_text.clone()
-                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(if cell_text.is_empty() {
+                                " ".to_string()
+                            } else {
+                                cell_text.clone()
+                            }),
+                    )
             };
 
             row_div = row_div.child(cell_el);

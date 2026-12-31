@@ -79,6 +79,10 @@ impl PlumeWorkspace {
                             .flex()
                             .items_center()
                             .shadow_sm()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            })
                             .child(self.formula_input.clone()),
                     );
                 }

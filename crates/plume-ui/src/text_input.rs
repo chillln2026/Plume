@@ -1,13 +1,14 @@
-//! 轻量 GPUI 原生单行文本输入框控件，完整支持 Windows 中文 IME 组合输入、光标选区与剪贴板操作。
+//! 轻量 GPUI 原生单行/多行文本输入框控件，支持 Windows 中文 IME 精确定位、自动折行测高、光标选区与剪贴板操作。
 
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, hsla, point, prelude::*, px, relative, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Rgba, SharedString, Size, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -18,6 +19,8 @@ actions!(
         InputDelete,
         InputLeft,
         InputRight,
+        InputUp,
+        InputDown,
         InputSelectLeft,
         InputSelectRight,
         InputSelectAll,
@@ -41,6 +44,8 @@ pub fn register_text_input_keybindings(cx: &mut App) {
         KeyBinding::new("delete", InputDelete, ctx),
         KeyBinding::new("left", InputLeft, ctx),
         KeyBinding::new("right", InputRight, ctx),
+        KeyBinding::new("up", InputUp, ctx),
+        KeyBinding::new("down", InputDown, ctx),
         KeyBinding::new("shift-left", InputSelectLeft, ctx),
         KeyBinding::new("shift-right", InputSelectRight, ctx),
         KeyBinding::new("ctrl-a", InputSelectAll, ctx),
@@ -69,7 +74,7 @@ pub enum TextInputEvent {
     Cancelled,
 }
 
-/// 轻量自研 GPUI 文本输入框（用于公式栏、单元格原位编辑与 Word 段落编辑）。
+/// 轻量自研 GPUI 文本输入框（同时支持单行公式/查找编辑与多行自动折行 Word 段落编辑）。
 pub struct PlumeTextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -77,17 +82,24 @@ pub struct PlumeTextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedLine>,
+    last_wrapped: Option<WrappedLine>,
+    last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    /// 单行模式下的水平滚动偏移（确保长公式末尾光标始终可见）。
+    scroll_x: Pixels,
     is_selecting: bool,
-    /// 可选自定义字体大小（像素），默认 `13.0`。
+    /// 自定义字体大小（像素），默认 `13.0`。
     pub font_size_px: f32,
+    /// 是否启用多行自动折行并按内容自动撑开高度（Word 段落与表格单元格编辑开启）。
+    pub multiline: bool,
+    /// 光标与选区主题强调色（表格绿 `#1D6F42` / 文字蓝 `#2B579A`）。
+    pub accent_color: Rgba,
 }
 
 impl EventEmitter<TextInputEvent> for PlumeTextInput {}
 
 impl PlumeTextInput {
-    /// 创建带占位提示文本的新输入框。
+    /// 创建带占位提示文本的新输入框（默认单行模式）。
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -96,11 +108,22 @@ impl PlumeTextInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
-            last_layout: None,
+            last_wrapped: None,
+            last_line_height: px(20.0),
             last_bounds: None,
+            scroll_x: px(0.0),
             is_selecting: false,
             font_size_px: 13.0,
+            multiline: false,
+            accent_color: rgb(0x1D6F42),
         }
+    }
+
+    /// 计算当前配置下的单行视觉行高（像素）。
+    #[inline]
+    fn computed_line_height(&self) -> Pixels {
+        let mult = if self.multiline { 1.55 } else { 1.38 };
+        px((self.font_size_px * mult).max(self.font_size_px + 5.0))
     }
 
     /// 读取当前完整文本。
@@ -109,20 +132,26 @@ impl PlumeTextInput {
     }
 
     /// 以编程方式设置文本内容并将光标移至末尾。
-    pub fn set_text(&mut self, text: impl Into<SharedString>, window: Option<&Window>, cx: &mut Context<Self>) {
+    pub fn set_text(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
         let next: SharedString = text.into();
         let len = next.len();
         self.content = next;
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
         if let Some(w) = window {
             w.notify_text_input_changed(&self.focus_handle);
         }
         cx.notify();
     }
 
-    /// 在末尾追加文本（例如快捷插入 `=SUM(`）。
+    /// 在当前光标处插入文本。
     pub fn insert_text_at_cursor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_text_in_range(None, text, window, cx);
     }
@@ -140,6 +169,52 @@ impl PlumeTextInput {
             self.move_to(self.next_boundary(self.selected_range.end), window, cx);
         } else {
             self.move_to(self.selected_range.end, window, cx);
+        }
+    }
+
+    fn up(&mut self, _: &InputUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.move_to(0, window, cx);
+            return;
+        }
+        if let Some(ref wrapped) = self.last_wrapped {
+            let lh = self.last_line_height;
+            let cur = clamp_char_boundary(&wrapped.text, self.cursor_offset());
+            if let Some(pos) = wrapped.position_for_index(cur, lh) {
+                if pos.y >= lh * 0.5 {
+                    let target_pt = point(pos.x, (pos.y - lh).max(px(0.0)) + lh * 0.5);
+                    let idx = match wrapped.closest_index_for_position(target_pt, lh) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    self.move_to(idx, window, cx);
+                } else {
+                    self.move_to(0, window, cx);
+                }
+            }
+        }
+    }
+
+    fn down(&mut self, _: &InputDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.move_to(self.content.len(), window, cx);
+            return;
+        }
+        if let Some(ref wrapped) = self.last_wrapped {
+            let lh = self.last_line_height;
+            let total_h = wrapped.size(lh).height;
+            let cur = clamp_char_boundary(&wrapped.text, self.cursor_offset());
+            if let Some(pos) = wrapped.position_for_index(cur, lh) {
+                let next_y = pos.y + lh;
+                if next_y < total_h {
+                    let target_pt = point(pos.x, next_y + lh * 0.5);
+                    let idx = match wrapped.closest_index_for_position(target_pt, lh) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    self.move_to(idx, window, cx);
+                } else {
+                    self.move_to(self.content.len(), window, cx);
+                }
+            }
         }
     }
 
@@ -238,12 +313,15 @@ impl PlumeTextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
+        window.prevent_default();
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
+        let idx = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to(idx, window, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+            self.move_to(idx, window, cx);
         }
     }
 
@@ -258,12 +336,13 @@ impl PlumeTextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let idx = self.index_for_mouse_position(event.position);
+            self.select_to(idx, window, cx);
         }
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = clamp_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -282,18 +361,25 @@ impl PlumeTextInput {
         if self.content.is_empty() {
             return 0;
         }
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
+        let (Some(bounds), Some(wrapped)) = (self.last_bounds.as_ref(), self.last_wrapped.as_ref())
         else {
             return self.content.len();
         };
-        if position.x <= bounds.left() {
-            return 0;
-        }
-        line.closest_index_for_x(position.x - bounds.left())
+        let local_x = (position.x - bounds.left() + self.scroll_x).max(px(0.0));
+        let local_y = if self.multiline {
+            (position.y - bounds.top()).max(px(0.0))
+        } else {
+            px(0.0)
+        };
+        let idx = match wrapped.closest_index_for_position(point(local_x, local_y), self.last_line_height)
+        {
+            Ok(i) | Err(i) => i,
+        };
+        clamp_char_boundary(&self.content, idx)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = clamp_char_boundary(&self.content, offset);
         if self.selection_reversed {
             self.selected_range.start = clamped;
         } else {
@@ -431,10 +517,15 @@ impl EntityInputHandler for PlumeTextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let next =
-            format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        let clean = new_text.replace(['\r', '\n'], "");
+        let next = format!(
+            "{}{}{}",
+            &self.content[..range.start],
+            clean,
+            &self.content[range.end..]
+        );
         self.content = next.clone().into();
-        let caret = range.start + new_text.len();
+        let caret = range.start + clean.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -457,8 +548,12 @@ impl EntityInputHandler for PlumeTextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let next =
-            format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        let next = format!(
+            "{}{}{}",
+            &self.content[..range.start],
+            new_text,
+            &self.content[range.end..]
+        );
         self.content = next.clone().into();
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
@@ -488,32 +583,45 @@ impl EntityInputHandler for PlumeTextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let v_pad = ((bounds.size.height - px(self.font_size_px + 4.0)) * 0.5).max(px(1.0));
-        let top = bounds.top() + v_pad;
-        let bottom = (bounds.bottom() - v_pad).max(top + px(self.font_size_px));
+        let lh = self.last_line_height;
+        let fallback_top = bounds.top() + px(1.0);
+        let fallback_bot = (fallback_top + lh).min(bounds.bottom().max(fallback_top + px(14.0)));
 
-        // 即使首字符尚未完成首帧整形，也返回精确落在输入框内的光标锚框，防止中文 IME 候选框跳至屏幕左上角
-        let Some(last_layout) = self.last_layout.as_ref() else {
+        // 首字符尚未完成首帧整形时返回精确锚框，避免中文 IME 候选框跳至屏幕左上角
+        let Some(wrapped) = self.last_wrapped.as_ref() else {
             return Some(Bounds::from_corners(
-                point(bounds.left(), top),
-                point(bounds.left() + px(2.0), bottom),
+                point(bounds.left(), fallback_top),
+                point(bounds.left() + px(2.0), fallback_bot),
             ));
         };
         if self.content.is_empty() {
             return Some(Bounds::from_corners(
-                point(bounds.left(), top),
-                point(bounds.left() + px(2.0), bottom),
+                point(bounds.left(), fallback_top),
+                point(bounds.left() + px(2.0), fallback_bot),
             ));
         }
 
         let range = self.range_from_utf16(&range_utf16);
-        let safe_start = clamp_char_boundary(&last_layout.text, range.start);
-        let safe_end = clamp_char_boundary(&last_layout.text, range.end);
-        let x0 = last_layout.x_for_index(safe_start);
-        let x1 = last_layout.x_for_index(safe_end).max(x0 + px(1.5));
+        let safe_start = clamp_char_boundary(&wrapped.text, range.start);
+        let safe_end = clamp_char_boundary(&wrapped.text, range.end);
+        let p0 = wrapped
+            .position_for_index(safe_start, lh)
+            .unwrap_or(point(px(0.0), px(0.0)));
+        let p1 = wrapped.position_for_index(safe_end, lh).unwrap_or(p0);
+        let y_off = if self.multiline {
+            p0.y
+        } else {
+            ((bounds.size.height - lh) * 0.5).max(px(0.0))
+        };
+        let x0 = (p0.x - self.scroll_x).max(px(0.0));
+        let x1 = if (p1.y - p0.y).abs() < px(1.0) {
+            (p1.x - self.scroll_x).max(x0 + px(1.5))
+        } else {
+            x0 + px(2.0)
+        };
         Some(Bounds::from_corners(
-            point(bounds.left() + x0, top),
-            point(bounds.left() + x1, bottom),
+            point(bounds.left() + x0, bounds.top() + y_off),
+            point(bounds.left() + x1, bounds.top() + y_off + lh),
         ))
     }
 
@@ -531,17 +639,67 @@ impl EntityInputHandler for PlumeTextInput {
 
     fn character_index_for_point(
         &mut self,
-        point: Point<Pixels>,
+        point_pos: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
-        }
-        let utf8_idx = last_layout.closest_index_for_x(line_point.x);
+        let utf8_idx = self.index_for_mouse_position(point_pos);
         Some(self.offset_to_utf16(utf8_idx))
+    }
+}
+
+/// 构造当前输入框对应的 `TextRun` 列表（含 IME 组合态下划线标记）。
+fn build_input_runs(
+    content: &SharedString,
+    placeholder: &SharedString,
+    marked_range: Option<&Range<usize>>,
+    style: &gpui::TextStyle,
+) -> (SharedString, Vec<TextRun>) {
+    let (display_text, text_color) = if content.is_empty() {
+        (placeholder.clone(), hsla(0.0, 0.0, 0.52, 0.78))
+    } else {
+        (content.clone(), style.color)
+    };
+
+    let base_run = TextRun {
+        len: display_text.len(),
+        font: style.font(),
+        color: text_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    if let Some(marked) = marked_range
+        && !content.is_empty()
+    {
+        let ms = marked.start.min(display_text.len());
+        let me = marked.end.min(display_text.len()).max(ms);
+        let runs = vec![
+            TextRun {
+                len: ms,
+                ..base_run.clone()
+            },
+            TextRun {
+                len: me - ms,
+                underline: Some(UnderlineStyle {
+                    color: Some(base_run.color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..base_run.clone()
+            },
+            TextRun {
+                len: display_text.len().saturating_sub(me),
+                ..base_run
+            },
+        ]
+        .into_iter()
+        .filter(|r| r.len > 0)
+        .collect();
+        (display_text, runs)
+    } else {
+        (display_text, vec![base_run])
     }
 }
 
@@ -550,13 +708,15 @@ struct InputTextElement {
 }
 
 struct InputPrepaint {
-    line: Option<ShapedLine>,
+    wrapped: Option<WrappedLine>,
+    line_height: Pixels,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selections: Vec<PaintQuad>,
 }
 
 impl gpui::Element for InputTextElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = gpui::TextStyle;
     type PrepaintState = InputPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -574,10 +734,63 @@ impl gpui::Element for InputTextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        // 在 layout 阶段提前捕获当前父容器继承的字体与颜色样式（避免 Taffy 回调时栈已弹出）
+        let inherited_style = window.text_style();
+        let style_for_measure = inherited_style.clone();
+        let input_entity = self.input.clone();
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = relative(1.0).into();
-        (window.request_layout(style, [], cx), ())
+        style.min_size.width = px(0.0).into();
+        style.flex_grow = 1.0;
+
+        // 使用实测布局：多行模式按可用宽度精确测算折行总高度，单行模式保证最小固有行高，彻底避免 0px 高度折叠
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, cx| {
+                let input = input_entity.read(cx);
+                let font_size = px(input.font_size_px);
+                let line_height = input.computed_line_height();
+                let multiline = input.multiline;
+                let width = known_dimensions
+                    .width
+                    .or_else(|| match available_space.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(px(480.0))
+                    .max(px(24.0));
+
+                if !multiline {
+                    let h = known_dimensions
+                        .height
+                        .unwrap_or(line_height)
+                        .max(line_height);
+                    return Size { width, height: h };
+                }
+
+                let (display_text, runs) = build_input_runs(
+                    &input.content,
+                    &input.placeholder,
+                    input.marked_range.as_ref(),
+                    &style_for_measure,
+                );
+                let measured_h = window
+                    .text_system()
+                    .shape_text(display_text, font_size, &runs, Some(width), None)
+                    .ok()
+                    .and_then(|mut lines| lines.drain(..).next())
+                    .map(|wl| wl.size(line_height).height)
+                    .unwrap_or(line_height)
+                    .max(line_height);
+
+                Size {
+                    width,
+                    height: known_dimensions.height.unwrap_or(measured_h).max(measured_h),
+                }
+            },
+        );
+        let _ = cx;
+        (layout_id, inherited_style)
     }
 
     fn prepaint(
@@ -585,7 +798,7 @@ impl gpui::Element for InputTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        inherited_style: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -594,89 +807,126 @@ impl gpui::Element for InputTextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let font_size = px(input.font_size_px);
-        let style = window.text_style();
+        let line_height = input.computed_line_height();
+        let multiline = input.multiline;
+        let accent = input.accent_color;
+        let prev_scroll_x = input.scroll_x;
 
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0.0, 0.0, 0.55, 0.75))
+        let (display_text, runs) = build_input_runs(
+            &content,
+            &input.placeholder,
+            input.marked_range.as_ref(),
+            inherited_style,
+        );
+
+        let wrap_width = if multiline {
+            Some(bounds.size.width.max(px(24.0)))
         } else {
-            (content, style.color)
+            None
         };
 
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(marked) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked.end - marked.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len().saturating_sub(marked.end),
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
-
-        let line = window
+        let wrapped = window
             .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-        let cursor_x = line.x_for_index(cursor);
-        let v_pad = ((bounds.size.height - px(input.font_size_px + 4.0)) * 0.5).max(px(1.0));
+            .shape_text(display_text, font_size, &runs, wrap_width, None)
+            .ok()
+            .and_then(|mut lines| lines.drain(..).next());
 
-        let (selection, cursor_quad) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_x, bounds.top() + v_pad),
-                        size(px(1.5), (bounds.size.height - v_pad * 2.0).max(px(12.0))),
-                    ),
-                    gpui::rgb(0x1D6F42),
-                )),
-            )
+        let mut scroll_x = if multiline { px(0.0) } else { prev_scroll_x };
+        let caret_pos = if content.is_empty() {
+            point(px(0.0), px(0.0))
+        } else if let Some(ref wl) = wrapped {
+            let safe_cur = clamp_char_boundary(&wl.text, cursor);
+            wl.position_for_index(safe_cur, line_height)
+                .unwrap_or(point(px(0.0), px(0.0)))
         } else {
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top() + v_pad,
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom() - v_pad,
-                        ),
-                    ),
-                    rgba(0x1D6F4238),
-                )),
-                None,
-            )
+            point(px(0.0), px(0.0))
         };
+
+        // 单行超长公式/文本自动水平滚动以保持光标始终处于可视区
+        if !multiline {
+            let vis_w = (bounds.size.width - px(4.0)).max(px(16.0));
+            if caret_pos.x - scroll_x > vis_w {
+                scroll_x = caret_pos.x - vis_w;
+            } else if caret_pos.x < scroll_x {
+                scroll_x = caret_pos.x;
+            }
+            if content.is_empty() {
+                scroll_x = px(0.0);
+            }
+        }
+
+        let base_y = if multiline {
+            bounds.top()
+        } else {
+            bounds.top() + ((bounds.size.height - line_height) * 0.5).max(px(0.0))
+        };
+
+        let mut selections = Vec::new();
+        let mut cursor_quad = None;
+
+        if selected_range.is_empty() {
+            let cx_pos = bounds.left() + caret_pos.x - scroll_x;
+            let cy_pos = base_y + caret_pos.y + px(2.0);
+            let ch = (line_height - px(4.0)).max(px(12.0));
+            cursor_quad = Some(fill(
+                Bounds::new(point(cx_pos, cy_pos), size(px(1.5), ch)),
+                accent,
+            ));
+        } else if !content.is_empty()
+            && let Some(ref wl) = wrapped
+        {
+            let sel_fill = rgba(0x2B579A38);
+            let s0 = clamp_char_boundary(&wl.text, selected_range.start);
+            let s1 = clamp_char_boundary(&wl.text, selected_range.end);
+            let p0 = wl
+                .position_for_index(s0, line_height)
+                .unwrap_or(point(px(0.0), px(0.0)));
+            let p1 = wl.position_for_index(s1, line_height).unwrap_or(p0);
+
+            if (p0.y - p1.y).abs() < px(1.0) {
+                selections.push(fill(
+                    Bounds::from_corners(
+                        point(bounds.left() + p0.x - scroll_x, base_y + p0.y),
+                        point(bounds.left() + p1.x - scroll_x, base_y + p0.y + line_height),
+                    ),
+                    sel_fill,
+                ));
+            } else {
+                // 跨行选区：首行至右端 + 中间整行 + 末行左端至选区尾
+                selections.push(fill(
+                    Bounds::from_corners(
+                        point(bounds.left() + p0.x, base_y + p0.y),
+                        point(bounds.right(), base_y + p0.y + line_height),
+                    ),
+                    sel_fill,
+                ));
+                let mut mid_y = p0.y + line_height;
+                while mid_y + px(1.0) < p1.y {
+                    selections.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left(), base_y + mid_y),
+                            point(bounds.right(), base_y + mid_y + line_height),
+                        ),
+                        sel_fill,
+                    ));
+                    mid_y += line_height;
+                }
+                selections.push(fill(
+                    Bounds::from_corners(
+                        point(bounds.left(), base_y + p1.y),
+                        point(bounds.left() + p1.x, base_y + p1.y + line_height),
+                    ),
+                    sel_fill,
+                ));
+            }
+        }
 
         InputPrepaint {
-            line: Some(line),
+            wrapped,
+            line_height,
+            scroll_x,
             cursor: cursor_quad,
-            selection,
+            selections,
         }
     }
 
@@ -691,36 +941,53 @@ impl gpui::Element for InputTextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let multiline = self.input.read(cx).multiline;
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(sel) = prepaint.selection.take() {
+
+        for sel in prepaint.selections.drain(..) {
             window.paint_quad(sel);
         }
-        let line = prepaint.line.take().unwrap();
-        let line_height = bounds.size.height;
-        let y_origin = bounds.top() + ((line_height - px(self.input.read(cx).font_size_px + 4.0)) * 0.5).max(px(0.0));
-        let _ = line.paint(
-            point(bounds.left(), y_origin),
-            px(self.input.read(cx).font_size_px + 4.0),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+
+        let lh = prepaint.line_height;
+        let base_y = if multiline {
+            bounds.top()
+        } else {
+            bounds.top() + ((bounds.size.height - lh) * 0.5).max(px(0.0))
+        };
+
+        if let Some(wrapped) = prepaint.wrapped.take() {
+            let _ = wrapped.paint(
+                point(bounds.left() - prepaint.scroll_x, base_y),
+                lh,
+                gpui::TextAlign::Left,
+                Some(bounds),
+                window,
+                cx,
+            );
+            self.input.update(cx, |input, _| {
+                input.last_wrapped = Some(wrapped);
+                input.last_line_height = lh;
+                input.last_bounds = Some(bounds);
+                input.scroll_x = prepaint.scroll_x;
+            });
+        } else {
+            self.input.update(cx, |input, _| {
+                input.last_wrapped = None;
+                input.last_line_height = lh;
+                input.last_bounds = Some(bounds);
+                input.scroll_x = prepaint.scroll_x;
+            });
+        }
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
         }
-
-        self.input.update(cx, |input, _| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
     }
 }
 
@@ -732,11 +999,14 @@ impl Focusable for PlumeTextInput {
 
 impl Render for PlumeTextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
+        let min_h = self.computed_line_height();
+        let base = div()
+            .w_full()
+            .min_w_0()
+            .min_h(min_h)
             .flex()
-            .items_center()
-            .overflow_hidden()
+            .when(self.multiline, |d| d.flex_col().items_stretch())
+            .when(!self.multiline, |d| d.flex_row().items_center().overflow_hidden())
             .key_context("PlumeTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -744,6 +1014,8 @@ impl Render for PlumeTextInput {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
@@ -760,7 +1032,9 @@ impl Render for PlumeTextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(InputTextElement { input: cx.entity() })
+            .child(InputTextElement { input: cx.entity() });
+
+        base
     }
 }
 
@@ -780,7 +1054,6 @@ mod tests {
     #[test]
     fn utf8_char_boundary_clamp_protects_chinese_ime_offsets() {
         let s = "中文IME测试";
-        // "中" 占字节 0..3，字节偏移 1/2 均应安全回退至 0
         assert_eq!(clamp_char_boundary(s, 0), 0);
         assert_eq!(clamp_char_boundary(s, 1), 0);
         assert_eq!(clamp_char_boundary(s, 2), 0);

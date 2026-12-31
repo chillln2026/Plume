@@ -1,8 +1,8 @@
 //! 全局键盘快捷键分发以及电子表格画布的鼠标选区、智能填充柄拖拽、格式刷与滚轮缩放处理。
 
 use gpui::{
-    Context, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
-    Window,
+    Context, Focusable, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+    ScrollEvent, Window,
 };
 use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
 
@@ -35,17 +35,28 @@ impl PlumeWorkspace {
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
 
+        // 当任意行内输入框处于焦点态时，将常规字符与文本剪贴板键完整交由输入框自身处理，防止重复粘贴或吞键
+        let input_focused = self.formula_input.focus_handle(cx).is_focused(window)
+            || self.doc_input.focus_handle(cx).is_focused(window)
+            || self.sheet_rename_input.focus_handle(cx).is_focused(window)
+            || self.doc_find_input.focus_handle(cx).is_focused(window)
+            || self.doc_replace_input.focus_handle(cx).is_focused(window);
+
         if ctrl {
             match ks.key.as_str() {
                 "s" => {
+                    if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+                        let cur_val = self.doc_input.read(cx).text().to_string();
+                        self.commit_active_doc_editor(cur_val, window, cx);
+                    }
                     self.save_action(shift, cx);
                     return;
                 }
-                "o" => {
+                "o" if !input_focused => {
                     self.open_file_action(window, cx);
                     return;
                 }
-                "z" => {
+                "z" if !input_focused => {
                     if shift {
                         self.redo_action(window, cx);
                     } else {
@@ -53,19 +64,19 @@ impl PlumeWorkspace {
                     }
                     return;
                 }
-                "y" => {
+                "y" if !input_focused => {
                     self.redo_action(window, cx);
                     return;
                 }
-                "c" => {
+                "c" if !input_focused => {
                     self.copy_action(cx);
                     return;
                 }
-                "x" => {
+                "x" if !input_focused => {
                     self.cut_action(window, cx);
                     return;
                 }
-                "v" => {
+                "v" if !input_focused => {
                     self.paste_action(window, cx);
                     return;
                 }
@@ -112,6 +123,10 @@ impl PlumeWorkspace {
                     }
                 }
                 "enter" => {
+                    if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+                        let cur_val = self.doc_input.read(cx).text().to_string();
+                        self.commit_active_doc_editor(cur_val, window, cx);
+                    }
                     if let DocumentTab::Doc(d) = self.current_tab_mut() {
                         d.add_paragraph_after_active("");
                         let idx = d.active_paragraph;
@@ -121,6 +136,10 @@ impl PlumeWorkspace {
                 }
                 _ => {}
             }
+        }
+
+        if input_focused {
+            return;
         }
 
         if ks.key == "escape" {

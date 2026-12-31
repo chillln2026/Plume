@@ -184,11 +184,19 @@ mod tests {
         assert_eq!(blank.state.paragraph_text(0), "你好");
         assert_eq!(b2, DocCursor::new(0, "你好".len()));
         assert!(blank.is_dirty());
-        // 仅改格式同样触发未保存退出确认标记
+        // 仅改格式同样写入撤销栈，支持 Ctrl+Z 撤销与 Ctrl+Y 重做
         let mut fmt_only = WordDocument::new_blank("格式脏标记.docx");
         assert!(!fmt_only.is_dirty());
+        assert!(!fmt_only.can_undo());
         fmt_only.apply_to_para_span((0, 0), |st, p| st.toggle_paragraph_bold(p));
         assert!(fmt_only.is_dirty());
+        assert!(fmt_only.can_undo());
+        assert!(fmt_only.paragraphs_view()[0].bold);
+        fmt_only.undo().unwrap();
+        assert!(!fmt_only.paragraphs_view()[0].bold);
+        assert!(!fmt_only.is_dirty());
+        fmt_only.redo().unwrap();
+        assert!(fmt_only.paragraphs_view()[0].bold);
 
         let mut doc = WordDocument::new_blank("连续编辑.docx");
         let c1 = doc

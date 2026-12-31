@@ -284,6 +284,23 @@ impl DocRange {
     }
 }
 
+/// 段落格式快照（用于将加粗、字体、字号、颜色、对齐、缩进、行距与样式切换纳入原子撤销栈）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParagraphFormatSnapshot {
+    pub style: ParagraphStyleKind,
+    pub alignment: TextAlignKind,
+    pub font_family: String,
+    pub font_size_tenth_pt: u16,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub text_color: Option<ColorRgb>,
+    pub line_spacing_multiple: f32,
+    pub indent_left_pt: f32,
+    pub first_line_indent_pt: f32,
+    pub page_break_before: bool,
+}
+
 /// 文档实时统计指标（供状态栏显示页码、节、段落、表格与实时中英文字数）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DocStats {
@@ -691,6 +708,88 @@ impl WordState {
         next
     }
 
+    /// 采集指定段落完整排版格式快照（供原子撤销/重做使用）。
+    pub fn capture_paragraph_format(&self, index: usize) -> Option<ParagraphFormatSnapshot> {
+        let v = self.paragraph_view(index)?;
+        Some(ParagraphFormatSnapshot {
+            style: v.style,
+            alignment: v.alignment,
+            font_family: v.font_family,
+            font_size_tenth_pt: v.font_size_tenth_pt,
+            bold: v.bold,
+            italic: v.italic,
+            underline: v.underline,
+            text_color: v.text_color,
+            line_spacing_multiple: v.line_spacing_multiple,
+            indent_left_pt: v.indent_left_pt,
+            first_line_indent_pt: v.first_line_indent_pt,
+            page_break_before: v.page_break_before,
+        })
+    }
+
+    /// 将指定段落还原至给定的格式快照。
+    pub fn restore_paragraph_format(&mut self, index: usize, snap: &ParagraphFormatSnapshot) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.set_style(snap.style.to_oxml_style_id());
+            let r_align = match snap.alignment {
+                TextAlignKind::Left => RdocxAlign::Left,
+                TextAlignKind::Center => RdocxAlign::Center,
+                TextAlignKind::Right => RdocxAlign::Right,
+                TextAlignKind::Justify => RdocxAlign::Justify,
+            };
+            para.set_alignment(r_align);
+            let pt = snap.font_size_tenth_pt as f64 / 10.0;
+            let hex = snap
+                .text_color
+                .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+            para.mark().set_font(&snap.font_family);
+            para.mark().set_size(pt);
+            para.mark().set_bold(snap.bold);
+            para.mark().set_italic(snap.italic);
+            para.mark().set_underline(snap.underline);
+            para.mark().set_color_value(hex.as_deref());
+            apply_run_props(&mut para, |r| {
+                r.set_font(&snap.font_family);
+                r.set_size(pt);
+                r.set_bold(snap.bold);
+                r.set_italic(snap.italic);
+                r.set_underline(snap.underline);
+                r.set_color_value(hex.as_deref());
+            });
+            para.set_line_spacing_multiple(snap.line_spacing_multiple.clamp(1.0, 3.0) as f64);
+            if snap.indent_left_pt <= 0.1 {
+                para.set_indent_left_value(None);
+            } else {
+                para.set_indent_left(RdocxLength::pt(snap.indent_left_pt as f64));
+            }
+            if snap.first_line_indent_pt <= 0.1 {
+                para.set_signed_first_line_indent_value(None);
+            } else {
+                para.set_first_line_indent(RdocxLength::pt(snap.first_line_indent_pt as f64));
+            }
+            para.set_page_break_before(snap.page_break_before);
+        }
+    }
+
+    /// 清除段落自定义格式并恢复为标准中文正文（宋体五号、左对齐、无加粗斜体下划线）。
+    pub fn clear_paragraph_format(&mut self, index: usize) {
+        let default_snap = ParagraphFormatSnapshot {
+            style: ParagraphStyleKind::Normal,
+            alignment: TextAlignKind::Left,
+            font_family: "SimSun".to_string(),
+            font_size_tenth_pt: 105,
+            bold: false,
+            italic: false,
+            underline: false,
+            text_color: None,
+            line_spacing_multiple: 1.5,
+            indent_left_pt: 0.0,
+            first_line_indent_pt: 0.0,
+            page_break_before: false,
+        };
+        self.restore_paragraph_format(index, &default_snap);
+    }
+
     // ==================== 嵌入式基础表格操作 ====================
 
     /// 在指定段落之后插入带细边框的嵌入式 Word 表格，返回新表格的 0 起始表格序号。
@@ -1073,6 +1172,7 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
     };
 
     let first_run = p.runs().next();
+    let mark = p.mark();
     let default_size = match style {
         ParagraphStyleKind::Heading1 => 180,
         ParagraphStyleKind::Heading2 => 140,
@@ -1084,28 +1184,35 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
     let font_family = first_run
         .as_ref()
         .and_then(|r| r.font_name())
+        .or_else(|| mark.font_name())
         .map(str::to_string)
         .unwrap_or_else(|| "SimSun".to_string());
     let font_size_tenth_pt = first_run
         .as_ref()
         .and_then(|r| r.size())
+        .or_else(|| mark.size())
         .map(|pt| (pt * 10.0).round() as u16)
         .unwrap_or(default_size);
     let bold = first_run
         .as_ref()
         .and_then(|r| r.bold_value())
+        .or_else(|| mark.bold_value())
         .unwrap_or(default_bold);
     let italic = first_run
         .as_ref()
         .and_then(|r| r.italic_value())
+        .or_else(|| mark.italic_value())
         .unwrap_or(false);
     let underline = first_run
         .as_ref()
         .and_then(|r| r.underline_code_value())
-        .is_some_and(|v| v != 0);
+        .map(|v| v != 0)
+        .or_else(|| mark.underline_value())
+        .unwrap_or(false);
     let text_color = first_run
         .as_ref()
         .and_then(|r| r.color())
+        .or_else(|| mark.color())
         .and_then(ColorRgb::from_hex);
 
     let line_spacing_multiple = p

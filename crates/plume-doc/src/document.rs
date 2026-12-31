@@ -7,8 +7,8 @@ use plume_core::{ColorRgb, Command, PlumeError, PlumeResult, UndoStack};
 
 use crate::layout::{CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy};
 use crate::model::{
-    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphStyleKind,
-    ParagraphView, TextAlignKind, WordState,
+    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphFormatSnapshot,
+    ParagraphStyleKind, ParagraphView, TextAlignKind, WordState,
 };
 
 /// 单段文本修改命令。
@@ -142,6 +142,33 @@ impl Command<WordState> for ReplaceDocRangeCmd {
         target.set_paragraph_text(self.start_para, &self.old_first_text)?;
         for (i, text) in self.removed_tail_texts.iter().enumerate() {
             target.insert_paragraph_after(self.start_para + i, text);
+        }
+        Ok(())
+    }
+}
+
+/// 批量段落格式变更命令（支持加粗、斜体、下划线、字号、字体、颜色、对齐、缩进、行距与样式的原子 Ctrl+Z 撤销与重做）。
+#[derive(Debug)]
+struct FormatParagraphsCmd {
+    label: String,
+    changes: Vec<(usize, ParagraphFormatSnapshot, ParagraphFormatSnapshot)>,
+}
+
+impl Command<WordState> for FormatParagraphsCmd {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        for (idx, _, after) in &self.changes {
+            target.restore_paragraph_format(*idx, after);
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        for (idx, before, _) in &self.changes {
+            target.restore_paragraph_format(*idx, before);
         }
         Ok(())
     }
@@ -394,18 +421,56 @@ impl WordDocument {
         lines.join("\r\n")
     }
 
-    /// 对跨段落闭区间批量应用格式修改操作（确保框选多段后点击加粗/字号/对齐同时生效）。
-    pub fn apply_to_para_span(&mut self, span: (usize, usize), mut f: impl FnMut(&mut WordState, usize)) {
+    /// 对跨段落闭区间批量应用格式修改操作并写入原子撤销栈（确保框选多段后点击加粗/字号/对齐同时生效且支持 Ctrl+Z 撤销）。
+    pub fn apply_to_para_span(
+        &mut self,
+        span: (usize, usize),
+        mut f: impl FnMut(&mut WordState, usize),
+    ) {
+        self.apply_to_para_span_labeled("设置段落格式", span, |st, p| f(st, p));
+    }
+
+    /// 带撤销标签的跨段落格式变更提交（自动采集前后格式快照并写入撤销栈）。
+    pub fn apply_to_para_span_labeled(
+        &mut self,
+        label: impl Into<String>,
+        span: (usize, usize),
+        mut f: impl FnMut(&mut WordState, usize),
+    ) {
         let count = self.state.paragraph_count();
         if count == 0 {
             return;
         }
         let lo = span.0.min(span.1).min(count - 1);
         let hi = span.0.max(span.1).min(count - 1);
+        let mut before_list = Vec::with_capacity(hi - lo + 1);
+        for p in lo..=hi {
+            if let Some(snap) = self.state.capture_paragraph_format(p) {
+                before_list.push((p, snap));
+            }
+        }
         for p in lo..=hi {
             f(&mut self.state, p);
         }
-        self.format_dirty = true;
+        let mut changes = Vec::new();
+        for (p, before) in before_list {
+            if let Some(after) = self.state.capture_paragraph_format(p)
+                && after != before
+            {
+                changes.push((p, before, after));
+            }
+        }
+        if !changes.is_empty() {
+            // 先回滚到变更前再经由 undo_stack.execute 统一落盘，确保撤销/重做与脏状态完全一致
+            for (p, before, _) in &changes {
+                self.state.restore_paragraph_format(*p, before);
+            }
+            let cmd = FormatParagraphsCmd {
+                label: label.into(),
+                changes,
+            };
+            let _ = self.undo_stack.execute(Box::new(cmd), &mut self.state);
+        }
     }
 
     /// 在当前段落后插入新段落（可撤销）。
@@ -443,92 +508,110 @@ impl WordDocument {
         Ok(true)
     }
 
-    /// 设置当前活动段落样式（正文 / 标题 1 / 标题 2 / 标题 3）。
+    /// 设置当前活动段落样式（正文 / 标题 1 / 标题 2 / 标题 3，支持撤销）。
     pub fn set_active_style(&mut self, style: ParagraphStyleKind) {
-        self.state.set_paragraph_style(self.active_paragraph, style);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("切换段落样式", (p, p), |st, idx| {
+            st.set_paragraph_style(idx, style);
+        });
     }
 
-    /// 设置当前活动段落对齐方式。
+    /// 设置当前活动段落对齐方式（支持撤销）。
     pub fn set_active_alignment(&mut self, align: TextAlignKind) {
-        self.state
-            .set_paragraph_alignment(self.active_paragraph, align);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("设置对齐方式", (p, p), |st, idx| {
+            st.set_paragraph_alignment(idx, align);
+        });
     }
 
-    /// 设置当前活动段落中文字号（0.1 磅为单位）。
+    /// 设置当前活动段落中文字号（0.1 磅为单位，支持撤销）。
     pub fn set_active_font_size(&mut self, tenth_pt: u16) {
-        self.state
-            .set_paragraph_font_size(self.active_paragraph, tenth_pt);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("设置字号", (p, p), |st, idx| {
+            st.set_paragraph_font_size(idx, tenth_pt);
+        });
     }
 
-    /// 设置当前活动段落字体族。
+    /// 设置当前活动段落字体族（支持撤销）。
     pub fn set_active_font_family(&mut self, font_name: &str) {
-        self.state
-            .set_paragraph_font_family(self.active_paragraph, font_name);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("切换字体", (p, p), |st, idx| {
+            st.set_paragraph_font_family(idx, font_name);
+        });
     }
 
-    /// 设置当前活动段落字体颜色。
+    /// 设置当前活动段落字体颜色（支持撤销）。
     pub fn set_active_text_color(&mut self, color: Option<ColorRgb>) {
-        self.state
-            .set_paragraph_text_color(self.active_paragraph, color);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("设置文字颜色", (p, p), |st, idx| {
+            st.set_paragraph_text_color(idx, color);
+        });
     }
 
-    /// 设置当前活动段落倍距行高（1.0 / 1.5 / 2.0）。
+    /// 设置当前活动段落倍距行高（1.0 / 1.5 / 2.0，支持撤销）。
     pub fn set_active_line_spacing(&mut self, multiple: f32) {
-        self.state
-            .set_paragraph_line_spacing(self.active_paragraph, multiple);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("设置行距", (p, p), |st, idx| {
+            st.set_paragraph_line_spacing(idx, multiple);
+        });
     }
 
-    /// 切换当前活动段落中文两字符首行缩进（21pt）。
+    /// 切换当前活动段落中文两字符首行缩进（21pt，支持撤销）。
     pub fn toggle_active_first_line_indent(&mut self) -> bool {
+        let p = self.active_paragraph;
         let cur = self
             .state
-            .paragraph_view(self.active_paragraph)
-            .map(|p| p.first_line_indent_pt)
+            .paragraph_view(p)
+            .map(|v| v.first_line_indent_pt)
             .unwrap_or(0.0);
         let enable = cur <= 0.5;
-        self.state
-            .set_paragraph_first_line_indent(self.active_paragraph, if enable { 21.0 } else { 0.0 });
-        self.format_dirty = true;
+        self.apply_to_para_span_labeled("切换首行缩进", (p, p), |st, idx| {
+            st.set_paragraph_first_line_indent(idx, if enable { 21.0 } else { 0.0 });
+        });
         enable
     }
 
-    /// 增加或减少当前活动段落左缩进（每次 ±18pt）。
+    /// 增加或减少当前活动段落左缩进（每次 ±18pt，支持撤销）。
     pub fn adjust_active_left_indent(&mut self, increase: bool) {
+        let p = self.active_paragraph;
         let delta = if increase { 18.0 } else { -18.0 };
-        self.state
-            .adjust_paragraph_left_indent(self.active_paragraph, delta);
-        self.format_dirty = true;
+        self.apply_to_para_span_labeled("调整左缩进", (p, p), |st, idx| {
+            st.adjust_paragraph_left_indent(idx, delta);
+        });
     }
 
-    /// 切换当前活动段落前的分页符。
+    /// 切换当前活动段落前的分页符（支持撤销）。
     pub fn toggle_active_page_break(&mut self) -> bool {
-        self.format_dirty = true;
-        self.state
-            .toggle_paragraph_page_break_before(self.active_paragraph)
+        let p = self.active_paragraph;
+        let mut after = false;
+        self.apply_to_para_span_labeled("切换分页符", (p, p), |st, idx| {
+            after = st.toggle_paragraph_page_break_before(idx);
+        });
+        after
     }
 
-    /// 切换当前段落加粗。
+    /// 切换当前段落加粗（支持撤销）。
     pub fn toggle_bold(&mut self) {
-        self.state.toggle_paragraph_bold(self.active_paragraph);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("切换加粗", (p, p), |st, idx| {
+            st.toggle_paragraph_bold(idx);
+        });
     }
 
-    /// 切换当前段落斜体。
+    /// 切换当前段落斜体（支持撤销）。
     pub fn toggle_italic(&mut self) {
-        self.state.toggle_paragraph_italic(self.active_paragraph);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("切换斜体", (p, p), |st, idx| {
+            st.toggle_paragraph_italic(idx);
+        });
     }
 
-    /// 切换当前段落下划线。
+    /// 切换当前段落下划线（支持撤销）。
     pub fn toggle_underline(&mut self) {
-        self.state.toggle_paragraph_underline(self.active_paragraph);
-        self.format_dirty = true;
+        let p = self.active_paragraph;
+        self.apply_to_para_span_labeled("切换下划线", (p, p), |st, idx| {
+            st.toggle_paragraph_underline(idx);
+        });
     }
 
     // ==================== 嵌入式表格控制 ====================

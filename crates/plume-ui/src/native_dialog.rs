@@ -128,3 +128,40 @@ pub fn open_office_file_dialog() -> Option<PathBuf> {
 pub fn save_office_file_dialog(_default_name: &str, _is_sheet: bool) -> Option<PathBuf> {
     None
 }
+
+/// 获取当前 Plume Office 进程常驻工作集内存（单位：MB），用于属性窗格实时监控。
+#[cfg(windows)]
+pub fn current_process_memory_mb() -> Option<f64> {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let handle = GetCurrentProcess();
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(handle, &mut pmc, cb).as_bool() {
+            Some(pmc.WorkingSetSize as f64 / (1024.0 * 1024.0))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_process_memory_mb() -> Option<f64> {
+    None
+}
+
+/// 返回本地持久化 WAL 自动备份日志路径（优先 `%LOCALAPPDATA%\PlumeOffice\autosave.wal.jsonl`）。
+pub fn default_wal_journal_path() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        return PathBuf::from(local_app_data)
+            .join("PlumeOffice")
+            .join("autosave.wal.jsonl");
+    }
+    std::env::temp_dir()
+        .join("plume-office")
+        .join("autosave.wal.jsonl")
+}

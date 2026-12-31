@@ -10,3 +10,6 @@ plume-ui.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 mimalloc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -488,20 +488,32 @@ impl EntityInputHandler for PlumeTextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
+        let v_pad = ((bounds.size.height - px(self.font_size_px + 4.0)) * 0.5).max(px(1.0));
+        let top = bounds.top() + v_pad;
+        let bottom = (bounds.bottom() - v_pad).max(top + px(self.font_size_px));
+
+        // 即使首字符尚未完成首帧整形，也返回精确落在输入框内的光标锚框，防止中文 IME 候选框跳至屏幕左上角
+        let Some(last_layout) = self.last_layout.as_ref() else {
+            return Some(Bounds::from_corners(
+                point(bounds.left(), top),
+                point(bounds.left() + px(2.0), bottom),
+            ));
+        };
+        if self.content.is_empty() {
+            return Some(Bounds::from_corners(
+                point(bounds.left(), top),
+                point(bounds.left() + px(2.0), bottom),
+            ));
         }
+
         let range = self.range_from_utf16(&range_utf16);
+        let safe_start = clamp_char_boundary(&last_layout.text, range.start);
+        let safe_end = clamp_char_boundary(&last_layout.text, range.end);
+        let x0 = last_layout.x_for_index(safe_start);
+        let x1 = last_layout.x_for_index(safe_end).max(x0 + px(1.5));
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(bounds.left() + x0, top),
+            point(bounds.left() + x1, bottom),
         ))
     }
 
@@ -749,5 +761,30 @@ impl Render for PlumeTextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(InputTextElement { input: cx.entity() })
+    }
+}
+
+/// 将任意字节偏移安全收敛到合法 UTF-8 字符边界（用于中文 IME 组合框边界保护）。
+fn clamp_char_boundary(s: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_char_boundary_clamp_protects_chinese_ime_offsets() {
+        let s = "中文IME测试";
+        // "中" 占字节 0..3，字节偏移 1/2 均应安全回退至 0
+        assert_eq!(clamp_char_boundary(s, 0), 0);
+        assert_eq!(clamp_char_boundary(s, 1), 0);
+        assert_eq!(clamp_char_boundary(s, 2), 0);
+        assert_eq!(clamp_char_boundary(s, 3), 3);
+        assert_eq!(clamp_char_boundary(s, 999), s.len());
     }
 }

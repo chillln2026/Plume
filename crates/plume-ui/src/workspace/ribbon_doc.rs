@@ -194,13 +194,14 @@ impl PlumeWorkspace {
                                     "删除当前段",
                                     false,
                                     theme,
-                                    |this, _, cx| {
-                                        this.doc_editing_para = None;
+                                    |this, w, cx| {
                                         if let DocumentTab::Doc(d) = this.current_tab_mut()
                                             && d.delete_active_paragraph().unwrap_or(false)
                                         {
                                             this.status_hint = "已删除当前段落（Ctrl+Z 可恢复）".to_string();
                                         }
+                                        this.sync_doc_editor_from_active_doc(None, Some(w), cx);
+                                        this.focus_doc_editor(w, cx);
                                         cx.notify();
                                     },
                                     cx,
@@ -461,12 +462,14 @@ impl PlumeWorkspace {
                         .hover(move |s| s.border_color(theme.accent))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                    d.set_active_style(kind);
-                                    this.status_hint =
-                                        format!("已应用样式: {}", kind.display_name());
-                                }
+                            cx.listener(move |this, _, w, cx| {
+                                this.apply_doc_format_to_selection(
+                                    |st, p| st.set_paragraph_style(p, kind),
+                                    w,
+                                    cx,
+                                );
+                                this.status_hint =
+                                    format!("已应用样式: {}", kind.display_name());
                                 cx.notify();
                             }),
                         )
@@ -509,11 +512,12 @@ impl PlumeWorkspace {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                    d.set_active_text_color(target);
-                                }
-                                cx.notify();
+                            cx.listener(move |this, _, w, cx| {
+                                this.apply_doc_format_to_selection(
+                                    |st, p| st.set_paragraph_text_color(p, target),
+                                    w,
+                                    cx,
+                                );
                             }),
                         )
                 };
@@ -564,8 +568,7 @@ impl PlumeWorkspace {
                                                 "删段",
                                                 false,
                                                 theme,
-                                                |this, _, cx| {
-                                                    this.doc_editing_para = None;
+                                                |this, w, cx| {
                                                     if let DocumentTab::Doc(d) =
                                                         this.current_tab_mut()
                                                         && d.delete_active_paragraph()
@@ -573,6 +576,12 @@ impl PlumeWorkspace {
                                                     {
                                                         this.status_hint = "已删除当前段落".to_string();
                                                     }
+                                                    this.sync_doc_editor_from_active_doc(
+                                                        None,
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                    this.focus_doc_editor(w, cx);
                                                     cx.notify();
                                                 },
                                                 cx,
@@ -621,11 +630,12 @@ impl PlumeWorkspace {
                                         cur_font.eq_ignore_ascii_case("SimSun")
                                             || cur_font == "宋体",
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_family("SimSun");
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_family(p, "SimSun"),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -634,11 +644,17 @@ impl PlumeWorkspace {
                                         "雅黑",
                                         cur_font.contains("YaHei"),
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_family("Microsoft YaHei");
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_font_family(
+                                                        p,
+                                                        "Microsoft YaHei",
+                                                    );
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -647,11 +663,12 @@ impl PlumeWorkspace {
                                         "黑体",
                                         cur_font.eq_ignore_ascii_case("SimHei"),
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_family("SimHei");
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_family(p, "SimHei"),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -660,11 +677,12 @@ impl PlumeWorkspace {
                                         "五号",
                                         cur_size == 105,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_size(105);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_size(p, 105),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -673,11 +691,12 @@ impl PlumeWorkspace {
                                         "小四",
                                         cur_size == 120,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_size(120);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_size(p, 120),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -686,11 +705,12 @@ impl PlumeWorkspace {
                                         "四号",
                                         cur_size == 140,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_size(140);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_size(p, 140),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -699,11 +719,12 @@ impl PlumeWorkspace {
                                         "三号",
                                         cur_size == 160,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_font_size(160);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_font_size(p, 160),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     )),
@@ -720,11 +741,12 @@ impl PlumeWorkspace {
                                         "",
                                         cur_bold,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.toggle_bold();
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.toggle_paragraph_bold(p),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -734,11 +756,12 @@ impl PlumeWorkspace {
                                         "",
                                         cur_italic,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.toggle_italic();
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.toggle_paragraph_italic(p),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -748,11 +771,12 @@ impl PlumeWorkspace {
                                         "",
                                         cur_underline,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.toggle_underline();
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.toggle_paragraph_underline(p),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -805,11 +829,17 @@ impl PlumeWorkspace {
                                         "",
                                         cur_align == TextAlignKind::Left,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_alignment(TextAlignKind::Left);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_alignment(
+                                                        p,
+                                                        TextAlignKind::Left,
+                                                    );
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -819,11 +849,17 @@ impl PlumeWorkspace {
                                         "",
                                         cur_align == TextAlignKind::Center,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_alignment(TextAlignKind::Center);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_alignment(
+                                                        p,
+                                                        TextAlignKind::Center,
+                                                    );
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -833,11 +869,17 @@ impl PlumeWorkspace {
                                         "",
                                         cur_align == TextAlignKind::Right,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_alignment(TextAlignKind::Right);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_alignment(
+                                                        p,
+                                                        TextAlignKind::Right,
+                                                    );
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -847,11 +889,17 @@ impl PlumeWorkspace {
                                         "",
                                         cur_align == TextAlignKind::Justify,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_alignment(TextAlignKind::Justify);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_alignment(
+                                                        p,
+                                                        TextAlignKind::Justify,
+                                                    );
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -861,11 +909,15 @@ impl PlumeWorkspace {
                                         "首行缩进",
                                         has_first_indent,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.toggle_active_first_line_indent();
-                                            }
-                                            cx.notify();
+                                        move |this, w, cx| {
+                                            let next_val = if has_first_indent { 0.0 } else { 21.0 };
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| {
+                                                    st.set_paragraph_first_line_indent(p, next_val);
+                                                },
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     )),
@@ -880,11 +932,12 @@ impl PlumeWorkspace {
                                         "1.0x",
                                         (cur_line_sp - 1.0).abs() < 0.1,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_line_spacing(1.0);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_line_spacing(p, 1.0),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -893,11 +946,12 @@ impl PlumeWorkspace {
                                         "1.5x",
                                         (cur_line_sp - 1.5).abs() < 0.1,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_line_spacing(1.5);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_line_spacing(p, 1.5),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -906,11 +960,12 @@ impl PlumeWorkspace {
                                         "2.0x",
                                         (cur_line_sp - 2.0).abs() < 0.1,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.set_active_line_spacing(2.0);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_line_spacing(p, 2.0),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -920,11 +975,12 @@ impl PlumeWorkspace {
                                         "",
                                         false,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.adjust_active_left_indent(true);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.adjust_paragraph_left_indent(p, 18.0),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))
@@ -934,11 +990,12 @@ impl PlumeWorkspace {
                                         "",
                                         false,
                                         theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                                d.adjust_active_left_indent(false);
-                                            }
-                                            cx.notify();
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.adjust_paragraph_left_indent(p, -18.0),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                         cx,
                                     ))

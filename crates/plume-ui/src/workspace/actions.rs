@@ -1,15 +1,16 @@
 //! 文档编辑、文件读写、多标签切换、剪贴板互通、工作表重命名与 Word 查找替换动作。
 
 use gpui::{ClipboardItem, Context, Focusable, Pixels, Point, TextAlign, Window, rgb};
-use plume_doc::{TextAlignKind, WordDocument, paragraph_metrics_px};
+use plume_doc::{DocCursor, DocRange, WordDocument, WordState};
 use plume_io::DocumentFormat;
 use plume_sheet::SheetDocument;
 
 use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::DocCanvasAction;
+use crate::doc_editor::DocEditorEvent;
 use crate::native_dialog::{open_office_file_dialog, save_office_file_dialog};
 
-use super::{DocumentTab, PlumeWorkspace, RibbonTab};
+use super::{ClosePrompt, ContextMenuKind, DocumentTab, PlumeWorkspace, RibbonTab};
 
 impl PlumeWorkspace {
     /// 同步公式栏文本为当前活动单元格的原始输入或公式。
@@ -95,76 +96,169 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 激活指定 Word 段落的所见即所得无边框行内编辑（光标默认落于段尾）。
+    /// 将焦点平滑交回 Word 整篇直接编辑器（保持光标常驻可键入状态）。
+    pub(super) fn focus_doc_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.current_tab(), DocumentTab::Doc(_)) && self.doc_editing_table_cell.is_none()
+        {
+            let h = self.doc_editor.focus_handle(cx);
+            window.focus(&h, cx);
+            window.prevent_default();
+        }
+    }
+
+    /// 将当前激活 `WordDocument` 的最新段落文本同步到 `doc_editor`（并可选重设光标选区）。
+    pub(super) fn sync_doc_editor_from_active_doc(
+        &mut self,
+        override_sel: Option<DocRange>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let texts = match self.current_tab() {
+            DocumentTab::Doc(doc) => (0..doc.state.paragraph_count())
+                .map(|i| doc.state.paragraph_text(i))
+                .collect::<Vec<_>>(),
+            DocumentTab::Sheet(_) => return,
+        };
+        self.doc_editor.update(cx, |ed, cx| {
+            ed.sync_from_paragraphs(texts, override_sel, window, cx);
+        });
+    }
+
+    /// 对当前 Word 选区覆盖的全部段落（或光标所在段落）批量应用格式变更并保持编辑器焦点。
+    pub(super) fn apply_doc_format_to_selection(
+        &mut self,
+        f: impl FnMut(&mut WordState, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let span = self.doc_editor.read(cx).selected_para_span();
+        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            doc.apply_to_para_span(span, f);
+        }
+        self.focus_doc_editor(window, cx);
+        cx.notify();
+    }
+
+    /// 将 Word 整篇直接编辑器光标定位到指定段落开头并聚焦（供任务窗格大纲与插入段落快捷调用）。
     pub(super) fn begin_doc_paragraph_edit(
         &mut self,
         para_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_doc_paragraph_edit_at(para_idx, None, None, window, cx);
-    }
-
-    /// 激活指定 Word 段落的所见即所得无边框行内编辑（支持指定点击落点或光标字节偏移）。
-    pub(super) fn begin_doc_paragraph_edit_at(
-        &mut self,
-        para_idx: usize,
-        click_pos: Option<Point<Pixels>>,
-        cursor_override: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+        if self.doc_editing_table_cell.is_some() {
             let cur_val = self.doc_input.read(cx).text().to_string();
             self.commit_active_doc_editor(cur_val, window, cx);
         }
-        let (clamped_idx, text, font_px, line_h, text_align) = match self.current_tab_mut() {
+        let target = match self.current_tab_mut() {
             DocumentTab::Doc(doc) => {
-                let clamped_idx = para_idx.min(doc.state.paragraph_count().saturating_sub(1));
-                doc.active_paragraph = clamped_idx;
+                let clamped = para_idx.min(doc.state.paragraph_count().saturating_sub(1));
+                doc.active_paragraph = clamped;
                 doc.active_table = None;
-                let zoom = doc.zoom.clamp(0.6, 1.8);
-                let (font_px, line_h, align) = doc
-                    .state
-                    .paragraph_view(clamped_idx)
-                    .map(|p| {
-                        let (base_f, base_lh) = paragraph_metrics_px(&p);
-                        let f = (base_f * zoom).clamp(10.0, 56.0);
-                        let lh = (base_lh * zoom).max(f + 4.0);
-                        let al = match p.alignment {
-                            TextAlignKind::Center => TextAlign::Center,
-                            TextAlignKind::Right => TextAlign::Right,
-                            _ => TextAlign::Left,
-                        };
-                        (f, lh, al)
-                    })
-                    .unwrap_or((14.0 * zoom, 21.0 * zoom, TextAlign::Left));
-                (
-                    clamped_idx,
-                    doc.state.paragraph_text(clamped_idx),
-                    font_px,
-                    line_h,
-                    align,
-                )
+                let end_off = doc.state.paragraph_text(clamped).len();
+                DocCursor::new(clamped, end_off)
             }
             DocumentTab::Sheet(_) => return,
         };
-        let target_cursor = cursor_override.unwrap_or(text.len());
-        self.doc_editing_table_cell = None;
-        self.doc_editing_para = Some(clamped_idx);
-        self.doc_input.update(cx, |input, cx| {
-            input.font_size_px = font_px;
-            input.custom_line_height_px = Some(line_h);
-            input.text_align = text_align;
-            input.accent_color = rgb(0x1F2329);
-            input.set_text_with_cursor(text, target_cursor, Some(window), cx);
-            input.pending_click_pos = click_pos;
-        });
-        let handle = self.doc_input.focus_handle(cx);
-        window.focus(&handle, cx);
-        // 阻止鼠标事件冒泡至 plume-root 时由 track_focus 抢走输入框焦点
-        window.prevent_default();
+        self.sync_doc_editor_from_active_doc(Some(DocRange::collapsed(target)), Some(window), cx);
+        self.focus_doc_editor(window, cx);
         cx.notify();
+    }
+
+    /// 处理来自 `PlumeDocEditor` 的整篇连续编辑、中文 IME 组合、跨段选区、撤销与快捷格式事件。
+    pub(super) fn handle_doc_editor_event(
+        &mut self,
+        event: DocEditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            DocEditorEvent::ReplaceRange {
+                restore_ime_base,
+                range,
+                text,
+            } => {
+                let mut next_cursor = None;
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    if let Some((base_p, base_txt)) = restore_ime_base {
+                        let _ = doc.state.set_paragraph_text(base_p, &base_txt);
+                    }
+                    match doc.replace_doc_range(range, &text) {
+                        Ok(cur) => {
+                            next_cursor = Some(cur);
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("文档编辑失败: {e}");
+                        }
+                    }
+                }
+                if let Some(cur) = next_cursor {
+                    self.record_wal(
+                        "doc_edit",
+                        serde_json::json!({ "para": cur.para, "len": text.chars().count() }),
+                    );
+                    self.sync_doc_editor_from_active_doc(
+                        Some(DocRange::collapsed(cur)),
+                        Some(window),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            DocEditorEvent::ImePreview { para, text } => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    let _ = doc.state.set_paragraph_text(para, &text);
+                    doc.active_paragraph = para;
+                }
+                cx.notify();
+            }
+            DocEditorEvent::ImeRevert {
+                para,
+                original_text,
+            } => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    let _ = doc.state.set_paragraph_text(para, &original_text);
+                }
+                cx.notify();
+            }
+            DocEditorEvent::SelectionChanged(range) => {
+                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                    let clamped = range
+                        .head
+                        .para
+                        .min(doc.state.paragraph_count().saturating_sub(1));
+                    doc.active_paragraph = clamped;
+                    doc.active_table = None;
+                }
+                cx.notify();
+            }
+            DocEditorEvent::Undo => self.undo_action(window, cx),
+            DocEditorEvent::Redo => self.redo_action(window, cx),
+            DocEditorEvent::ToggleBold => {
+                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), window, cx);
+            }
+            DocEditorEvent::ToggleItalic => {
+                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_italic(p), window, cx);
+            }
+            DocEditorEvent::ToggleUnderline => {
+                self.apply_doc_format_to_selection(
+                    |st, p| st.toggle_paragraph_underline(p),
+                    window,
+                    cx,
+                );
+            }
+            DocEditorEvent::Save { save_as } => self.save_action(save_as, cx),
+            DocEditorEvent::OpenFind { focus_replace } => {
+                self.open_doc_find_bar(focus_replace, window, cx);
+            }
+            DocEditorEvent::Escape => {
+                self.context_menu = None;
+                self.file_menu_open = false;
+                self.doc_find_open = false;
+                self.close_prompt = None;
+                cx.notify();
+            }
+        }
     }
 
     /// 激活指定嵌入式 Word 表格单元格的无边框行内编辑（光标默认落于末尾）。
@@ -189,7 +283,7 @@ impl PlumeWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+        if self.doc_editing_table_cell.is_some() {
             let cur_val = self.doc_input.read(cx).text().to_string();
             self.commit_active_doc_editor(cur_val, window, cx);
         }
@@ -206,7 +300,6 @@ impl PlumeWorkspace {
             }
             DocumentTab::Sheet(_) => return,
         };
-        self.doc_editing_para = None;
         self.doc_editing_table_cell = Some((table_idx, row, col));
         self.doc_input.update(cx, |input, cx| {
             input.font_size_px = font_px;
@@ -220,102 +313,6 @@ impl PlumeWorkspace {
         window.focus(&handle, cx);
         window.prevent_default();
         cx.notify();
-    }
-
-    /// Word 段落按 `Enter` 在光标处自然分段并无缝跳转至新段首（与 WPS / Word 一致）。
-    pub(super) fn split_active_doc_paragraph_on_enter(
-        &mut self,
-        full_text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.doc_editing_table_cell.is_some() {
-            self.commit_active_doc_editor(full_text, window, cx);
-            return;
-        }
-        let Some(p_idx) = self.doc_editing_para else {
-            return;
-        };
-        let split_at = self.doc_input.read(cx).cursor_offset().min(full_text.len());
-        let split_at = if full_text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            full_text.len()
-        };
-        let left = full_text[..split_at].to_string();
-        let right = full_text[split_at..].to_string();
-
-        self.doc_editing_para = None;
-        let next_idx = if let DocumentTab::Doc(doc) = self.current_tab_mut() {
-            let _ = doc.commit_paragraph_text(p_idx, left);
-            doc.active_paragraph = p_idx;
-            doc.add_paragraph_after_active(&right);
-            Some(doc.active_paragraph)
-        } else {
-            None
-        };
-        self.record_wal(
-            "split_paragraph",
-            serde_json::json!({ "paragraph": p_idx }),
-        );
-        if let Some(idx) = next_idx {
-            self.begin_doc_paragraph_edit_at(idx, None, Some(0), window, cx);
-        }
-    }
-
-    /// Word 段落段首按 `Backspace` 时无缝向上合并到前一段末尾。
-    pub(super) fn merge_doc_paragraph_with_prev(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(p_idx) = self.doc_editing_para else {
-            return;
-        };
-        if p_idx == 0 {
-            return;
-        }
-        let cur_text = self.doc_input.read(cx).text().to_string();
-        self.doc_editing_para = None;
-        let join_pos = if let DocumentTab::Doc(doc) = self.current_tab_mut() {
-            let prev_text = doc.state.paragraph_text(p_idx - 1);
-            let join_offset = prev_text.len();
-            let merged = format!("{prev_text}{cur_text}");
-            doc.active_paragraph = p_idx;
-            let _ = doc.delete_active_paragraph();
-            let _ = doc.commit_paragraph_text(p_idx - 1, merged);
-            doc.active_paragraph = p_idx - 1;
-            Some(join_offset)
-        } else {
-            None
-        };
-        if let Some(offset) = join_pos {
-            self.begin_doc_paragraph_edit_at(p_idx - 1, None, Some(offset), window, cx);
-        }
-    }
-
-    /// Word 段落按 `↑` / `↓` 到达首行/末行边界时平滑跨段移动光标。
-    pub(super) fn step_doc_paragraph_vertical(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(p_idx) = self.doc_editing_para else {
-            return;
-        };
-        let para_count = match self.current_tab() {
-            DocumentTab::Doc(doc) => doc.state.paragraph_count(),
-            DocumentTab::Sheet(_) => return,
-        };
-        let target = p_idx as isize + delta;
-        if target < 0 || target as usize >= para_count {
-            return;
-        }
-        let target_idx = target as usize;
-        // 向上进入前一段落末尾，向下进入下一段落开头
-        let cursor_opt = if delta > 0 { Some(0) } else { None };
-        self.begin_doc_paragraph_edit_at(target_idx, None, cursor_opt, window, cx);
     }
 
     /// 嵌入式 Word 表格编辑态按 `Tab` / `Shift+Tab` 自动跳转相邻单元格。
@@ -360,7 +357,7 @@ impl PlumeWorkspace {
         self.commit_active_doc_editor(value, window, cx);
     }
 
-    /// 提交当前 Word 段落或嵌入式表格单元格编辑。
+    /// 提交当前嵌入式 Word 表格单元格编辑并将焦点无缝归还整篇正文编辑器。
     pub(super) fn commit_active_doc_editor(
         &mut self,
         value: String,
@@ -383,30 +380,12 @@ impl PlumeWorkspace {
                 "edit_doc_table_cell",
                 serde_json::json!({ "table": t_idx, "row": row, "col": col }),
             );
-            window.focus(&self.workspace_focus, cx);
+            self.focus_doc_editor(window, cx);
             cx.notify();
-            return;
         }
-
-        let Some(idx) = self.doc_editing_para.take() else {
-            return;
-        };
-        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
-            if let Err(e) = doc.commit_paragraph_text(idx, value.clone()) {
-                self.status_hint = format!("段落编辑失败: {e}");
-            } else {
-                self.status_hint = format!("已更新第 {} 段", idx + 1);
-            }
-        }
-        self.record_wal(
-            "edit_paragraph",
-            serde_json::json!({ "paragraph": idx, "len": value.chars().count() }),
-        );
-        window.focus(&self.workspace_focus, cx);
-        cx.notify();
     }
 
-    /// 处理来自 A4 文档画布的段落、表格与懒分页回调事件。
+    /// 处理来自 A4 文档画布的全文连续鼠标交互、嵌入式表格、右键菜单与懒分页回调事件。
     pub(super) fn handle_doc_canvas_action(
         &mut self,
         action: DocCanvasAction,
@@ -414,17 +393,56 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         match action {
-            DocCanvasAction::EditParagraph(idx, pos) => {
-                self.begin_doc_paragraph_edit_at(idx, Some(pos), None, window, cx);
-            }
-            DocCanvasAction::EditTableCell(t_idx, r, c, pos) => {
-                self.begin_doc_table_cell_edit_at(t_idx, r, c, Some(pos), window, cx);
-            }
-            DocCanvasAction::CommitActiveEdit => {
-                if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+            DocCanvasAction::BodyMouseDown {
+                position,
+                click_count,
+                shift,
+            } => {
+                self.context_menu = None;
+                self.file_menu_open = false;
+                if self.doc_editing_table_cell.is_some() {
                     let cur_val = self.doc_input.read(cx).text().to_string();
                     self.commit_active_doc_editor(cur_val, window, cx);
                 }
+                self.doc_editor.update(cx, |ed, cx| {
+                    ed.handle_mouse_down(position, click_count, shift, window, cx);
+                });
+            }
+            DocCanvasAction::BodyMouseMove { position, dragging } => {
+                self.doc_editor.update(cx, |ed, cx| {
+                    ed.handle_mouse_move(position, dragging, window, cx);
+                });
+            }
+            DocCanvasAction::BodyMouseUp => {
+                self.doc_editor.update(cx, |ed, _| ed.handle_mouse_up());
+            }
+            DocCanvasAction::BodyContextMenu(position) => {
+                if self.doc_editing_table_cell.is_some() {
+                    let cur_val = self.doc_input.read(cx).text().to_string();
+                    self.commit_active_doc_editor(cur_val, window, cx);
+                }
+                self.doc_editor.update(cx, |ed, cx| {
+                    ed.handle_right_mouse_down(position, window, cx);
+                });
+                self.open_context_menu(ContextMenuKind::DocBody, position, cx);
+            }
+            DocCanvasAction::EditTableCell(t_idx, r, c, pos) => {
+                self.context_menu = None;
+                self.begin_doc_table_cell_edit_at(t_idx, r, c, Some(pos), window, cx);
+            }
+            DocCanvasAction::TableCellContextMenu(t_idx, r, c, pos) => {
+                if self.doc_editing_table_cell != Some((t_idx, r, c)) {
+                    self.begin_doc_table_cell_edit_at(t_idx, r, c, None, window, cx);
+                }
+                self.open_context_menu(
+                    ContextMenuKind::DocTableCell {
+                        table_idx: t_idx,
+                        row: r,
+                        col: c,
+                    },
+                    pos,
+                    cx,
+                );
             }
             DocCanvasAction::AddTableRow(t_idx) => {
                 if let DocumentTab::Doc(doc) = self.current_tab_mut() {
@@ -486,16 +504,17 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 切换文档标签页并自动同步主题色、Ribbon 页签与公式栏状态。
+    /// 切换文档标签页并自动同步主题色、Ribbon 页签、公式栏及 Word 直接编辑焦点。
     pub(super) fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }
+        self.flush_pending_inline_edits(window, cx);
         self.cell_editing = false;
-        self.doc_editing_para = None;
         self.doc_editing_table_cell = None;
         self.doc_find_open = false;
         self.sheet_comment_open = false;
+        self.context_menu = None;
         self.file_menu_open = false;
         self.filter_popup_col = None;
         self.format_painter = None;
@@ -516,12 +535,149 @@ impl PlumeWorkspace {
         {
             self.ribbon_tab = RibbonTab::Home;
         }
-        self.sync_formula_bar_from_active_cell(Some(window), cx);
-        window.focus(&self.workspace_focus, cx);
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                self.sync_formula_bar_from_active_cell(Some(window), cx);
+                window.focus(&self.workspace_focus, cx);
+            }
+            DocumentTab::Doc(doc) => {
+                let p = doc
+                    .active_paragraph
+                    .min(doc.state.paragraph_count().saturating_sub(1));
+                let init_cursor = DocCursor::new(p, 0);
+                self.sync_doc_editor_from_active_doc(
+                    Some(DocRange::collapsed(init_cursor)),
+                    Some(window),
+                    cx,
+                );
+                let dh = self.doc_editor.focus_handle(cx);
+                window.focus(&dh, cx);
+                window.prevent_default();
+            }
+        }
         cx.notify();
     }
 
-    /// 关闭指定文档标签页（保留至少一个空白标签）。
+    /// 在关闭标签或退出前提交尚未落盘的表格单元格/Word 表格原位编辑器文本，确保脏状态精确无误。
+    pub(super) fn flush_pending_inline_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cell_editing {
+            let val = self.formula_input.read(cx).text().to_string();
+            self.commit_active_cell_input(val, 0, 0, window, cx);
+        }
+        if self.doc_editing_table_cell.is_some() {
+            let val = self.doc_input.read(cx).text().to_string();
+            self.commit_active_doc_editor(val, window, cx);
+        }
+    }
+
+    /// 请求关闭指定文档标签页：若存在未保存修改则弹出确认弹窗，否则直接关闭。
+    pub(super) fn request_close_tab(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if idx == self.active_tab {
+            self.flush_pending_inline_edits(window, cx);
+        }
+        if self.tabs[idx].is_dirty() {
+            self.context_menu = None;
+            self.file_menu_open = false;
+            self.close_prompt = Some(ClosePrompt::CloseTab(idx));
+            cx.notify();
+        } else {
+            self.close_tab(idx, window, cx);
+        }
+    }
+
+    /// 请求退出整个应用（由标题栏关闭按钮 / 文件菜单退出触发）。
+    pub(super) fn request_app_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_menu_open = false;
+        self.context_menu = None;
+        if self.handle_window_should_close(window, cx) {
+            self.force_close_confirmed = true;
+            window.remove_window();
+        }
+    }
+
+    /// 系统 `WM_CLOSE` / `Alt+F4` / 关闭按钮统一拦截入口：返回 `true` 允许直接关闭，返回 `false` 阻断并弹出中文确认框。
+    pub(super) fn handle_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.force_close_confirmed {
+            return true;
+        }
+        self.flush_pending_inline_edits(window, cx);
+        if self.tabs.iter().any(DocumentTab::is_dirty) {
+            self.close_prompt = Some(ClosePrompt::ExitApp);
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    /// 用户在确认框点击「保存并关闭 / 保存并退出」：依次保存未保存文档，全部成功后完成关闭/退出。
+    pub(super) fn confirm_save_and_close(
+        &mut self,
+        prompt: ClosePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_prompt = None;
+        match prompt {
+            ClosePrompt::CloseTab(idx) => {
+                if self.save_tab_at(idx, false, cx) {
+                    self.close_tab(idx, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ClosePrompt::ExitApp => {
+                let dirty_indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| t.is_dirty().then_some(i))
+                    .collect();
+                for idx in dirty_indices {
+                    if !self.save_tab_at(idx, false, cx) {
+                        // 用户取消了某个文档的另存为对话框，则中止退出留在应用中
+                        cx.notify();
+                        return;
+                    }
+                }
+                self.force_close_confirmed = true;
+                window.remove_window();
+            }
+        }
+    }
+
+    /// 用户在确认框点击「不保存 / 不保存退出」：放弃未保存更改并完成关闭/退出。
+    pub(super) fn confirm_discard_and_close(
+        &mut self,
+        prompt: ClosePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_prompt = None;
+        match prompt {
+            ClosePrompt::CloseTab(idx) => {
+                self.close_tab(idx, window, cx);
+            }
+            ClosePrompt::ExitApp => {
+                self.force_close_confirmed = true;
+                window.remove_window();
+            }
+        }
+    }
+
+    /// 直接关闭指定文档标签页（保留至少一个空白标签）。
     pub(super) fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
@@ -614,25 +770,24 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 保存当前文档（未关联路径时自动触发另存为对话框）。
-    pub(super) fn save_action(&mut self, save_as: bool, cx: &mut Context<Self>) {
-        self.file_menu_open = false;
-        let needs_dialog = save_as || self.current_tab().file_path().is_none();
+    /// 保存指定索引的文档标签页（返回 `true` 表示保存成功，`false` 表示用户取消或保存失败）。
+    pub(super) fn save_tab_at(&mut self, idx: usize, save_as: bool, _cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.get(idx) else {
+            return false;
+        };
+        let needs_dialog = save_as || tab.file_path().is_none();
         let target_path = if needs_dialog {
-            let is_sheet = matches!(self.current_tab(), DocumentTab::Sheet(_));
-            let default_name = self.current_tab().title().to_string();
+            let is_sheet = matches!(tab, DocumentTab::Sheet(_));
+            let default_name = tab.title().to_string();
             match save_office_file_dialog(&default_name, is_sheet) {
                 Some(p) => Some(p),
-                None => {
-                    cx.notify();
-                    return;
-                }
+                None => return false,
             }
         } else {
             None
         };
 
-        let res = match self.current_tab_mut() {
+        let res = match &mut self.tabs[idx] {
             DocumentTab::Sheet(s) => match target_path {
                 Some(ref p) => s.save_as(p),
                 None => s.save(),
@@ -649,16 +804,25 @@ impl PlumeWorkspace {
                     let _ = wal.checkpoint_clear();
                     self.wal_entry_count = 0;
                 }
-                self.status_hint = format!("已保存 {}", self.current_tab().title());
+                self.status_hint = format!("已保存 {}", self.tabs[idx].title());
+                true
             }
             Err(e) => {
                 self.status_hint = format!("保存失败: {e}");
+                false
             }
         }
+    }
+
+    /// 保存当前文档（未关联路径时自动触发另存为对话框）。
+    pub(super) fn save_action(&mut self, save_as: bool, cx: &mut Context<Self>) {
+        self.file_menu_open = false;
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.save_tab_at(idx, save_as, cx);
         cx.notify();
     }
 
-    /// 执行撤销操作并刷新视图与公式栏。
+    /// 执行撤销操作并刷新视图、公式栏与 Word 连续编辑器镜像。
     pub(super) fn undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let res = match self.current_tab_mut() {
             DocumentTab::Sheet(s) => s.undo(),
@@ -666,12 +830,17 @@ impl PlumeWorkspace {
         };
         if let Ok(Some(label)) = res {
             self.status_hint = format!("已撤销: {label}");
-            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            match self.current_tab() {
+                DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
+                DocumentTab::Doc(_) => {
+                    self.sync_doc_editor_from_active_doc(None, Some(window), cx);
+                }
+            }
         }
         cx.notify();
     }
 
-    /// 执行重做操作并刷新视图与公式栏。
+    /// 执行重做操作并刷新视图、公式栏与 Word 连续编辑器镜像。
     pub(super) fn redo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let res = match self.current_tab_mut() {
             DocumentTab::Sheet(s) => s.redo(),
@@ -679,12 +848,17 @@ impl PlumeWorkspace {
         };
         if let Ok(Some(label)) = res {
             self.status_hint = format!("已重做: {label}");
-            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            match self.current_tab() {
+                DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
+                DocumentTab::Doc(_) => {
+                    self.sync_doc_editor_from_active_doc(None, Some(window), cx);
+                }
+            }
         }
         cx.notify();
     }
 
-    /// 复制选区内容到系统剪贴板（表格同时写入原生 `CF_HTML` 富表格与 `TSV` 文本）。
+    /// 复制选区内容到系统剪贴板（表格写入 `CF_HTML` + `TSV`，Word 支持跨段选区精确复制）。
     pub(super) fn copy_action(&mut self, cx: &mut Context<Self>) {
         match self.current_tab() {
             DocumentTab::Sheet(s) => {
@@ -697,10 +871,19 @@ impl PlumeWorkspace {
                     self.status_hint = "已复制选区 (TSV)".to_string();
                 }
             }
-            DocumentTab::Doc(d) => {
-                let txt = d.state.paragraph_text(d.active_paragraph);
-                cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                self.status_hint = "已复制当前段落".to_string();
+            DocumentTab::Doc(_) => {
+                if self.doc_editing_table_cell.is_some() {
+                    let txt = self.doc_input.read(cx).text().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    self.status_hint = "已复制表格单元格文本".to_string();
+                } else {
+                    let copied = self
+                        .doc_editor
+                        .update(cx, |ed, cx| ed.copy_selection_to_clipboard(cx));
+                    if copied {
+                        self.status_hint = "已复制所选内容".to_string();
+                    }
+                }
             }
         }
         cx.notify();
@@ -708,42 +891,73 @@ impl PlumeWorkspace {
 
     /// 剪切选区内容到系统剪贴板。
     pub(super) fn cut_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.copy_action(cx);
-        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
-            let _ = s.clear_selection();
-            self.sync_formula_bar_from_active_cell(Some(window), cx);
-            self.status_hint = "已剪切选区".to_string();
-            cx.notify();
-        }
-    }
-
-    /// 从系统剪贴板粘贴（表格优先解析原生 `CF_HTML` 表格与 `TSV`，兼容 Excel / WPS 互通）。
-    pub(super) fn paste_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.current_tab_mut() {
-            DocumentTab::Sheet(s) => {
-                if let Some(rows) = read_sheet_clipboard() {
-                    if s.paste_rows(&rows).is_ok() {
-                        let count: usize = rows.iter().map(Vec::len).sum();
-                        self.sync_formula_bar_from_active_cell(Some(window), cx);
-                        self.record_wal(
-                            "paste_clipboard",
-                            serde_json::json!({ "rows": rows.len(), "cells": count }),
-                        );
-                        self.status_hint = format!("已从剪贴板粘贴 {count} 个单元格");
-                    }
-                } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && s.paste_tsv(&text).is_ok()
-                {
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                self.copy_action(cx);
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    let _ = s.clear_selection();
                     self.sync_formula_bar_from_active_cell(Some(window), cx);
-                    self.status_hint = "已从剪贴板粘贴".to_string();
+                    self.status_hint = "已剪切选区".to_string();
                 }
             }
-            DocumentTab::Doc(d) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let cur = d.state.paragraph_text(d.active_paragraph);
-                    let merged = format!("{cur}{text}");
-                    let _ = d.commit_paragraph_text(d.active_paragraph, merged);
-                    self.status_hint = "已粘贴文本至当前段落".to_string();
+            DocumentTab::Doc(_) => {
+                if self.doc_editing_table_cell.is_some() {
+                    let txt = self.doc_input.read(cx).text().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    self.doc_input.update(cx, |inp, cx| inp.set_text("", Some(window), cx));
+                    self.status_hint = "已剪切单元格内容".to_string();
+                } else {
+                    let cut_ok = self
+                        .doc_editor
+                        .update(cx, |ed, cx| ed.cut_selection_to_clipboard(cx));
+                    if cut_ok {
+                        self.status_hint = "已剪切所选文本".to_string();
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 从系统剪贴板粘贴（表格解析 `CF_HTML` / `TSV`，Word 支持多行多段落直接粘贴）。
+    pub(super) fn paste_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current_tab() {
+            DocumentTab::Sheet(_) => {
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    if let Some(rows) = read_sheet_clipboard() {
+                        if s.paste_rows(&rows).is_ok() {
+                            let count: usize = rows.iter().map(Vec::len).sum();
+                            self.sync_formula_bar_from_active_cell(Some(window), cx);
+                            self.record_wal(
+                                "paste_clipboard",
+                                serde_json::json!({ "rows": rows.len(), "cells": count }),
+                            );
+                            self.status_hint = format!("已从剪贴板粘贴 {count} 个单元格");
+                        }
+                    } else if let Some(text) =
+                        cx.read_from_clipboard().and_then(|item| item.text())
+                        && s.paste_tsv(&text).is_ok()
+                    {
+                        self.sync_formula_bar_from_active_cell(Some(window), cx);
+                        self.status_hint = "已从剪贴板粘贴".to_string();
+                    }
+                }
+            }
+            DocumentTab::Doc(_) => {
+                if self.doc_editing_table_cell.is_some() {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let clean = text.replace(['\r', '\n'], " ");
+                        self.doc_input
+                            .update(cx, |inp, cx| inp.insert_text_at_cursor(&clean, window, cx));
+                        self.status_hint = "已粘贴到表格单元格".to_string();
+                    }
+                } else {
+                    let pasted = self
+                        .doc_editor
+                        .update(cx, |ed, cx| ed.paste_from_clipboard(cx));
+                    if pasted {
+                        self.status_hint = "已粘贴文本至文档".to_string();
+                    }
                 }
             }
         }
@@ -925,6 +1139,7 @@ impl PlumeWorkspace {
                 "doc_replace_one",
                 serde_json::json!({ "needle": query, "replacement": replacement }),
             );
+            self.sync_doc_editor_from_active_doc(None, None, cx);
             self.status_hint = "已替换当前命中项".to_string();
             self.sync_doc_find_focus_paragraph(cx);
         } else {
@@ -953,6 +1168,7 @@ impl PlumeWorkspace {
                 "doc_replace_all",
                 serde_json::json!({ "needle": query, "replacement": replacement, "count": count }),
             );
+            self.sync_doc_editor_from_active_doc(None, None, cx);
             self.status_hint = format!("已替换全部 {count} 处匹配（支持 Ctrl+Z 撤销）");
         } else {
             self.status_hint = format!("未找到「{query}」");

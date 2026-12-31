@@ -8,7 +8,7 @@ use crate::doc_canvas::render_horizontal_ruler;
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::theme::{OfficeMode, OfficeTheme};
 
-use super::{DocumentTab, PlumeWorkspace};
+use super::{ContextMenuKind, DocumentTab, PlumeWorkspace};
 
 impl PlumeWorkspace {
     pub(super) fn render_quick_and_doc_tabs(
@@ -96,7 +96,7 @@ impl PlumeWorkspace {
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(idx, w, cx);
+                                this.request_close_tab(idx, w, cx);
                             }),
                         )
                         .child(lucide_icon(LucideIcon::X, 11.0, theme.text_muted)),
@@ -485,6 +485,22 @@ impl PlumeWorkspace {
                             cx.notify();
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.select_sheet(idx);
+                            }
+                            this.sync_formula_bar_from_active_cell(Some(w), cx);
+                            this.open_context_menu(
+                                ContextMenuKind::SheetTab { sheet_idx: idx },
+                                event.position,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(meta.name),
             );
         }
@@ -699,11 +715,7 @@ impl PlumeWorkspace {
             }
             DocumentTab::Doc(doc) => {
                 let st = doc.stats();
-                let char_col = if self.doc_editing_para.is_some() {
-                    self.doc_input.read(cx).text().chars().count()
-                } else {
-                    0
-                };
+                let char_col = self.doc_editor.read(cx).active_char_col();
                 let loc = doc.cursor_location(char_col);
                 format!(
                     "第 {}/{} 页   第 {} 节   第 {} 行 第 {} 列   共 {} 字（{} 段 / {} 表）   |   {}",

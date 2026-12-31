@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod doc_canvas;
+pub mod doc_editor;
 pub mod icons;
 pub mod native_dialog;
 pub mod sheet_canvas;
@@ -11,6 +12,7 @@ pub mod workspace;
 
 use gpui::App;
 
+pub use doc_editor::{DocEditorEvent, PlumeDocEditor, register_doc_editor_keybindings};
 pub use icons::{LucideIcon, PlumeAssets, lucide_icon};
 pub use text_input::{PlumeTextInput, TextInputEvent, register_text_input_keybindings};
 pub use theme::{OfficeMode, OfficeTheme};
@@ -19,6 +21,7 @@ pub use workspace::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind};
 /// 注册 Plume Office 界面所需的全部全局快捷键绑定。
 pub fn register_keybindings(cx: &mut App) {
     register_text_input_keybindings(cx);
+    register_doc_editor_keybindings(cx);
 }
 
 #[cfg(test)]

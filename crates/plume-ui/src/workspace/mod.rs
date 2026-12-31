@@ -12,6 +12,7 @@
 
 mod actions;
 mod chrome_bars;
+mod context_menu;
 mod events;
 mod overlays;
 mod ribbon_doc;
@@ -32,11 +33,14 @@ use plume_doc::WordDocument;
 use plume_io::{DocumentFormat, parse_cell_ref};
 use plume_sheet::{CellCoord, CellRange, SheetDocument};
 
+use crate::doc_editor::{DocEditorEvent, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::native_dialog::default_wal_journal_path;
 use crate::sheet_canvas::{GridLayoutSnapshot, ResizeGuide};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{OfficeMode, OfficeTheme};
+
+pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
 
 /// 单个已打开的文档标签页。
 pub enum DocumentTab {
@@ -193,7 +197,9 @@ pub struct PlumeWorkspace {
     task_pane: Option<TaskPaneKind>,
     /// 表格公式栏与单元格原位编辑共用的单行输入框实体。
     formula_input: Entity<PlumeTextInput>,
-    /// Word 段落原位编辑输入框实体。
+    /// Word 整篇文档连续直接编辑器实体（支持全篇直接打字、跨段拖选、全选、多行粘贴与中文 IME）。
+    doc_editor: Entity<PlumeDocEditor>,
+    /// Word 嵌入式表格单元格原位编辑输入框实体。
     doc_input: Entity<PlumeTextInput>,
     /// 当前是否正处于表格单元格原位编辑状态。
     cell_editing: bool,
@@ -225,10 +231,14 @@ pub struct PlumeWorkspace {
     renaming_sheet_idx: Option<usize>,
     /// 最近一帧表格画布可见行列布局快照（用于精确命中测试）。
     grid_layout: Rc<RefCell<GridLayoutSnapshot>>,
-    /// 当前正在编辑的 Word 段落索引。
-    doc_editing_para: Option<usize>,
     /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
     doc_editing_table_cell: Option<(usize, usize, usize)>,
+    /// Word / Excel 右键上下文菜单状态。
+    context_menu: Option<ContextMenuState>,
+    /// 未保存关闭标签页 / 退出程序确认模态框状态。
+    close_prompt: Option<ClosePrompt>,
+    /// 用户已确认放弃未保存变更或已完成全部保存，允许窗口直接关闭。
+    force_close_confirmed: bool,
     /// 查找与替换浮动工具栏是否展开（表格/文字双模式共用）。
     doc_find_open: bool,
     /// 查找关键字输入框实体。
@@ -278,6 +288,7 @@ impl PlumeWorkspace {
     ) -> Self {
         let workspace_focus = cx.focus_handle();
         let formula_input = cx.new(|cx| PlumeTextInput::new("输入数值、文本或 =公式...", cx));
+        let doc_editor = cx.new(PlumeDocEditor::new);
         let doc_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("", cx);
             input.font_size_px = 14.0;
@@ -372,7 +383,16 @@ impl PlumeWorkspace {
             },
         );
 
-        // 订阅 Word 段落与表格单元格无边框原位编辑器事件（支持 Enter 分段、Backspace 合并、↑↓ 跨段与 Tab 切格）
+        // 订阅 Word 整篇文档连续直接编辑器事件
+        let sub_doc_editor = cx.subscribe_in(
+            &doc_editor,
+            window,
+            |this, _, event: &DocEditorEvent, window, cx| {
+                this.handle_doc_editor_event(event.clone(), window, cx);
+            },
+        );
+
+        // 订阅 Word 嵌入式表格单元格原位编辑器事件（支持 Enter 确认与 Tab/Shift+Tab 切格）
         let sub_doc = cx.subscribe_in(
             &doc_input,
             window,
@@ -381,24 +401,18 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
-                    this.split_active_doc_paragraph_on_enter(val.clone(), window, cx);
+                    this.commit_active_doc_editor(val.clone(), window, cx);
                 }
                 TextInputEvent::TabSubmitted { value, shift } => {
                     this.handle_doc_editor_tab(value.clone(), *shift, window, cx);
-                }
-                TextInputEvent::BackspaceAtStart => {
-                    this.merge_doc_paragraph_with_prev(window, cx);
-                }
-                TextInputEvent::MoveOutUp => {
-                    this.step_doc_paragraph_vertical(-1, window, cx);
-                }
-                TextInputEvent::MoveOutDown => {
-                    this.step_doc_paragraph_vertical(1, window, cx);
                 }
                 TextInputEvent::Cancelled => {
                     let cur_val = this.doc_input.read(cx).text().to_string();
                     this.commit_active_doc_editor(cur_val, window, cx);
                 }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
             },
         );
 
@@ -454,7 +468,11 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_find_open = false;
-                    window.focus(&this.workspace_focus, cx);
+                    if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                        this.focus_doc_editor(window, cx);
+                    } else {
+                        window.focus(&this.workspace_focus, cx);
+                    }
                     cx.notify();
                 }
                 TextInputEvent::BackspaceAtStart
@@ -482,7 +500,11 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_find_open = false;
-                    window.focus(&this.workspace_focus, cx);
+                    if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                        this.focus_doc_editor(window, cx);
+                    } else {
+                        window.focus(&this.workspace_focus, cx);
+                    }
                     cx.notify();
                 }
                 TextInputEvent::BackspaceAtStart
@@ -522,7 +544,32 @@ impl PlumeWorkspace {
             .unwrap_or_default();
         let wal_entry_count = pending_wal_recovery.len();
 
-        window.focus(&workspace_focus, cx);
+        // 拦截系统级窗口关闭（Alt+F4 / 任务栏关闭 / WM_CLOSE），若存在未保存文档则弹出中文退出确认
+        let ws_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            ws_for_close
+                .update(cx, |this, cx| this.handle_window_should_close(window, cx))
+                .unwrap_or(true)
+        });
+
+        // 若启动首个标签即文字文档，立即同步段落并默认进入直接可键入状态
+        if let Some(DocumentTab::Doc(doc)) = tabs.first() {
+            let texts: Vec<String> = (0..doc.state.paragraph_count())
+                .map(|i| doc.state.paragraph_text(i))
+                .collect();
+            doc_editor.update(cx, |ed, cx| {
+                ed.sync_from_paragraphs(
+                    texts,
+                    Some(plume_doc::DocRange::default()),
+                    Some(window),
+                    cx,
+                );
+            });
+            let dh = doc_editor.focus_handle(cx);
+            window.focus(&dh, cx);
+        } else {
+            window.focus(&workspace_focus, cx);
+        }
 
         Self {
             workspace_focus,
@@ -534,6 +581,7 @@ impl PlumeWorkspace {
             file_menu_open: false,
             task_pane: None,
             formula_input,
+            doc_editor,
             doc_input,
             cell_editing: false,
             editing_coord: CellCoord::new(2, 4),
@@ -550,8 +598,10 @@ impl PlumeWorkspace {
             sheet_rename_input,
             renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
-            doc_editing_para: None,
             doc_editing_table_cell: None,
+            context_menu: None,
+            close_prompt: None,
+            force_close_confirmed: false,
             doc_find_open: false,
             doc_find_input,
             doc_replace_input,
@@ -566,6 +616,7 @@ impl PlumeWorkspace {
             startup_ms,
             _subscriptions: vec![
                 sub_formula,
+                sub_doc_editor,
                 sub_doc,
                 sub_sheet_rename,
                 sub_doc_find,
@@ -638,6 +689,7 @@ impl PlumeWorkspace {
         }
 
         self.sync_formula_bar_from_active_cell(Some(window), cx);
+        self.sync_doc_editor_from_active_doc(None, Some(window), cx);
         self.status_hint = format!(
             "已完成 WAL 自动恢复（共扫描 {} 条日志，重放 {} 项变更）",
             records.len(),
@@ -797,6 +849,14 @@ impl Render for PlumeWorkspace {
 
         if let Some(ac_popup) = self.render_formula_autocomplete_overlay(theme, window, cx) {
             root = root.child(ac_popup);
+        }
+
+        if let Some(menu) = self.context_menu {
+            root = root.child(self.render_context_menu_overlay(menu, theme, window, cx));
+        }
+
+        if let Some(prompt) = self.close_prompt {
+            root = root.child(self.render_close_confirm_modal(prompt, theme, cx));
         }
 
         root

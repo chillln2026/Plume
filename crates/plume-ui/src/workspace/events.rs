@@ -9,7 +9,7 @@ use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT
 
 use crate::sheet_canvas::ResizeGuide;
 
-use super::{DocumentTab, PlumeWorkspace};
+use super::{ContextMenuKind, DocumentTab, PlumeWorkspace};
 
 impl PlumeWorkspace {
     /// 计算智能填充柄从源选区向右下拖拽时的单轴扩展预览矩形。
@@ -38,8 +38,9 @@ impl PlumeWorkspace {
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
 
-        // 当任意行内输入框处于焦点态时，将常规字符与文本剪贴板键完整交由输入框自身处理，防止重复粘贴或吞键
+        // 当任意行内输入框或 Word 连续编辑器处于焦点态时，将常规字符与文本剪贴板键完整交由编辑器自身处理
         let input_focused = self.formula_input.focus_handle(cx).is_focused(window)
+            || self.doc_editor.focus_handle(cx).is_focused(window)
             || self.doc_input.focus_handle(cx).is_focused(window)
             || self.sheet_rename_input.focus_handle(cx).is_focused(window)
             || self.doc_find_input.focus_handle(cx).is_focused(window)
@@ -49,11 +50,13 @@ impl PlumeWorkspace {
         if ctrl {
             match ks.key.as_str() {
                 "s" => {
-                    if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
-                        let cur_val = self.doc_input.read(cx).text().to_string();
-                        self.commit_active_doc_editor(cur_val, window, cx);
-                    }
+                    self.flush_pending_inline_edits(window, cx);
                     self.save_action(shift, cx);
+                    return;
+                }
+                "w" => {
+                    let idx = self.active_tab;
+                    self.request_close_tab(idx, window, cx);
                     return;
                 }
                 "o" if !input_focused => {
@@ -123,7 +126,7 @@ impl PlumeWorkspace {
                     return;
                 }
                 "enter" => {
-                    if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
+                    if self.doc_editing_table_cell.is_some() {
                         let cur_val = self.doc_input.read(cx).text().to_string();
                         self.commit_active_doc_editor(cur_val, window, cx);
                     }
@@ -144,6 +147,8 @@ impl PlumeWorkspace {
 
         if ks.key == "escape" {
             self.file_menu_open = false;
+            self.context_menu = None;
+            self.close_prompt = None;
             self.filter_popup_col = None;
             self.format_painter = None;
             self.format_painter_locked = false;
@@ -155,7 +160,6 @@ impl PlumeWorkspace {
             self.renaming_sheet_idx = None;
             self.doc_find_open = false;
             self.sheet_comment_open = false;
-            self.doc_editing_para = None;
             self.doc_editing_table_cell = None;
             cx.notify();
             return;
@@ -237,6 +241,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.file_menu_open = false;
+        self.context_menu = None;
         self.renaming_sheet_idx = None;
 
         let snap = self.grid_layout.borrow().clone();
@@ -594,8 +599,76 @@ impl PlumeWorkspace {
         }
     }
 
+    /// 表格画布右键事件：区分列标、行号与数据单元格，自动同步选区并弹出对应 WPS 上下文菜单。
+    pub(super) fn on_grid_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.prevent_default();
+        self.file_menu_open = false;
+        self.filter_popup_col = None;
+        self.renaming_sheet_idx = None;
+
+        if self.cell_editing {
+            let text = self.formula_input.read(cx).text().to_string();
+            self.commit_active_cell_input(text, 0, 0, window, cx);
+        }
+
+        let snap = self.grid_layout.borrow().clone();
+
+        if let Some(col) = snap.hit_test_col_header(event.position) {
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.active_cell = CellCoord::new(0, col);
+                sheet.selection = CellRange::new(CellCoord::new(0, col), CellCoord::new(999, col));
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            self.open_context_menu(ContextMenuKind::SheetColHeader { col }, event.position, cx);
+            return;
+        }
+
+        if let Some(row) = snap.hit_test_row_header(event.position) {
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.active_cell = CellCoord::new(row, 0);
+                sheet.selection = CellRange::new(CellCoord::new(row, 0), CellCoord::new(row, 63));
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            self.open_context_menu(ContextMenuKind::SheetRowHeader { row }, event.position, cx);
+            return;
+        }
+
+        if let Some(coord) = snap.hit_test_cell(event.position) {
+            let mut target_coord = coord;
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                let anchor = sheet.resolve_merge_anchor(coord);
+                target_coord = anchor;
+                if !sheet.selection.contains(coord.row, coord.col) {
+                    let merged = sheet
+                        .state
+                        .find_merge_containing(sheet.active_sheet, coord.row, coord.col);
+                    sheet.active_cell = anchor;
+                    sheet.selection = merged
+                        .map(|m| m.to_range())
+                        .unwrap_or_else(|| CellRange::single(anchor));
+                }
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            self.open_context_menu(
+                ContextMenuKind::SheetCell {
+                    row: target_coord.row,
+                    col: target_coord.col,
+                },
+                event.position,
+                cx,
+            );
+        }
+    }
+
     /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放。
     pub(super) fn on_grid_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
             ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),

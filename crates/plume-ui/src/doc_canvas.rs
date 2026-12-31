@@ -1,14 +1,15 @@
-//! 文字处理多页 A4 懒分页纸张画布、中文标点避头尾排版渲染、嵌入式表格与水平厘米标尺组件。
+//! 文字处理多页 A4 懒分页纸张画布：基于统一 [`DocParagraphElement`] 实现 WPS/Word 整篇无边框直接编辑、跨段拖选、嵌入式表格与水平厘米标尺。
 
 use gpui::{
-    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, Pixels, Point, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, Point, TextAlign, Window, div, prelude::*, px, rgb,
 };
 use plume_doc::{
     A4_HEIGHT_PX, A4_WIDTH_PX, DocPage, FindMatch, PageBlock, PageMargins, ParagraphView,
-    TableView, TextAlignKind, WordDocument, WrappedLine, paragraph_metrics_px,
+    TableView, TextAlignKind, WordDocument, paragraph_metrics_px,
 };
 
+use crate::doc_editor::{DocParagraphElement, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::text_input::PlumeTextInput;
 use crate::theme::{OfficeTheme, color_rgb_to_hsla};
@@ -16,12 +17,25 @@ use crate::theme::{OfficeTheme, color_rgb_to_hsla};
 /// A4 文档画布向主工作台回调的用户交互动作。
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocCanvasAction {
-    /// 点击段落启动无边框所见即所得行内编辑 `(段落序号, 鼠标点击坐标)`。
-    EditParagraph(usize, Point<Pixels>),
-    /// 点击嵌入式表格单元格启动无边框行内编辑 `(表格序号, 行, 列, 鼠标点击坐标)`。
+    /// 左键点击 A4 纸张或段落任意位置（直接落点、双击选词、三击选段、跨段拖选起点）。
+    BodyMouseDown {
+        position: Point<Pixels>,
+        click_count: usize,
+        shift: bool,
+    },
+    /// 鼠标在 A4 纸张上拖拽以实时跨段落框选文本。
+    BodyMouseMove {
+        position: Point<Pixels>,
+        dragging: bool,
+    },
+    /// 结束鼠标拖选。
+    BodyMouseUp,
+    /// 右键点击 Word 正文或纸张弹出上下文菜单。
+    BodyContextMenu(Point<Pixels>),
+    /// 左键点击嵌入式表格单元格启动无边框行内编辑 `(表格序号, 行, 列, 鼠标点击坐标)`。
     EditTableCell(usize, usize, usize, Point<Pixels>),
-    /// 点击纸张空白区提交当前活动段落/单元格编辑并退出编辑态。
-    CommitActiveEdit,
+    /// 右键点击嵌入式表格单元格弹出表格上下文菜单 `(表格序号, 行, 列, 鼠标点击坐标)`。
+    TableCellContextMenu(usize, usize, usize, Point<Pixels>),
     /// 向指定表格末尾追加一行。
     AddTableRow(usize),
     /// 删除指定表格末行。
@@ -36,12 +50,12 @@ pub enum DocCanvasAction {
 
 /// A4 文档画布渲染参数上下文。
 pub struct DocCanvasOptions<'a> {
-    /// 当前处于编辑态的段落序号。
-    pub editing_para: Option<usize>,
-    /// 当前处于编辑态的表格单元格 `(表格序号, 行, 列)`。
+    /// 整篇文档连续直接编辑器实体。
+    pub doc_editor: &'a Entity<PlumeDocEditor>,
+    /// 当前处于编辑态的嵌入式表格单元格 `(表格序号, 行, 列)`。
     pub editing_table_cell: Option<(usize, usize, usize)>,
-    /// 共享行内单行文本输入框实体。
-    pub editor: &'a Entity<PlumeTextInput>,
+    /// 嵌入式表格单元格行内文本编辑器实体。
+    pub table_cell_editor: &'a Entity<PlumeTextInput>,
     /// 当前查找关键字（非空时对命中段落高亮标注）。
     pub find_query: &'a str,
     /// 当前文档查找命中结果集。
@@ -96,7 +110,6 @@ pub fn render_horizontal_ruler(
         );
     }
 
-    // 首行缩进上三角滑标（▼）与左缩进下三角滑标（▲）分置上下边缘避免遮挡刻度数字
     ruler_ticks = ruler_ticks
         .child(
             div()
@@ -173,7 +186,7 @@ fn crop_mark_corner(top: bool, left: bool, margins: PageMargins, zoom: f32) -> i
     c.child(h_bar).child(v_bar)
 }
 
-/// 渲染文字模式多页 A4 按需懒分页画布（支持中文标点避头尾断行、段落缩进/行距、嵌入式表格与查找命中高亮）。
+/// 渲染文字模式多页 A4 按需懒分页画布（整篇连续直接编辑，无静态/编辑态割裂，支持跨段拖选与右键菜单）。
 pub fn render_doc_canvas(
     doc: &WordDocument,
     theme: OfficeTheme,
@@ -183,7 +196,6 @@ pub fn render_doc_canvas(
     let zoom = doc.zoom.clamp(0.6, 1.8);
     let margins = doc.page_margins;
     let layout = doc.layout_pages();
-    let active_para = doc.active_paragraph;
     let active_table = doc.active_table;
     let total_pages = layout.estimated_total_pages;
 
@@ -204,7 +216,6 @@ pub fn render_doc_canvas(
             total_pages,
             margins,
             zoom,
-            active_para,
             active_table,
             theme,
             &opts,
@@ -213,7 +224,6 @@ pub fn render_doc_canvas(
         ));
     }
 
-    // 懒分页续载卡片（当存在尚未排版的后续页时展示）
     if layout.has_more_pages {
         let on_more = on_action.clone();
         pages_stack = pages_stack.child(
@@ -234,6 +244,8 @@ pub fn render_doc_canvas(
                 .text_color(theme.accent)
                 .hover(move |s| s.bg(theme.accent_tint))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
                     on_more(DocCanvasAction::LoadMorePages, window, cx);
                 })
                 .child(format!(
@@ -244,8 +256,11 @@ pub fn render_doc_canvas(
         );
     }
 
-    let has_active_edit = opts.editing_para.is_some() || opts.editing_table_cell.is_some();
-    let on_bg_commit = on_action.clone();
+    let on_down = on_action.clone();
+    let on_move = on_action.clone();
+    let on_up = on_action.clone();
+    let on_up_out = on_action.clone();
+    let on_rclick = on_action;
 
     div()
         .id("doc-workspace-scroll")
@@ -258,23 +273,53 @@ pub fn render_doc_canvas(
         .items_center()
         .py(px(24.0))
         .px(px(24.0))
-        .when(has_active_edit, |d| {
-            d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_bg_commit(DocCanvasAction::CommitActiveEdit, window, cx);
-            })
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+            on_down(
+                DocCanvasAction::BodyMouseDown {
+                    position: event.position,
+                    click_count: event.click_count,
+                    shift: event.modifiers.shift,
+                },
+                window,
+                cx,
+            );
+        })
+        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+            on_rclick(DocCanvasAction::BodyContextMenu(event.position), window, cx);
+        })
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if event.dragging() {
+                on_move(
+                    DocCanvasAction::BodyMouseMove {
+                        position: event.position,
+                        dragging: true,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            on_up(DocCanvasAction::BodyMouseUp, window, cx);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            on_up_out(DocCanvasAction::BodyMouseUp, window, cx);
         })
         .child(pages_stack)
         .into_any_element()
 }
 
-/// 渲染单张 A4 白纸及其内部的段落与表格流。
+/// 渲染单张 A4 白纸及其内部的连续段落与嵌入式表格流。
 #[allow(clippy::too_many_arguments)]
 fn render_single_a4_page(
     page: &DocPage,
     total_pages: usize,
     margins: PageMargins,
     zoom: f32,
-    active_para: usize,
     active_table: Option<usize>,
     theme: OfficeTheme,
     opts: &DocCanvasOptions<'_>,
@@ -292,10 +337,8 @@ fn render_single_a4_page(
 
     for block in &page.blocks {
         match block {
-            PageBlock::Paragraph { para, lines, .. } => {
+            PageBlock::Paragraph { para, .. } => {
                 let p_idx = para.index;
-                let is_active = p_idx == active_para;
-                let is_editing = opts.editing_para == Some(p_idx);
                 let match_count = if opts.find_query.is_empty() {
                     0
                 } else {
@@ -305,7 +348,6 @@ fn render_single_a4_page(
                         .count()
                 };
                 let is_focused_match = focused_match_para == Some(p_idx) && match_count > 0;
-                let on_click = on_action.clone();
 
                 let left_indent_px = para.indent_left_pt * 1.333 * zoom;
                 let space_before_px = para.space_before_pt * 1.333 * zoom;
@@ -329,52 +371,14 @@ fn render_single_a4_page(
                     );
                 }
 
-                // 无边框、无底色跳变的 WPS / Word 纸面原位编辑：padding 与字体样式和静态渲染完全像素对齐
-                let para_el = if is_editing {
-                    div()
-                        .id(("doc-para-edit", p_idx))
-                        .w_full()
-                        .px_1()
-                        .py(px(1.5))
-                        .font_family(para.font_family.clone())
-                        .text_color(
-                            para.text_color
-                                .map(color_rgb_to_hsla)
-                                .unwrap_or_else(|| theme.text_primary.into()),
-                        )
-                        .when(para.bold, |d| d.font_weight(FontWeight::BOLD))
-                        .when(para.italic, |d| d.italic())
-                        .when(para.underline, |d| d.underline())
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                        })
-                        .child(opts.editor.clone())
-                        .into_any_element()
-                } else {
-                    render_wrapped_paragraph(
-                        para,
-                        lines,
-                        is_active,
-                        match_count,
-                        is_focused_match,
-                        zoom,
-                        theme,
-                    )
-                    .id(("doc-para", p_idx))
-                    .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        on_click(
-                            DocCanvasAction::EditParagraph(p_idx, event.position),
-                            window,
-                            cx,
-                        );
-                    })
-                    .into_any_element()
-                };
-
+                let para_el = render_live_paragraph(
+                    para,
+                    opts.doc_editor,
+                    match_count,
+                    is_focused_match,
+                    zoom,
+                    theme,
+                );
                 content_col = content_col.child(block_wrap.child(para_el));
             }
             PageBlock::Table { table, .. } => {
@@ -382,7 +386,7 @@ fn render_single_a4_page(
                     table,
                     active_table == Some(table.table_index),
                     opts.editing_table_cell,
-                    opts.editor,
+                    opts.table_cell_editor,
                     zoom,
                     theme,
                     on_action.clone(),
@@ -400,6 +404,7 @@ fn render_single_a4_page(
         .border_1()
         .border_color(rgb(0xD5DCE6))
         .shadow_md()
+        .cursor_text()
         .pl(px(pad_l))
         .pr(px(pad_r))
         .pt(px(pad_t))
@@ -409,7 +414,6 @@ fn render_single_a4_page(
         .child(crop_mark_corner(false, true, margins, zoom))
         .child(crop_mark_corner(false, false, margins, zoom))
         .child(content_col)
-        // 页脚页码
         .child(
             div()
                 .absolute()
@@ -424,11 +428,10 @@ fn render_single_a4_page(
         )
 }
 
-/// 渲染按中文避头尾规则断行后的静态段落视图（保留首行缩进、倍距行高、字体样式与查找高亮）。
-fn render_wrapped_paragraph(
+/// 渲染统一实时可编辑段落（所有段落同源 DirectWrite 排版：保留首行缩进、倍距行高、字体样式、跨段选区、实时光标与查找高亮）。
+fn render_live_paragraph(
     para: &ParagraphView,
-    lines: &[WrappedLine],
-    is_active: bool,
+    doc_editor: &Entity<PlumeDocEditor>,
     match_count: usize,
     is_focused_match: bool,
     zoom: f32,
@@ -438,6 +441,11 @@ fn render_wrapped_paragraph(
     let font_px = (base_font_px * zoom).clamp(10.0, 56.0);
     let line_h = (base_line_h * zoom).max(font_px + 4.0);
     let first_indent_px = (para.first_line_indent_pt * 1.333 * zoom).max(0.0);
+    let text_align = match para.alignment {
+        TextAlignKind::Center => TextAlign::Center,
+        TextAlignKind::Right => TextAlign::Right,
+        _ => TextAlign::Left,
+    };
 
     let mut container = div()
         .relative()
@@ -445,8 +453,7 @@ fn render_wrapped_paragraph(
         .px_1()
         .py(px(1.5))
         .rounded(px(2.0))
-        .flex()
-        .flex_col()
+        .cursor_text()
         .font_family(para.font_family.clone())
         .text_size(px(font_px))
         .line_height(px(line_h))
@@ -466,7 +473,6 @@ fn render_wrapped_paragraph(
         container = container.underline();
     }
 
-    let _ = is_active;
     if is_focused_match {
         container = container
             .bg(rgb(0xFEF08A))
@@ -476,22 +482,15 @@ fn render_wrapped_paragraph(
         container = container.bg(rgb(0xFEF9C3));
     }
 
-    if para.text.is_empty() {
-        container = container.child(div().w_full().min_h(px(line_h)));
-    } else {
-        for line in lines {
-            let mut line_div = div().w_full().min_h(px(line_h)).whitespace_nowrap();
-            if line.is_first_line && first_indent_px > 0.5 {
-                line_div = line_div.pl(px(first_indent_px));
-            }
-            line_div = match para.alignment {
-                TextAlignKind::Center => line_div.text_center(),
-                TextAlignKind::Right => line_div.text_right(),
-                _ => line_div.text_left(),
-            };
-            container = container.child(line_div.child(line.text.clone()));
-        }
-    }
+    container = container.child(DocParagraphElement {
+        editor: doc_editor.clone(),
+        para_index: para.index,
+        text: para.text.clone().into(),
+        font_size: px(font_px),
+        line_height: px(line_h),
+        text_align,
+        first_indent_px: px(first_indent_px),
+    });
 
     if match_count > 0 {
         container = container.child(
@@ -516,7 +515,7 @@ fn render_wrapped_paragraph(
     container
 }
 
-/// 渲染嵌入式 Word 表格（含表头浅蓝底色、细边框、点击原位编辑单元格与表格微工具条）。
+/// 渲染嵌入式 Word 表格（含表头浅蓝底色、细边框、无边框点击编辑单元格、右键菜单与表格微工具条）。
 fn render_embedded_table(
     table: &TableView,
     is_active: bool,
@@ -604,25 +603,33 @@ fn render_embedded_table(
                 .child(
                     micro_btn(("tbl-add-row", t_idx), LucideIcon::Plus, "行", false)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_add_row(DocCanvasAction::AddTableRow(t_idx), w, cx)
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            on_add_row(DocCanvasAction::AddTableRow(t_idx), w, cx);
                         }),
                 )
                 .child(
                     micro_btn(("tbl-del-row", t_idx), LucideIcon::Minus, "行", false)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_del_row(DocCanvasAction::RemoveTableRow(t_idx), w, cx)
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            on_del_row(DocCanvasAction::RemoveTableRow(t_idx), w, cx);
                         }),
                 )
                 .child(
                     micro_btn(("tbl-add-col", t_idx), LucideIcon::Plus, "列", false)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_add_col(DocCanvasAction::AddTableCol(t_idx), w, cx)
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            on_add_col(DocCanvasAction::AddTableCol(t_idx), w, cx);
                         }),
                 )
                 .child(
                     micro_btn(("tbl-del", t_idx), LucideIcon::Trash2, "删表", true)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_del_tbl(DocCanvasAction::DeleteTable(t_idx), w, cx)
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            on_del_tbl(DocCanvasAction::DeleteTable(t_idx), w, cx);
                         }),
                 ),
         );
@@ -653,6 +660,7 @@ fn render_embedded_table(
         for (c_idx, cell_text) in row.iter().enumerate() {
             let is_cell_editing = editing_cell == Some((t_idx, r_idx, c_idx));
             let on_cell_click = on_action.clone();
+            let on_cell_rclick = on_action.clone();
             let cell_id = t_idx * 100_000 + r_idx * 1000 + c_idx;
 
             let cell_box = div()
@@ -670,10 +678,18 @@ fn render_embedded_table(
                     d.font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                 })
-                .when(!is_header, |d| d.text_color(theme.text_primary));
+                .when(!is_header, |d| d.text_color(theme.text_primary))
+                .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    on_cell_rclick(
+                        DocCanvasAction::TableCellContextMenu(t_idx, r_idx, c_idx, event.position),
+                        w,
+                        cx,
+                    );
+                });
 
             let cell_el = if is_cell_editing {
-                // 表格单元格原位编辑同样保持无额外蓝框，与 WPS / Word 表格体验一致
                 cell_box
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         cx.stop_propagation();
@@ -683,7 +699,7 @@ fn render_embedded_table(
             } else {
                 cell_box
                     .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
                         w.prevent_default();
                         on_cell_click(

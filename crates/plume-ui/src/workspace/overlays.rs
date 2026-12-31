@@ -2,9 +2,8 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
-    TextAlign, Window, div, prelude::*, px,
+    Window, div, prelude::*, px,
 };
-use plume_doc::{TextAlignKind, paragraph_metrics_px};
 use plume_io::col_to_name;
 use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions};
 
@@ -61,6 +60,10 @@ impl PlumeWorkspace {
                     .overflow_hidden()
                     .cursor(grid_cursor)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_grid_mouse_down))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(Self::on_grid_right_mouse_down),
+                    )
                     .on_mouse_move(cx.listener(Self::on_grid_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
@@ -118,25 +121,8 @@ impl PlumeWorkspace {
                 container.into_any_element()
             }
             DocumentTab::Doc(doc) => {
-                // 编辑态下实时同步字号、行高与对齐方式（用户在功能区修改居中/字号/行距时即刻生效）
-                if let Some(p_idx) = self.doc_editing_para
-                    && let Some(para) = doc.state.paragraph_view(p_idx)
-                {
-                    let zoom = doc.zoom.clamp(0.6, 1.8);
-                    let (base_f, base_lh) = paragraph_metrics_px(&para);
-                    let font_px = (base_f * zoom).clamp(10.0, 56.0);
-                    let line_h = (base_lh * zoom).max(font_px + 4.0);
-                    let align = match para.alignment {
-                        TextAlignKind::Center => TextAlign::Center,
-                        TextAlignKind::Right => TextAlign::Right,
-                        _ => TextAlign::Left,
-                    };
-                    self.doc_input.update(cx, |input, _| {
-                        input.font_size_px = font_px;
-                        input.custom_line_height_px = Some(line_h);
-                        input.text_align = align;
-                    });
-                }
+                // 每帧重绘前重置段落屏幕坐标缓存，确保跨段拖选与中文 IME 锚框实时精确
+                self.doc_editor.read(cx).clear_frame_layouts();
 
                 let ws_entity = cx.entity().downgrade();
                 let find_query = if self.doc_find_open {
@@ -151,9 +137,9 @@ impl PlumeWorkspace {
                 };
                 let match_total = find_matches.len();
                 let opts = DocCanvasOptions {
-                    editing_para: self.doc_editing_para,
+                    doc_editor: &self.doc_editor,
                     editing_table_cell: self.doc_editing_table_cell,
-                    editor: &self.doc_input,
+                    table_cell_editor: &self.doc_input,
                     find_query: &find_query,
                     find_matches: &find_matches,
                     active_match_index: self.doc_find_active_match,
@@ -171,6 +157,7 @@ impl PlumeWorkspace {
                     .size_full()
                     .overflow_hidden()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        this.context_menu = None;
                         if event.modifiers.control {
                             let dy = match event.delta {
                                 ScrollDelta::Pixels(pt) => f32::from(pt.y),
@@ -182,6 +169,7 @@ impl PlumeWorkspace {
                             cx.notify();
                         }
                     }))
+                    .child(self.doc_editor.clone())
                     .child(doc_body);
 
                 if self.doc_find_open {
@@ -274,7 +262,11 @@ impl PlumeWorkspace {
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
                                             this.doc_find_open = false;
-                                            w.focus(&this.workspace_focus, cx);
+                                            if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                                                this.focus_doc_editor(w, cx);
+                                            } else {
+                                                w.focus(&this.workspace_focus, cx);
+                                            }
                                             cx.notify();
                                         }),
                                     )

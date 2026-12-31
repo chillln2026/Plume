@@ -234,15 +234,18 @@ impl PlumeWorkspace {
                             .id("win-close-btn")
                             .w(px(44.0))
                             .h_full()
-                            .window_control_area(WindowControlArea::Close)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.close_red))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.remove_window();
-                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_app_close(window, cx);
+                                }),
+                            )
                             .child(lucide_icon(LucideIcon::X, 14.0, gpui::white())),
                     ),
             )
@@ -346,6 +349,15 @@ impl PlumeWorkspace {
                 "另存为...",
                 "Ctrl+Shift+S",
                 Box::new(|this, _, cx| this.save_action(true, cx)),
+            ))
+            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
+            .child(menu_item(
+                "menu-exit",
+                LucideIcon::X,
+                rgb(0xC62828),
+                "退出 Plume Office",
+                "Alt+F4",
+                Box::new(|this, w, cx| this.request_app_close(w, cx)),
             ))
             .into_any_element()
     }

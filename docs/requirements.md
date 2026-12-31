@@ -13,31 +13,34 @@
   - 完整参考经典 WPS 的高信息密度布局
   - 采用现代极简视觉语言：Win11 风格微圆角、物理像素对齐的 1px 清晰网格线、DirectWrite 锐利中文字体渲染
   - 零广告、纯本地运行
+- **注释与提交规范**
+  - 代码注释统一使用标准中文格式注释
+  - 每项变更单独提交，提交信息严格遵循 Conventional Commits：`英文类型(范围): 中文说明`
 
 ---
 
 ## 2. 技术栈与 Cargo Workspace 结构
 
-纯 Rust 实现，严禁引入 Electron / WebView / Node 运行时。所有依赖均基于 crates.io 实际可编译的稳定版本。
+纯 Rust 实现，严禁引入 Electron / WebView / Node 运行时。**核心依赖策略：优先复用成熟第三方库，禁止重复造 OOXML 轮子。**
 
 ### 2.1 核心依赖选型
 
 | 领域 | 核心依赖 | 说明 |
 | --- | --- | --- |
-| UI 与 GPU 渲染 | `gpui` + `gpui_platform` | GPU 加速 UI 框架，轻量手写高信息密度自定义控件 |
-| Excel 计算引擎 | `ironcalc_base` | 公式解析、依赖图管理、常用 Excel 函数求值与格式化 |
-| OOXML 读写 | `quick-xml` + `zip` | 流式读写 `.xlsx` / `.docx`，未解析 XML 节点原样透传保存，防止丢格式 |
-| Word 文本与排版 | `ropey` + `parley`（或 `cosmic-text`） | 文本缓冲与 CJK 中西文混排断行 |
-| 性能与系统基建 | `mimalloc`、`lasso`、`roaring`、`rustc-hash`、`rayon`、`windows` | 全局分配器、字符串驻留、隐藏/筛选行位图、高性能哈希、大表并行重算、Win32 原生集成（文件对话框、剪贴板、IME/TSF、DWM 标题栏融合） |
+| UI 与 GPU 渲染 | `gpui` + `gpui_platform` | GPU 加速原生 UI 框架，手写轻量高信息密度 WPS 控件与虚拟化画布 |
+| Excel 全栈（读写 + 计算） | `ironcalc`（可选 `calamine`） | 直接使用 `ironcalc` 负责 `.xlsx` 导入/导出与公式计算引擎，外层仅封装 UI 视图状态与撤销栈；旧版 `.xls`/`.ods` 使用 `calamine` 做只读导入；**严禁引入 `umya-spreadsheet` 作为常驻内存模型** |
+| Word 全栈（读写 + 透传 + 排版） | `rdocx`（`rdocx-oxml` + `rdocx-layout`） | 优先直接使用 `rdocx`（MSRV Rust >= 1.93，本地 Rust 1.100.1 完全满足）负责 `.docx` 打开、编辑、无损保留未知 XML 与基础排版 |
+| 性能与系统基建 | `mimalloc`、`roaring`、`rustc-hash`、`rayon`、`windows` | 全局分配器、筛选/隐藏行位图、高性能哈希、并行处理、Win32 原生集成（文件对话框、剪贴板、中文 IME/TSF、DWM 标题栏融合） |
+| 架构隔离层 | `plume-io` Trait 适配层 | 统一封装所有文件读写与格式转换，严禁将第三方库结构体直接暴露给 `plume-ui` |
 
 ### 2.2 Cargo Workspace 目录规划
 
 - `crates/plume-app`：程序入口、窗口创建、单实例、全局 `mimalloc` 分配器
-- `crates/plume-core`：Undo/Redo 命令栈、全局样式池（`StyleId(u32)`）、本地 WAL 自动备份
-- `crates/plume-ooxml`：`.xlsx` / `.docx` 流式编解码与未知 XML 节点透传
-- `crates/plume-sheet`：Excel 稀疏数据模型、IronCalc 桥接、筛选/排序/合并/冻结/填充/数字格式化
-- `crates/plume-doc`：Word AST、样式继承链、按需懒分页排版引擎
-- `crates/plume-ui`：经典 WPS 7 区主界面、自定义 GPU 表格画布与文档纸张画布
+- `crates/plume-core`：Undo/Redo 命令栈、全局样式池（`StyleId(u32)`）、字符串驻留、本地 WAL 自动备份
+- `crates/plume-io`：内部文件读写 Trait 适配层，封装 `ironcalc`（`.xlsx` 读写）、`calamine`（`.xls`/`.ods` 只读导入）与 `rdocx`（`.docx` 读写与透传），隔离第三方类型
+- `crates/plume-sheet`：基于 `ironcalc` 计算引擎的表格状态管理、稀疏视图扩展（`RoaringBitmap` 隐藏/筛选行、列宽行高）、撤销/重做命令与选区统计
+- `crates/plume-doc`：基于 `rdocx` 的 Word 文档状态管理、样式控制、排版分页与撤销/重做命令
+- `crates/plume-ui`：经典 WPS 7 区主界面、自定义 GPU 表格画布与文档纸张画布（仅依赖内部领域模型与 `plume-io` 抽象）
 
 ---
 
@@ -83,10 +86,10 @@
 
 ### 4.1 Excel 模块（高优先级）
 
-- **稀疏存储与极致性能**
-  - 绝不分配全量二维数组
-  - 行高列宽仅存储自定义覆盖项
-  - 隐藏与筛选行采用 `RoaringBitmap` 高效管理
+- **全栈引擎复用与性能**
+  - 直接采用 `ironcalc` 承担 `.xlsx` 导入/导出与公式计算，外层仅维护轻量化 UI 视图状态、撤销栈与 `RoaringBitmap` 隐藏/筛选行位图
+  - 绝不分配全量二维数组，绝不引入 `umya-spreadsheet`
+  - 旧版 `.xls` / `.ods` 通过 `calamine` 在 `plume-io` 中提供只读导入
 - **函数计算（IronCalc 引擎）**
   - 完整支持常用函数：`SUM`、`SUMIF`、`SUMIFS`、`AVERAGE`、`COUNT`、`COUNTIFS`、`IF`、`IFERROR`、`VLOOKUP`、`XLOOKUP`、`INDEX`、`MATCH`、`LEFT`、`RIGHT`、`MID`、`DATE`、`TODAY` 等
   - 依赖图增量重算
@@ -100,22 +103,19 @@
   - 完整 Excel 数字格式化（`#,##0.00`、`¥`、`%`、`yyyy-mm-dd` 等）
   - 系统剪贴板互通（TSV / `CF_HTML`）
 - **文件兼容性**
-  - 标准 `.xlsx` 读写，保留样式、列宽、合并单元格、公式及未解析 XML 节点
+  - 标准 `.xlsx` 读写（`ironcalc`）与 `.xls` / `.ods` 只读导入（`calamine`），保留样式、列宽、合并单元格与公式
 
 ### 4.2 Word 模块
 
-- **文档编辑**
-  - 段落增删改、富文本样式（粗体 / 斜体 / 下划线 / 颜色 / 字号 / 字体）
-  - 段落对齐、缩进与行距
-  - 标题样式（正文 / 标题1 / 标题2）
-  - 查找替换、撤销重做
-  - 基础表格插入与编辑
+- **文档编辑与全栈引擎复用**
+  - 直接使用 `rdocx`（`rdocx-oxml` + `rdocx-layout`）负责 `.docx` 打开、编辑、无损保留未知 XML 节点与基础排版
+  - 支持段落增删改、富文本样式（粗体 / 斜体 / 下划线 / 颜色 / 字号 / 字体）、段落对齐 / 缩进 / 行距、标题样式（正文 / 标题1 / 标题2）、查找替换、撤销重做、基础表格插入与编辑
 - **中文排版与分页**
   - 支持中文字号映射（初号～八号）
   - 中西文混排与中文标点避头尾
-  - 按需懒分页（首屏优先排版）
+  - 按需分页渲染与实时字数统计
 - **文件兼容性**
-  - 标准 `.docx` 读写，未实现的复杂 OOXML 标签原样保留透传不丢失
+  - 标准 `.docx` 读写，通过 `rdocx` 无损保留未编辑的复杂 OOXML 标签与资源
 
 ---
 
@@ -124,10 +124,10 @@
 严格按以下 4 个阶段顺序推进，每完成一个 Phase 必须通过 `cargo check` 与 `cargo test` 验证后再进入下一阶段，每项变更按 Conventional Commits 规范（`英文类型(范围): 中文说明`）独立提交：
 
 ### Phase 1：工程地基 + WPS 主框架 + 表格 MVP
-- 搭建 Cargo Workspace（6 个 Crate）与核心依赖配置
+- 搭建 Cargo Workspace（6 个 Crate）并确立 `ironcalc` + `rdocx` + `plume-io` Trait 隔离架构
 - 完成 7 区 GPUI 主界面与表格/文字双模式主题切换
 - 实现虚拟化表格画布、单元格编辑、Undo/Redo
-- 实现基础 `.xlsx` 流式读写与 `ironcalc_base` 公式求值
+- 通过 `plume-io` + `ironcalc` 实现 `.xlsx` 读写（及 `calamine` `.xls`/`.ods` 只读导入）与实时公式求值
 - 确保可直接编译运行并进行编辑与实时计算
 
 ### Phase 2：Excel 完整高频能力
@@ -137,8 +137,8 @@
 - 支持多 Sheet 切换、状态栏实时统计与系统剪贴板（TSV / `CF_HTML`）互通
 
 ### Phase 3：Word 核心编辑与排版
-- 实现 `.docx` 读写与未知 XML 节点透传
-- 实现 A4 纸张画布、页边距裁剪标记与按需懒分页
+- 基于 `plume-io` + `rdocx` 实现 `.docx` 读写、无损透传与文档排版桥接
+- 实现 A4 纸张画布、页边距裁剪标记与分页渲染
 - 支持中西文混排、中文标点避头尾、中文字号与样式栏
 - 完善段落格式、查找替换、实时字数统计与基础表格编辑
 

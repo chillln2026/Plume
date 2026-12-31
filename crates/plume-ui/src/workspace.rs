@@ -11,12 +11,16 @@ use gpui::{
     WindowControlArea, div, prelude::*, px, rgb, rgba,
 };
 use plume_core::{
-    CHINESE_FONT_SIZES, ColorRgb, HorizontalAlign, WalJournal, format_font_size_label,
+    CHINESE_FONT_SIZES, CellStyle, ColorRgb, HorizontalAlign, WalJournal, format_font_size_label,
 };
 use plume_doc::{ParagraphStyleKind, TextAlignKind, WordDocument};
-use plume_io::DocumentFormat;
-use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, SheetDocument};
+use plume_io::{DocumentFormat, col_to_name};
+use plume_sheet::{
+    CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, SheetDocument, SortKey,
+    extract_formula_references, suggest_formula_functions,
+};
 
+use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::{render_doc_canvas, render_horizontal_ruler};
 use crate::native_dialog::{open_office_file_dialog, save_office_file_dialog};
 use crate::sheet_canvas::{GridLayoutSnapshot, SheetPaintPayload, build_sheet_canvas};
@@ -186,6 +190,20 @@ pub struct PlumeWorkspace {
     editing_coord: CellCoord,
     /// 表格鼠标拖选状态标志。
     grid_dragging: bool,
+    /// 智能填充柄是否正在拖拽。
+    fill_dragging: bool,
+    /// 智能填充柄拖拽过程中的虚线预览目标区域。
+    fill_preview: Option<CellRange>,
+    /// 格式刷采集的单元格样式（`Some` 表示格式刷处于激活态）。
+    format_painter: Option<CellStyle>,
+    /// 是否锁定连续格式刷（双击格式刷进入，Esc 或再次点击退出）。
+    format_painter_locked: bool,
+    /// 当前展开的自动筛选列下拉面板对应的列索引。
+    filter_popup_col: Option<u32>,
+    /// 工作表底部标签重命名输入框实体。
+    sheet_rename_input: Entity<PlumeTextInput>,
+    /// 当前处于内联重命名态的工作表索引。
+    renaming_sheet_idx: Option<usize>,
     /// 最近一帧表格画布可见行列布局快照（用于精确命中测试）。
     grid_layout: Rc<RefCell<GridLayoutSnapshot>>,
     /// 当前正在编辑的 Word 段落索引。
@@ -214,6 +232,11 @@ impl PlumeWorkspace {
         let doc_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("在此输入段落内容，Enter 确认，Esc 取消...", cx);
             input.font_size_px = 14.0;
+            input
+        });
+        let sheet_rename_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("工作表名称", cx);
+            input.font_size_px = 11.5;
             input
         });
 
@@ -272,6 +295,28 @@ impl PlumeWorkspace {
             },
         );
 
+        // 订阅工作表标签重命名输入框事件
+        let sub_sheet_rename = cx.subscribe_in(
+            &sheet_rename_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(name) => {
+                    this.commit_sheet_rename(name.clone(), window, cx);
+                }
+                TextInputEvent::TabSubmitted { value, .. } => {
+                    this.commit_sheet_rename(value.clone(), window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.renaming_sheet_idx = None;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
         let wal_path = std::env::temp_dir().join("plume-office").join("autosave.wal.jsonl");
         let wal = WalJournal::open(&wal_path).ok();
         let wal_entry_count = wal
@@ -296,12 +341,19 @@ impl PlumeWorkspace {
             cell_editing: false,
             editing_coord: CellCoord::new(2, 4),
             grid_dragging: false,
+            fill_dragging: false,
+            fill_preview: None,
+            format_painter: None,
+            format_painter_locked: false,
+            filter_popup_col: None,
+            sheet_rename_input,
+            renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
             doc_editing_para: None,
             status_hint: "就绪".to_string(),
             wal,
             wal_entry_count,
-            _subscriptions: vec![sub_formula, sub_doc],
+            _subscriptions: vec![sub_formula, sub_doc, sub_sheet_rename],
         }
     }
 
@@ -469,6 +521,12 @@ impl PlumeWorkspace {
         self.cell_editing = false;
         self.doc_editing_para = None;
         self.file_menu_open = false;
+        self.filter_popup_col = None;
+        self.format_painter = None;
+        self.format_painter_locked = false;
+        self.fill_dragging = false;
+        self.fill_preview = None;
+        self.renaming_sheet_idx = None;
         self.active_tab = idx;
         // 切换模式时若原 RibbonTab 在新模式不存在则回退至“开始”
         let mode = self.current_tab().mode();
@@ -646,13 +704,18 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 复制选区内容到系统剪贴板（表格为 TSV 格式）。
+    /// 复制选区内容到系统剪贴板（表格同时写入原生 `CF_HTML` 富表格与 `TSV` 文本）。
     fn copy_action(&mut self, cx: &mut Context<Self>) {
         match self.current_tab() {
             DocumentTab::Sheet(s) => {
                 let tsv = s.copy_selection_tsv();
-                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
-                self.status_hint = "已复制选区 (TSV)".to_string();
+                let html = s.copy_selection_html();
+                if write_sheet_clipboard(&tsv, &html) {
+                    self.status_hint = "已复制选区 (CF_HTML + TSV)".to_string();
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                    self.status_hint = "已复制选区 (TSV)".to_string();
+                }
             }
             DocumentTab::Doc(d) => {
                 let txt = d.state.paragraph_text(d.active_paragraph);
@@ -674,26 +737,120 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 从系统剪贴板粘贴（表格自动解析多行 TSV）。
+    /// 从系统剪贴板粘贴（表格优先解析原生 `CF_HTML` 表格与 `TSV`，兼容 Excel / WPS 互通）。
     fn paste_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
         match self.current_tab_mut() {
             DocumentTab::Sheet(s) => {
-                if s.paste_tsv(&text).is_ok() {
+                if let Some(rows) = read_sheet_clipboard() {
+                    if s.paste_rows(&rows).is_ok() {
+                        let count: usize = rows.iter().map(Vec::len).sum();
+                        self.sync_formula_bar_from_active_cell(Some(window), cx);
+                        self.record_wal(
+                            "paste_clipboard",
+                            serde_json::json!({ "rows": rows.len(), "cells": count }),
+                        );
+                        self.status_hint = format!("已从剪贴板粘贴 {count} 个单元格");
+                    }
+                } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && s.paste_tsv(&text).is_ok()
+                {
                     self.sync_formula_bar_from_active_cell(Some(window), cx);
                     self.status_hint = "已从剪贴板粘贴".to_string();
                 }
             }
             DocumentTab::Doc(d) => {
-                let cur = d.state.paragraph_text(d.active_paragraph);
-                let merged = format!("{cur}{text}");
-                let _ = d.commit_paragraph_text(d.active_paragraph, merged);
-                self.status_hint = "已粘贴文本至当前段落".to_string();
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let cur = d.state.paragraph_text(d.active_paragraph);
+                    let merged = format!("{cur}{text}");
+                    let _ = d.commit_paragraph_text(d.active_paragraph, merged);
+                    self.status_hint = "已粘贴文本至当前段落".to_string();
+                }
             }
         }
         cx.notify();
+    }
+
+    /// 开始重命名当前激活工作表。
+    fn begin_sheet_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (idx, cur_name) = match self.current_tab() {
+            DocumentTab::Sheet(s) => {
+                let name = s
+                    .sheets_meta()
+                    .into_iter()
+                    .find(|m| m.index == s.active_sheet)
+                    .map(|m| m.name)
+                    .unwrap_or_else(|| format!("Sheet{}", s.active_sheet + 1));
+                (s.active_sheet, name)
+            }
+            DocumentTab::Doc(_) => return,
+        };
+        self.renaming_sheet_idx = Some(idx);
+        self.sheet_rename_input.update(cx, |input, cx| {
+            input.set_text(cur_name, Some(window), cx);
+        });
+        let handle = self.sheet_rename_input.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// 提交当前工作表重命名。
+    fn commit_sheet_rename(
+        &mut self,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming_sheet_idx = None;
+        let trimmed = new_name.trim().to_string();
+        if !trimmed.is_empty()
+            && let DocumentTab::Sheet(s) = self.current_tab_mut()
+        {
+            match s.rename_active_sheet(&trimmed) {
+                Ok(()) => {
+                    self.status_hint = format!("已重命名工作表为「{trimmed}」");
+                }
+                Err(e) => {
+                    self.status_hint = format!("重命名失败: {e}");
+                }
+            }
+        }
+        window.focus(&self.workspace_focus, cx);
+        cx.notify();
+    }
+
+    /// 将公式补全候选函数插入公式输入框（替换末尾已输入的英文前缀）。
+    fn apply_formula_suggestion(
+        &mut self,
+        prefix_start: usize,
+        func_name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.formula_input.read(cx).text().to_string();
+        let safe_start = prefix_start.min(cur.len());
+        let next = format!("{}{func_name}(", &cur[..safe_start]);
+        self.formula_input.update(cx, |input, cx| {
+            input.set_text(next, Some(window), cx);
+        });
+        let handle = self.formula_input.focus_handle(cx);
+        window.focus(&handle, cx);
+        self.status_hint = format!("已补全函数 {func_name}()");
+        cx.notify();
+    }
+
+    /// 计算智能填充柄从源选区向右下拖拽时的单轴扩展预览矩形。
+    fn compute_fill_preview(src: CellRange, hovered: CellCoord) -> CellRange {
+        let (tl, br) = src.normalized();
+        let dr = hovered.row.saturating_sub(br.row);
+        let dc = hovered.col.saturating_sub(br.col);
+        if dr == 0 && dc == 0 {
+            return src;
+        }
+        if dr >= dc {
+            CellRange::new(tl, CellCoord::new(hovered.row, br.col))
+        } else {
+            CellRange::new(tl, CellCoord::new(br.row, hovered.col))
+        }
     }
 
     /// 表格键盘导航、快捷键与直接键入编辑处理。
@@ -777,6 +934,12 @@ impl PlumeWorkspace {
 
         if ks.key == "escape" {
             self.file_menu_open = false;
+            self.filter_popup_col = None;
+            self.format_painter = None;
+            self.format_painter_locked = false;
+            self.fill_dragging = false;
+            self.fill_preview = None;
+            self.renaming_sheet_idx = None;
             cx.notify();
             return;
         }
@@ -849,7 +1012,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 表格画布鼠标按下事件（单击选格、双击编辑、点击行列头整行整列选中）。
+    /// 表格画布鼠标按下事件（筛选下拉按钮、填充柄拖拽、单击选格/格式刷、双击编辑、行列头选中）。
     fn on_grid_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -857,25 +1020,63 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.file_menu_open = false;
+        self.renaming_sheet_idx = None;
+
+        let snap = self.grid_layout.borrow().clone();
+
+        // 1. 优先命中自动筛选表头下拉按钮
+        if let Some(col) = snap.hit_test_filter_button(event.position) {
+            self.filter_popup_col = if self.filter_popup_col == Some(col) {
+                None
+            } else {
+                Some(col)
+            };
+            cx.notify();
+            return;
+        }
+        self.filter_popup_col = None;
+
         // 若正在原位编辑，先提交当前编辑内容
         if self.cell_editing {
             let text = self.formula_input.read(cx).text().to_string();
             self.commit_active_cell_input(text, 0, 0, window, cx);
         }
 
-        let snap = self.grid_layout.borrow().clone();
+        // 2. 命中活动选区右下角智能填充柄
+        if self.format_painter.is_none() && snap.hit_test_fill_handle(event.position) {
+            let initial_sel = match self.current_tab() {
+                DocumentTab::Sheet(sheet) => Some(sheet.selection),
+                DocumentTab::Doc(_) => None,
+            };
+            if let Some(sel) = initial_sel {
+                self.fill_dragging = true;
+                self.fill_preview = Some(sel);
+                self.status_hint = "拖动填充柄以自动扩展序列或改写公式引用".to_string();
+            }
+            window.focus(&self.workspace_focus, cx);
+            cx.notify();
+            return;
+        }
+
+        // 3. 普通单元格点击（支持合并单元格锚点解析）
         if let Some(coord) = snap.hit_test_cell(event.position) {
             if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                let anchor = sheet.resolve_merge_anchor(coord);
+                let merged = sheet
+                    .state
+                    .find_merge_containing(sheet.active_sheet, coord.row, coord.col);
                 if event.modifiers.shift {
                     sheet.selection.end = coord;
                 } else {
-                    sheet.active_cell = coord;
-                    sheet.selection = CellRange::single(coord);
+                    sheet.active_cell = anchor;
+                    sheet.selection = merged
+                        .map(|m| m.to_range())
+                        .unwrap_or_else(|| CellRange::single(anchor));
                     self.grid_dragging = true;
                 }
             }
             self.sync_formula_bar_from_active_cell(Some(window), cx);
-            if event.click_count >= 2 {
+            if event.click_count >= 2 && self.format_painter.is_none() {
                 self.grid_dragging = false;
                 self.begin_cell_edit(None, window, cx);
             } else {
@@ -907,17 +1108,33 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 表格画布鼠标拖动框选。
+    /// 表格画布鼠标拖动（区分智能填充柄预览与常规框选）。
     fn on_grid_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.grid_dragging || !event.dragging() {
+        if !event.dragging() {
             return;
         }
         let snap = self.grid_layout.borrow().clone();
+        if self.fill_dragging {
+            if let Some(coord) = snap.hit_test_cell(event.position)
+                && let DocumentTab::Sheet(sheet) = self.current_tab()
+            {
+                let next_preview = Self::compute_fill_preview(sheet.selection, coord);
+                if self.fill_preview != Some(next_preview) {
+                    self.fill_preview = Some(next_preview);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if !self.grid_dragging {
+            return;
+        }
         if let Some(coord) = snap.hit_test_cell(event.position)
             && let DocumentTab::Sheet(sheet) = self.current_tab_mut()
             && sheet.selection.end != coord
@@ -927,9 +1144,57 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 结束鼠标框选。
-    fn on_grid_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.grid_dragging = false;
+    /// 结束鼠标框选、提交智能填充柄扩展或落地格式刷样式。
+    fn on_grid_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fill_dragging {
+            self.fill_dragging = false;
+            if let Some(preview) = self.fill_preview.take() {
+                let mut filled_count = 0usize;
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut()
+                    && preview != sheet.selection
+                {
+                    match sheet.apply_smart_fill(preview) {
+                        Ok(n) => {
+                            filled_count = n;
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("智能填充失败: {e}");
+                        }
+                    }
+                }
+                if filled_count > 0 {
+                    self.record_wal(
+                        "smart_fill",
+                        serde_json::json!({ "target": preview.to_a1(), "cells": filled_count }),
+                    );
+                    self.status_hint = format!("已完成智能填充（更新 {filled_count} 个单元格）");
+                    self.sync_formula_bar_from_active_cell(Some(window), cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.grid_dragging {
+            self.grid_dragging = false;
+            if let Some(copied_style) = self.format_painter.clone() {
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                    if sheet.apply_format_painter_style(&copied_style).is_ok() {
+                        self.status_hint = "已应用格式刷样式".to_string();
+                    }
+                }
+                self.record_wal("format_painter", serde_json::json!({ "applied": true }));
+                if !self.format_painter_locked {
+                    self.format_painter = None;
+                }
+                cx.notify();
+            }
+        }
     }
 
     /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放。
@@ -1391,14 +1656,20 @@ impl PlumeWorkspace {
 
     /// 电子表格模式 Ribbon 工具栏。
     fn render_sheet_ribbon(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
-        let (style, frozen_rows, show_grid) = match self.current_tab() {
-            DocumentTab::Sheet(s) => (
-                s.active_cell_style(),
-                s.state.frozen_rows(s.active_sheet),
-                s.show_gridlines,
-            ),
-            DocumentTab::Doc(_) => return div().into_any_element(),
-        };
+        let (style, frozen_rows, frozen_cols, show_grid, is_merged, has_filter) =
+            match self.current_tab() {
+                DocumentTab::Sheet(s) => (
+                    s.active_cell_style(),
+                    s.state.frozen_rows(s.active_sheet),
+                    s.state.frozen_cols(s.active_sheet),
+                    s.show_gridlines,
+                    s.is_active_merged(),
+                    s.auto_filter().is_some(),
+                ),
+                DocumentTab::Doc(_) => return div().into_any_element(),
+            };
+        let painter_active = self.format_painter.is_some();
+        let painter_locked = self.format_painter_locked;
 
         let row = match self.ribbon_tab {
             RibbonTab::FormulasOrRefs => div()
@@ -1444,7 +1715,19 @@ impl PlumeWorkspace {
                                             "SUM",
                                             false,
                                             theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=SUM(".into()), w, cx),
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=SUM(".into()), w, cx)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(Self::ribbon_small_btn(
+                                            "fx-sumifs",
+                                            "SUMIFS",
+                                            false,
+                                            theme,
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=SUMIFS(".into()), w, cx)
+                                            },
                                             cx,
                                         ))
                                         .child(Self::ribbon_small_btn(
@@ -1452,7 +1735,9 @@ impl PlumeWorkspace {
                                             "AVERAGE",
                                             false,
                                             theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=AVERAGE(".into()), w, cx),
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=AVERAGE(".into()), w, cx)
+                                            },
                                             cx,
                                         ))
                                         .child(Self::ribbon_small_btn(
@@ -1460,7 +1745,9 @@ impl PlumeWorkspace {
                                             "IF",
                                             false,
                                             theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=IF(".into()), w, cx),
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=IF(".into()), w, cx)
+                                            },
                                             cx,
                                         )),
                                 )
@@ -1474,7 +1761,9 @@ impl PlumeWorkspace {
                                             "COUNTIF",
                                             false,
                                             theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=COUNTIF(".into()), w, cx),
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=COUNTIF(".into()), w, cx)
+                                            },
                                             cx,
                                         ))
                                         .child(Self::ribbon_small_btn(
@@ -1482,7 +1771,19 @@ impl PlumeWorkspace {
                                             "VLOOKUP",
                                             false,
                                             theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=VLOOKUP(".into()), w, cx),
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=VLOOKUP(".into()), w, cx)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(Self::ribbon_small_btn(
+                                            "fx-xlookup",
+                                            "XLOOKUP",
+                                            false,
+                                            theme,
+                                            |this, w, cx| {
+                                                this.begin_cell_edit(Some("=XLOOKUP(".into()), w, cx)
+                                            },
                                             cx,
                                         ))
                                         .child(Self::ribbon_small_btn(
@@ -1490,7 +1791,15 @@ impl PlumeWorkspace {
                                             "TODAY()",
                                             false,
                                             theme,
-                                            |this, w, cx| this.commit_active_cell_input("=TODAY()".into(), 0, 0, w, cx),
+                                            |this, w, cx| {
+                                                this.commit_active_cell_input(
+                                                    "=TODAY()".into(),
+                                                    0,
+                                                    0,
+                                                    w,
+                                                    cx,
+                                                )
+                                            },
                                             cx,
                                         )),
                                 ),
@@ -1514,6 +1823,206 @@ impl PlumeWorkspace {
                         },
                         cx,
                     ),
+                )),
+            RibbonTab::Data => div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(4.0))
+                .child(Self::ribbon_group(
+                    "排序",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(Self::ribbon_tall_btn(
+                            "data-sort-asc",
+                            "A↓",
+                            "升序排序",
+                            theme,
+                            |this, w, cx| {
+                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    match s.sort_active_column(true) {
+                                        Ok(n) => {
+                                            this.status_hint =
+                                                format!("已按当前列升序排序（变更 {n} 格）");
+                                        }
+                                        Err(e) => {
+                                            this.status_hint = format!("排序失败: {e}");
+                                        }
+                                    }
+                                }
+                                this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_btn(
+                            "data-sort-desc",
+                            "Z↓",
+                            "降序排序",
+                            theme,
+                            |this, w, cx| {
+                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    match s.sort_active_column(false) {
+                                        Ok(n) => {
+                                            this.status_hint =
+                                                format!("已按当前列降序排序（变更 {n} 格）");
+                                        }
+                                        Err(e) => {
+                                            this.status_hint = format!("排序失败: {e}");
+                                        }
+                                    }
+                                }
+                                this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "筛选",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(Self::ribbon_tall_btn(
+                            "data-filter-toggle",
+                            "▽",
+                            if has_filter { "关闭筛选" } else { "自动筛选" },
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    let on = s.toggle_auto_filter();
+                                    this.filter_popup_col = None;
+                                    this.status_hint = if on {
+                                        "已开启自动筛选（点击表头 ▾ 选择过滤值）".to_string()
+                                    } else {
+                                        "已关闭自动筛选".to_string()
+                                    };
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "data-filter-col",
+                                    "筛选当前列",
+                                    self.filter_popup_col.is_some(),
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if s.auto_filter().is_none() {
+                                                s.toggle_auto_filter();
+                                            }
+                                            this.filter_popup_col = Some(s.active_cell.col);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "data-filter-clear",
+                                    "清除全部筛选",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.state.clear_all_filters(s.active_sheet);
+                                            this.filter_popup_col = None;
+                                            this.status_hint = "已清除全部列筛选条件".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "数据可视化",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "data-cf-bar",
+                                    "数据条",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.add_cf_data_bar(ColorRgb::from_u32_rgb(0x1D6F42));
+                                            this.status_hint = "已添加绿色数据条条件格式".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "data-cf-scale",
+                                    "三色阶",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.add_cf_color_scale();
+                                            this.status_hint = "已添加三色阶热力图条件格式".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "data-cf-avg",
+                                    "高于均值",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.add_cf_highlight_above_average();
+                                            this.status_hint = "已高亮选区高于平均值的数值".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "data-cf-clear",
+                                    "清除规则",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.clear_cf_in_selection();
+                                            this.status_hint = "已清除选区条件格式规则".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
                 )),
             RibbonTab::View => div()
                 .flex()
@@ -1541,20 +2050,6 @@ impl PlumeWorkspace {
                             cx,
                         ))
                         .child(Self::ribbon_small_btn(
-                            "view-freeze-top",
-                            if frozen_rows > 0 { "取消冻结" } else { "冻结首行" },
-                            frozen_rows > 0,
-                            theme,
-                            |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                    let next = if s.state.frozen_rows(s.active_sheet) > 0 { 0 } else { 1 };
-                                    s.state.set_frozen_panes(s.active_sheet, next, 0);
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ))
-                        .child(Self::ribbon_small_btn(
                             "view-zoom-100",
                             "100% 缩放",
                             false,
@@ -1566,16 +2061,138 @@ impl PlumeWorkspace {
                             cx,
                         ))
                         .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "4 象限冻结窗格",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "view-freeze-row",
+                                    "冻结首行",
+                                    frozen_rows == 1 && frozen_cols == 0,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.state.set_frozen_panes(s.active_sheet, 1, 0);
+                                            this.status_hint = "已冻结首行".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "view-freeze-col",
+                                    "冻结首列",
+                                    frozen_rows == 0 && frozen_cols == 1,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.state.set_frozen_panes(s.active_sheet, 0, 1);
+                                            this.status_hint = "已冻结首列".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "view-freeze-cur",
+                                    "冻结至当前格",
+                                    frozen_rows > 0 && frozen_cols > 0,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            let r = s.active_cell.row;
+                                            let c = s.active_cell.col;
+                                            s.state.set_frozen_panes(s.active_sheet, r, c);
+                                            this.status_hint =
+                                                format!("已冻结前 {r} 行、前 {c} 列（4 象限裁剪）");
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "view-freeze-none",
+                                    "取消冻结",
+                                    frozen_rows == 0 && frozen_cols == 0,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            s.state.set_frozen_panes(s.active_sheet, 0, 0);
+                                            this.status_hint = "已取消冻结窗格".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
                 )),
             _ => {
                 // 默认渲染高信息密度“开始”核心功能区
                 let fmt = style.number_format.as_deref().unwrap_or("");
+                let format_painter_btn = div()
+                    .id("rb-format-painter")
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(painter_active, |d| {
+                        d.bg(theme.accent_tint)
+                            .border_1()
+                            .border_color(theme.accent)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!painter_active, |d| {
+                        d.text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if this.format_painter.is_some() && event.click_count == 1 {
+                                this.format_painter = None;
+                                this.format_painter_locked = false;
+                                this.status_hint = "已退出格式刷".to_string();
+                            } else if let DocumentTab::Sheet(s) = this.current_tab() {
+                                this.format_painter = Some(s.active_cell_style());
+                                this.format_painter_locked = event.click_count >= 2;
+                                this.status_hint = if this.format_painter_locked {
+                                    "格式刷已锁定（连续刷取，Esc 退出）".to_string()
+                                } else {
+                                    "格式刷已激活（点选或拖选目标单元格应用样式）".to_string()
+                                };
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(if painter_locked { "格式刷🔒" } else { "格式刷" });
+
                 div()
                     .flex()
                     .flex_row()
                     .items_stretch()
                     .gap(px(2.0))
-                    // 1. 剪贴板
+                    // 1. 剪贴板与格式刷
                     .child(Self::ribbon_group(
                         "剪贴板",
                         theme,
@@ -1596,22 +2213,29 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(Self::ribbon_small_btn(
-                                        "rb-copy",
-                                        "复制",
-                                        false,
-                                        theme,
-                                        |this, _, cx| this.copy_action(cx),
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "rb-cut",
-                                        "剪切",
-                                        false,
-                                        theme,
-                                        |this, w, cx| this.cut_action(w, cx),
-                                        cx,
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-copy",
+                                                "复制",
+                                                false,
+                                                theme,
+                                                |this, _, cx| this.copy_action(cx),
+                                                cx,
+                                            ))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-cut",
+                                                "剪切",
+                                                false,
+                                                theme,
+                                                |this, w, cx| this.cut_action(w, cx),
+                                                cx,
+                                            )),
+                                    )
+                                    .child(format_painter_btn),
                             )
                             .into_any_element(),
                     ))
@@ -1642,11 +2266,14 @@ impl PlumeWorkspace {
                                             .items_center()
                                             .text_size(px(11.0))
                                             .text_color(theme.text_primary)
-                                            .child(if style.font_family == "SimSun" {
-                                                "宋体"
-                                            } else {
-                                                &style.font_family
-                                            }.to_string()),
+                                            .child(
+                                                if style.font_family == "SimSun" {
+                                                    "宋体"
+                                                } else {
+                                                    &style.font_family
+                                                }
+                                                .to_string(),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -1754,7 +2381,7 @@ impl PlumeWorkspace {
                             )
                             .into_any_element(),
                     ))
-                    // 3. 对齐方式
+                    // 3. 对齐与合并居中
                     .child(Self::ribbon_group(
                         "对齐方式",
                         theme,
@@ -1774,7 +2401,8 @@ impl PlumeWorkspace {
                                         theme,
                                         |this, _, cx| {
                                             if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                let _ = s.set_horizontal_align(HorizontalAlign::Left);
+                                                let _ =
+                                                    s.set_horizontal_align(HorizontalAlign::Left);
                                             }
                                             cx.notify();
                                         },
@@ -1787,7 +2415,8 @@ impl PlumeWorkspace {
                                         theme,
                                         |this, _, cx| {
                                             if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                let _ = s.set_horizontal_align(HorizontalAlign::Center);
+                                                let _ =
+                                                    s.set_horizontal_align(HorizontalAlign::Center);
                                             }
                                             cx.notify();
                                         },
@@ -1800,7 +2429,8 @@ impl PlumeWorkspace {
                                         theme,
                                         |this, _, cx| {
                                             if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                let _ = s.set_horizontal_align(HorizontalAlign::Right);
+                                                let _ =
+                                                    s.set_horizontal_align(HorizontalAlign::Right);
                                             }
                                             cx.notify();
                                         },
@@ -1812,6 +2442,32 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(3.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-merge-center",
+                                        "合并居中",
+                                        is_merged,
+                                        theme,
+                                        |this, w, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                match s.toggle_merge_center() {
+                                                    Ok(true) => {
+                                                        this.status_hint =
+                                                            "已合并居中选中区域".to_string();
+                                                    }
+                                                    Ok(false) => {
+                                                        this.status_hint =
+                                                            "已取消合并单元格".to_string();
+                                                    }
+                                                    Err(e) => {
+                                                        this.status_hint = format!("合并失败: {e}");
+                                                    }
+                                                }
+                                            }
+                                            this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
                                     .child(Self::ribbon_small_btn(
                                         "rb-wrap",
                                         "自动换行",
@@ -1824,29 +2480,11 @@ impl PlumeWorkspace {
                                             cx.notify();
                                         },
                                         cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "rb-freeze",
-                                        if frozen_rows > 0 { "取消冻结" } else { "冻结首行" },
-                                        frozen_rows > 0,
-                                        theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                let next = if s.state.frozen_rows(s.active_sheet) > 0 {
-                                                    0
-                                                } else {
-                                                    1
-                                                };
-                                                s.state.set_frozen_panes(s.active_sheet, next, 0);
-                                            }
-                                            cx.notify();
-                                        },
-                                        cx,
                                     )),
                             )
                             .into_any_element(),
                     ))
-                    // 4. 数字格式
+                    // 4. 数字格式（含日期与增减小数位）
                     .child(Self::ribbon_group(
                         "数字",
                         theme,
@@ -1858,7 +2496,7 @@ impl PlumeWorkspace {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(3.0))
+                                    .gap(px(2.0))
                                     .child(Self::ribbon_small_btn(
                                         "rb-fmt-general",
                                         "常规",
@@ -1874,7 +2512,7 @@ impl PlumeWorkspace {
                                     ))
                                     .child(Self::ribbon_small_btn(
                                         "rb-fmt-currency",
-                                        "¥ 货币",
+                                        "¥",
                                         fmt.contains('¥'),
                                         theme,
                                         |this, _, cx| {
@@ -1886,16 +2524,10 @@ impl PlumeWorkspace {
                                             cx.notify();
                                         },
                                         cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(3.0))
+                                    ))
                                     .child(Self::ribbon_small_btn(
                                         "rb-fmt-percent",
-                                        "% 百分比",
+                                        "%",
                                         fmt.contains('%'),
                                         theme,
                                         |this, _, cx| {
@@ -1908,7 +2540,7 @@ impl PlumeWorkspace {
                                     ))
                                     .child(Self::ribbon_small_btn(
                                         "rb-fmt-comma",
-                                        ", 千分位",
+                                        ",",
                                         fmt == "#,##0.00",
                                         theme,
                                         |this, _, cx| {
@@ -1921,11 +2553,136 @@ impl PlumeWorkspace {
                                         cx,
                                     )),
                             )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-fmt-date",
+                                        "日期",
+                                        fmt.contains("yyyy"),
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                let _ = s.set_number_format(Some(
+                                                    "yyyy-mm-dd".to_string(),
+                                                ));
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-dec-inc",
+                                        ".0+",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                let _ = s.adjust_decimals(true);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-dec-dec",
+                                        ".0-",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                let _ = s.adjust_decimals(false);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
                             .into_any_element(),
                     ))
-                    // 5. 编辑与公式快捷
+                    // 5. 条件格式
                     .child(Self::ribbon_group(
-                        "编辑与公式",
+                        "条件格式",
+                        theme,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-cf-bar",
+                                        "数据条",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                s.add_cf_data_bar(ColorRgb::from_u32_rgb(0x1D6F42));
+                                                this.status_hint = "已添加数据条条件格式".to_string();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-cf-scale",
+                                        "色阶",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                s.add_cf_color_scale();
+                                                this.status_hint = "已添加三色阶条件格式".to_string();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-cf-avg",
+                                        "高于均值",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                s.add_cf_highlight_above_average();
+                                                this.status_hint = "已高亮高于均值单元格".to_string();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "rb-cf-clear",
+                                        "清除",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                s.clear_cf_in_selection();
+                                                this.status_hint = "已清除条件格式".to_string();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element(),
+                    ))
+                    // 6. 求和、排序、筛选与冻结
+                    .child(Self::ribbon_group(
+                        "分析与编辑",
                         theme,
                         div()
                             .flex()
@@ -1934,7 +2691,7 @@ impl PlumeWorkspace {
                             .child(Self::ribbon_tall_btn(
                                 "rb-autosum",
                                 "Σ",
-                                "一键求和",
+                                "求和",
                                 theme,
                                 |this, w, cx| {
                                     if let DocumentTab::Sheet(s) = this.current_tab_mut()
@@ -1952,33 +2709,141 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(Self::ribbon_small_btn(
-                                        "rb-clear",
-                                        "清除内容",
-                                        false,
-                                        theme,
-                                        |this, w, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                let _ = s.clear_selection();
-                                            }
-                                            this.sync_formula_bar_from_active_cell(Some(w), cx);
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "rb-grid-toggle",
-                                        "网格线",
-                                        show_grid,
-                                        theme,
-                                        |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
-                                                s.show_gridlines = !s.show_gridlines;
-                                            }
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-sort-asc",
+                                                "升序",
+                                                false,
+                                                theme,
+                                                |this, w, cx| {
+                                                    if let DocumentTab::Sheet(s) =
+                                                        this.current_tab_mut()
+                                                        && let Ok(n) = s.sort_active_column(true)
+                                                    {
+                                                        this.status_hint =
+                                                            format!("已升序排序（变更 {n} 格）");
+                                                    }
+                                                    this.sync_formula_bar_from_active_cell(
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-sort-desc",
+                                                "降序",
+                                                false,
+                                                theme,
+                                                |this, w, cx| {
+                                                    if let DocumentTab::Sheet(s) =
+                                                        this.current_tab_mut()
+                                                        && let Ok(n) = s.sort_active_column(false)
+                                                    {
+                                                        this.status_hint =
+                                                            format!("已降序排序（变更 {n} 格）");
+                                                    }
+                                                    this.sync_formula_bar_from_active_cell(
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-filter",
+                                                "筛选",
+                                                has_filter,
+                                                theme,
+                                                |this, _, cx| {
+                                                    if let DocumentTab::Sheet(s) =
+                                                        this.current_tab_mut()
+                                                    {
+                                                        let on = s.toggle_auto_filter();
+                                                        this.filter_popup_col = None;
+                                                        this.status_hint = if on {
+                                                            "已开启自动筛选（点击表头 ▾ 过滤）"
+                                                                .to_string()
+                                                        } else {
+                                                            "已关闭自动筛选".to_string()
+                                                        };
+                                                    }
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-freeze",
+                                                if frozen_rows > 0 || frozen_cols > 0 {
+                                                    "取消冻结"
+                                                } else {
+                                                    "冻结窗格"
+                                                },
+                                                frozen_rows > 0 || frozen_cols > 0,
+                                                theme,
+                                                |this, _, cx| {
+                                                    if let DocumentTab::Sheet(s) =
+                                                        this.current_tab_mut()
+                                                    {
+                                                        if s.state.frozen_rows(s.active_sheet) > 0
+                                                            || s.state.frozen_cols(s.active_sheet) > 0
+                                                        {
+                                                            s.state.set_frozen_panes(
+                                                                s.active_sheet,
+                                                                0,
+                                                                0,
+                                                            );
+                                                            this.status_hint =
+                                                                "已取消冻结窗格".to_string();
+                                                        } else {
+                                                            let r = s.active_cell.row.max(1);
+                                                            let c = s.active_cell.col;
+                                                            s.state.set_frozen_panes(
+                                                                s.active_sheet,
+                                                                r,
+                                                                c,
+                                                            );
+                                                            this.status_hint = format!(
+                                                                "已冻结前 {r} 行、前 {c} 列"
+                                                            );
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                            .child(Self::ribbon_small_btn(
+                                                "rb-clear",
+                                                "清除",
+                                                false,
+                                                theme,
+                                                |this, w, cx| {
+                                                    if let DocumentTab::Sheet(s) =
+                                                        this.current_tab_mut()
+                                                    {
+                                                        let _ = s.clear_selection();
+                                                    }
+                                                    this.sync_formula_bar_from_active_cell(
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    ),
                             )
                             .into_any_element(),
                     ))
@@ -2757,13 +3622,28 @@ impl PlumeWorkspace {
         match self.current_tab() {
             DocumentTab::Sheet(sheet) => {
                 let vp = window.viewport_size();
-                let payload = SheetPaintPayload::capture(
+                let editing_formula = self.cell_editing
+                    || self.formula_input.focus_handle(cx).is_focused(window);
+                let formula_refs = if editing_formula {
+                    extract_formula_references(self.formula_input.read(cx).text())
+                } else {
+                    Vec::new()
+                };
+
+                let payload = SheetPaintPayload::capture_with_overlays(
                     sheet,
                     theme,
                     f32::from(vp.width),
                     f32::from(vp.height),
+                    formula_refs,
+                    self.fill_preview,
                 );
                 let grid_canvas = build_sheet_canvas(payload, self.grid_layout.clone());
+                let grid_cursor = if self.format_painter.is_some() {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::Crosshair
+                };
 
                 let mut container = div()
                     .id("sheet-gpu-canvas-host")
@@ -2771,7 +3651,7 @@ impl PlumeWorkspace {
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .cursor(CursorStyle::Crosshair)
+                    .cursor(grid_cursor)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_grid_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_grid_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
@@ -2801,6 +3681,12 @@ impl PlumeWorkspace {
                     );
                 }
 
+                // 自动筛选列下拉浮层（精确定位于表头 ▾ 下方）
+                if let Some(filter_col) = self.filter_popup_col {
+                    container =
+                        container.child(self.render_filter_popup_overlay(filter_col, theme, cx));
+                }
+
                 container.into_any_element()
             }
             DocumentTab::Doc(doc) => {
@@ -2818,6 +3704,352 @@ impl PlumeWorkspace {
                 )
             }
         }
+    }
+
+    /// 渲染自动筛选列的下拉过滤与快捷排序浮层面板。
+    fn render_filter_popup_overlay(
+        &self,
+        col: u32,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+            return div().into_any_element();
+        };
+        let active_kw = sheet
+            .auto_filter()
+            .and_then(|af| af.column_filters.get(&col))
+            .cloned();
+        let values = sheet.state.distinct_column_values(sheet.active_sheet, col);
+        let col_label = col_to_name(col);
+
+        let (px_left, px_top) = self
+            .grid_layout
+            .borrow()
+            .filter_buttons
+            .iter()
+            .find(|(c, _, _, _, _)| *c == col)
+            .map(|(_, bx, by, _, bh)| ((bx - 160.0).max(52.0), by + bh + 4.0))
+            .unwrap_or((80.0, 52.0));
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("filter-opt-all")
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(active_kw.is_none(), |d| {
+                        d.bg(theme.accent_tint)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(active_kw.is_some(), |d| {
+                        d.text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.state.set_column_filter(s.active_sheet, col, None);
+                                this.status_hint =
+                                    format!("已清除 {} 列筛选条件", col_to_name(col));
+                            }
+                            this.filter_popup_col = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child("✓ 全部显示（清除本列筛选）"),
+            );
+
+        for (i, val) in values.into_iter().take(12).enumerate() {
+            let selected = active_kw.as_deref() == Some(val.as_str());
+            let val_for_click = val.clone();
+            list = list.child(
+                div()
+                    .id(("filter-opt-val", i))
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(selected, |d| {
+                        d.bg(theme.accent_tint)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.state.set_column_filter(
+                                    s.active_sheet,
+                                    col,
+                                    Some(val_for_click.clone()),
+                                );
+                                this.status_hint = format!(
+                                    "已按 {} 列筛选「{}」",
+                                    col_to_name(col),
+                                    val_for_click
+                                );
+                            }
+                            this.filter_popup_col = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if selected {
+                        format!("● {val}")
+                    } else {
+                        format!("○ {val}")
+                    }),
+            );
+        }
+
+        div()
+            .id("auto-filter-popover")
+            .absolute()
+            .left(px(px_left))
+            .top(px(px_top))
+            .w(px(220.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(format!("筛选与排序：{col_label} 列")),
+                    )
+                    .child(
+                        div()
+                            .id("filter-popover-close")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.filter_popup_col = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("filter-sort-asc")
+                            .flex_1()
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        let _ = s.sort_by_columns(&[SortKey {
+                                            col,
+                                            ascending: true,
+                                        }]);
+                                        this.status_hint =
+                                            format!("已按 {} 列升序排序", col_to_name(col));
+                                    }
+                                    this.filter_popup_col = None;
+                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↑ 升序 A-Z"),
+                    )
+                    .child(
+                        div()
+                            .id("filter-sort-desc")
+                            .flex_1()
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        let _ = s.sort_by_columns(&[SortKey {
+                                            col,
+                                            ascending: false,
+                                        }]);
+                                        this.status_hint =
+                                            format!("已按 {} 列降序排序", col_to_name(col));
+                                    }
+                                    this.filter_popup_col = None;
+                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↓ 降序 Z-A"),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// 渲染公式函数名自动补全提示浮层（输入 `=SUM...`、`=VL...` 等即时联想）。
+    fn render_formula_autocomplete_overlay(
+        &self,
+        theme: OfficeTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(self.current_tab(), DocumentTab::Sheet(_)) {
+            return None;
+        }
+        let editing = self.cell_editing || self.formula_input.focus_handle(cx).is_focused(window);
+        if !editing {
+            return None;
+        }
+        let text = self.formula_input.read(cx).text();
+        let (prefix_start, suggestions) = suggest_formula_functions(text)?;
+
+        let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 28.0;
+        let mut panel = div()
+            .id("formula-autocomplete-popup")
+            .absolute()
+            .top(px(top_offset))
+            .left(px(164.0))
+            .w(px(410.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.accent)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px_2()
+                    .pb(px(3.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(px(10.5))
+                    .text_color(theme.text_muted)
+                    .child("函数自动补全（点击插入函数与左括号）"),
+            );
+
+        for (i, item) in suggestions.into_iter().enumerate() {
+            let fn_name = item.name;
+            panel = panel.child(
+                div()
+                    .id(("fx-sug", i))
+                    .px_2()
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .hover(move |s| s.bg(theme.accent_tint))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.apply_formula_suggestion(prefix_start, fn_name, w, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent)
+                                    .child(item.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(item.signature),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(item.description),
+                    ),
+            );
+        }
+
+        Some(panel.into_any_element())
     }
 
     // ==================== 区域 6：右侧可折叠任务窗格 + 32px 垂直图标轨 ====================
@@ -3015,6 +4247,9 @@ impl PlumeWorkspace {
                 DocumentTab::Sheet(s) => {
                     let stats = s.selection_stats();
                     let raw = s.active_formula_bar_text();
+                    let fr = s.state.frozen_rows(s.active_sheet);
+                    let fc = s.state.frozen_cols(s.active_sheet);
+                    let merges = s.merged_regions().len();
                     div()
                         .flex()
                         .flex_col()
@@ -3037,6 +4272,17 @@ impl PlumeWorkspace {
                                 .average
                                 .map(|a| format!("{a:.2}"))
                                 .unwrap_or_else(|| "-".to_string())
+                        ))
+                        .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
+                        .child(format!("冻结窗格：{fr} 行 × {fc} 列"))
+                        .child(format!("合并区域数：{merges}"))
+                        .child(format!(
+                            "格式刷状态：{}",
+                            if self.format_painter.is_some() {
+                                "已激活"
+                            } else {
+                                "未开启"
+                            }
                         ))
                         .into_any_element()
                 }
@@ -3235,11 +4481,33 @@ impl PlumeWorkspace {
         };
         let active_idx = sheet.active_sheet;
         let metas = sheet.sheets_meta();
+        let can_delete_sheet = metas.len() > 1;
+        let active_filter_count = sheet
+            .auto_filter()
+            .map(|af| af.column_filters.len())
+            .unwrap_or(0);
 
         let mut tabs = div().flex().flex_row().items_end().h_full().gap(px(2.0));
         for meta in metas {
             let idx = meta.index;
             let active = idx == active_idx;
+            if self.renaming_sheet_idx == Some(idx) {
+                tabs = tabs.child(
+                    div()
+                        .id(("sheet-tab-renaming", idx))
+                        .h(px(22.0))
+                        .w(px(96.0))
+                        .px(px(6.0))
+                        .rounded_t(px(3.0))
+                        .bg(theme.surface_white)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .flex()
+                        .items_center()
+                        .child(self.sheet_rename_input.clone()),
+                );
+                continue;
+            }
             tabs = tabs.child(
                 div()
                     .id(("sheet-tab", idx))
@@ -3263,11 +4531,17 @@ impl PlumeWorkspace {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, w, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                            if active && event.click_count >= 2 {
+                                this.begin_sheet_rename(w, cx);
+                                return;
+                            }
                             if let DocumentTab::Sheet(s) = this.current_tab_mut() {
                                 s.select_sheet(idx);
                             }
                             this.cell_editing = false;
+                            this.filter_popup_col = None;
+                            this.renaming_sheet_idx = None;
                             this.sync_formula_bar_from_active_cell(Some(w), cx);
                             cx.notify();
                         }),
@@ -3364,13 +4638,83 @@ impl PlumeWorkspace {
                                 cx.listener(|this, _, w, cx| {
                                     if let DocumentTab::Sheet(s) = this.current_tab_mut() {
                                         s.add_sheet();
+                                        this.status_hint = "已新建工作表".to_string();
                                     }
                                     this.sync_formula_bar_from_active_cell(Some(w), cx);
                                     cx.notify();
                                 }),
                             )
                             .child("+"),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .id("sheet-rename-btn")
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.begin_sheet_rename(w, cx);
+                                }),
+                            )
+                            .child("重命名"),
+                    )
+                    .when(can_delete_sheet, |d| {
+                        d.child(
+                            div()
+                                .id("sheet-delete-btn")
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xC62828))
+                                .hover(|s| s.bg(rgb(0xFDECEA)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            match s.delete_active_sheet() {
+                                                Ok(()) => {
+                                                    this.status_hint =
+                                                        "已删除当前工作表".to_string();
+                                                }
+                                                Err(e) => {
+                                                    this.status_hint = format!("删除失败: {e}");
+                                                }
+                                            }
+                                        }
+                                        this.filter_popup_col = None;
+                                        this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("删表"),
+                        )
+                    })
+                    .when(active_filter_count > 0, |d| {
+                        d.child(
+                            div()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded(px(9.0))
+                                .bg(theme.accent_tint)
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .flex()
+                                .items_center()
+                                .child(format!("已筛选 {active_filter_count} 列")),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -3557,6 +4901,10 @@ impl Render for PlumeWorkspace {
 
         if self.file_menu_open {
             root = root.child(self.render_file_menu_overlay(theme, cx));
+        }
+
+        if let Some(ac_popup) = self.render_formula_autocomplete_overlay(theme, window, cx) {
+            root = root.child(ac_popup);
         }
 
         root

@@ -26,6 +26,7 @@ use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::{
     DocCanvasAction, DocCanvasOptions, render_doc_canvas, render_horizontal_ruler,
 };
+use crate::icons::{LucideIcon, lucide_icon};
 use crate::native_dialog::{open_office_file_dialog, save_office_file_dialog};
 use crate::sheet_canvas::{GridLayoutSnapshot, SheetPaintPayload, build_sheet_canvas};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
@@ -154,14 +155,14 @@ pub enum TaskPaneKind {
 }
 
 impl TaskPaneKind {
-    /// 返回垂直图标轨按钮定义 `(类型, 简短图标字, 中文名称)`。
-    pub fn all() -> &'static [(TaskPaneKind, &'static str, &'static str)] {
+    /// 返回垂直图标轨按钮定义 `(类型, Lucide 图标, 中文名称)`。
+    pub fn all() -> &'static [(TaskPaneKind, LucideIcon, &'static str)] {
         &[
-            (TaskPaneKind::NewDoc, "新", "新建"),
-            (TaskPaneKind::Styles, "样", "样式"),
-            (TaskPaneKind::Selection, "选", "选区"),
-            (TaskPaneKind::Properties, "属", "属性"),
-            (TaskPaneKind::Backup, "备", "备份"),
+            (TaskPaneKind::NewDoc, LucideIcon::FilePlus, "新建"),
+            (TaskPaneKind::Styles, LucideIcon::Palette, "样式"),
+            (TaskPaneKind::Selection, LucideIcon::ListTree, "选区"),
+            (TaskPaneKind::Properties, LucideIcon::Info, "属性"),
+            (TaskPaneKind::Backup, LucideIcon::HardDrive, "备份"),
         ]
     }
 }
@@ -1684,24 +1685,30 @@ impl PlumeWorkspace {
                             )
                             .child(
                                 div()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
                                     .bg(rgba(0xFFFFFF28))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(gpui::white())
-                                    .child(if mode == OfficeMode::Sheet { "P" } else { "P" }),
+                                    .child(lucide_icon(LucideIcon::Feather, 13.0, gpui::white())),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(gpui::white())
-                                    .child("文件 ▾"),
+                                    .child("文件")
+                                    .child(lucide_icon(
+                                        LucideIcon::ChevronDown,
+                                        12.0,
+                                        rgba(0xFFFFFFD8),
+                                    )),
                             ),
                     )
                     .child(ribbon_nav),
@@ -1749,8 +1756,6 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(rgba(0xFFFFFFD8))
                             .hover(|s| s.bg(rgba(0xFFFFFF22)))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1759,7 +1764,15 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child(if self.ribbon_collapsed { "▼" } else { "▲" }),
+                            .child(lucide_icon(
+                                if self.ribbon_collapsed {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronUp
+                                },
+                                14.0,
+                                rgba(0xFFFFFFE0),
+                            )),
                     )
                     .child(
                         div()
@@ -1771,13 +1784,11 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(gpui::white())
                             .hover(|s| s.bg(rgba(0xFFFFFF22)))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.minimize_window();
                             })
-                            .child("─"),
+                            .child(lucide_icon(LucideIcon::Minus, 14.0, gpui::white())),
                     )
                     .child(
                         div()
@@ -1789,13 +1800,19 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(gpui::white())
                             .hover(|s| s.bg(rgba(0xFFFFFF22)))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.zoom_window();
                             })
-                            .child(if is_max { "❐" } else { "□" }),
+                            .child(lucide_icon(
+                                if is_max {
+                                    LucideIcon::Copy
+                                } else {
+                                    LucideIcon::Square
+                                },
+                                12.0,
+                                gpui::white(),
+                            )),
                     )
                     .child(
                         div()
@@ -1807,20 +1824,20 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(12.5))
-                            .text_color(gpui::white())
                             .hover(move |s| s.bg(theme.close_red))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.remove_window();
                             })
-                            .child("✕"),
+                            .child(lucide_icon(LucideIcon::X, 14.0, gpui::white())),
                     ),
             )
     }
 
-    /// 品牌“文件”下拉浮层菜单。
+    /// 品牌“文件”下拉浮层菜单（配备 Lucide Icons 矢量图标）。
     fn render_file_menu_overlay(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
         let menu_item = |id: &'static str,
+                         icon: LucideIcon,
+                         icon_color: gpui::Rgba,
                          title: &'static str,
                          shortcut: &'static str,
                          handler: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
@@ -1843,7 +1860,15 @@ impl PlumeWorkspace {
                         handler(this, window, cx);
                     }),
                 )
-                .child(title)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(icon, 14.0, icon_color))
+                        .child(title),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -1856,7 +1881,7 @@ impl PlumeWorkspace {
             .absolute()
             .top(px(32.0))
             .left(px(4.0))
-            .w(px(216.0))
+            .w(px(236.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
@@ -1868,12 +1893,16 @@ impl PlumeWorkspace {
             .gap(px(2.0))
             .child(menu_item(
                 "menu-new-sheet",
+                LucideIcon::FileSpreadsheet,
+                rgb(0x1D6F42),
                 "新建空白表格 (.xlsx)",
                 "",
                 Box::new(|this, w, cx| this.create_new_sheet(false, w, cx)),
             ))
             .child(menu_item(
                 "menu-new-doc",
+                LucideIcon::FileText,
+                rgb(0x2B579A),
                 "新建空白文档 (.docx)",
                 "",
                 Box::new(|this, w, cx| this.create_new_doc(false, w, cx)),
@@ -1881,18 +1910,24 @@ impl PlumeWorkspace {
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
             .child(menu_item(
                 "menu-open",
+                LucideIcon::FolderOpen,
+                theme.text_secondary,
                 "打开本地文件...",
                 "Ctrl+O",
                 Box::new(|this, w, cx| this.open_file_action(w, cx)),
             ))
             .child(menu_item(
                 "menu-save",
+                LucideIcon::Save,
+                theme.text_secondary,
                 "保存",
                 "Ctrl+S",
                 Box::new(|this, _, cx| this.save_action(false, cx)),
             ))
             .child(menu_item(
                 "menu-save-as",
+                LucideIcon::SaveAll,
+                theme.text_secondary,
                 "另存为...",
                 "Ctrl+Shift+S",
                 Box::new(|this, _, cx| this.save_action(true, cx)),
@@ -1989,9 +2024,58 @@ impl PlumeWorkspace {
             .into_any_element()
     }
 
+    fn ribbon_icon_btn(
+        id: &'static str,
+        icon: LucideIcon,
+        label: &'static str,
+        active: bool,
+        theme: OfficeTheme,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fg = if active {
+            theme.accent
+        } else {
+            theme.text_primary
+        };
+        let mut btn = div()
+            .id(id)
+            .h(px(23.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(3.5))
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .when(active, |d| {
+                d.bg(theme.accent_tint)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .text_color(theme.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| {
+                d.text_color(theme.text_primary)
+                    .hover(move |s| s.bg(theme.hover_bg))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| on_click(this, w, cx)),
+            )
+            .child(lucide_icon(icon, 12.5, fg));
+
+        if !label.is_empty() {
+            btn = btn.child(label);
+        }
+        btn.into_any_element()
+    }
+
     fn ribbon_tall_btn(
         id: &'static str,
-        icon: &'static str,
+        icon: LucideIcon,
         label: &'static str,
         theme: OfficeTheme,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -2007,7 +2091,7 @@ impl PlumeWorkspace {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(2.0))
+            .gap(px(4.0))
             .cursor_pointer()
             .text_color(theme.text_primary)
             .hover(move |s| s.bg(theme.hover_bg))
@@ -2015,13 +2099,7 @@ impl PlumeWorkspace {
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| on_click(this, w, cx)),
             )
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.accent)
-                    .child(icon),
-            )
+            .child(lucide_icon(icon, 18.0, theme.accent))
             .child(div().text_size(px(10.5)).child(label))
             .into_any_element()
     }
@@ -2058,7 +2136,7 @@ impl PlumeWorkspace {
                         .gap(px(4.0))
                         .child(Self::ribbon_tall_btn(
                             "fx-autosum",
-                            "Σ",
+                            LucideIcon::Sigma,
                             "自动求和",
                             theme,
                             |this, w, cx| {
@@ -2183,7 +2261,7 @@ impl PlumeWorkspace {
                     theme,
                     Self::ribbon_tall_btn(
                         "fx-recalc",
-                        "↻",
+                        LucideIcon::RefreshCw,
                         "立即重算",
                         theme,
                         |this, _, cx| {
@@ -2210,7 +2288,7 @@ impl PlumeWorkspace {
                         .gap(px(4.0))
                         .child(Self::ribbon_tall_btn(
                             "data-sort-asc",
-                            "A↓",
+                            LucideIcon::ArrowDownAZ,
                             "升序排序",
                             theme,
                             |this, w, cx| {
@@ -2232,7 +2310,7 @@ impl PlumeWorkspace {
                         ))
                         .child(Self::ribbon_tall_btn(
                             "data-sort-desc",
-                            "Z↓",
+                            LucideIcon::ArrowDownZA,
                             "降序排序",
                             theme,
                             |this, w, cx| {
@@ -2263,7 +2341,7 @@ impl PlumeWorkspace {
                         .gap(px(4.0))
                         .child(Self::ribbon_tall_btn(
                             "data-filter-toggle",
-                            "▽",
+                            LucideIcon::Filter,
                             if has_filter { "关闭筛选" } else { "自动筛选" },
                             theme,
                             |this, _, cx| {
@@ -2301,9 +2379,10 @@ impl PlumeWorkspace {
                                     },
                                     cx,
                                 ))
-                                .child(Self::ribbon_small_btn(
+                                .child(Self::ribbon_icon_btn(
                                     "data-filter-clear",
-                                    "清除全部筛选",
+                                    LucideIcon::FilterX,
+                                    "清除筛选",
                                     false,
                                     theme,
                                     |this, _, cx| {
@@ -2408,8 +2487,9 @@ impl PlumeWorkspace {
                         .flex()
                         .flex_row()
                         .gap(px(4.0))
-                        .child(Self::ribbon_small_btn(
+                        .child(Self::ribbon_icon_btn(
                             "view-gridlines",
+                            LucideIcon::Grid3x3,
                             "网格线",
                             show_grid,
                             theme,
@@ -2523,10 +2603,12 @@ impl PlumeWorkspace {
                     .px(px(7.0))
                     .rounded(px(4.0))
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.0))
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .when(painter_active, |d| {
                         d.bg(theme.accent_tint)
                             .border_1()
@@ -2557,7 +2639,16 @@ impl PlumeWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(if painter_locked { "格式刷🔒" } else { "格式刷" });
+                    .child(lucide_icon(
+                        LucideIcon::Paintbrush,
+                        12.5,
+                        if painter_active {
+                            theme.accent
+                        } else {
+                            theme.text_primary
+                        },
+                    ))
+                    .child(if painter_locked { "格式刷(锁)" } else { "格式刷" });
 
                 div()
                     .flex()
@@ -2574,7 +2665,7 @@ impl PlumeWorkspace {
                             .gap(px(3.0))
                             .child(Self::ribbon_tall_btn(
                                 "rb-paste",
-                                "📋",
+                                LucideIcon::ClipboardPaste,
                                 "粘贴",
                                 theme,
                                 |this, w, cx| this.paste_action(w, cx),
@@ -2590,16 +2681,18 @@ impl PlumeWorkspace {
                                             .flex()
                                             .flex_row()
                                             .gap(px(2.0))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-copy",
+                                                LucideIcon::Copy,
                                                 "复制",
                                                 false,
                                                 theme,
                                                 |this, _, cx| this.copy_action(cx),
                                                 cx,
                                             ))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-cut",
+                                                LucideIcon::Scissors,
                                                 "剪切",
                                                 false,
                                                 theme,
@@ -2673,9 +2766,10 @@ impl PlumeWorkspace {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(3.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-bold",
-                                        "B",
+                                        LucideIcon::Bold,
+                                        "",
                                         style.bold,
                                         theme,
                                         |this, _, cx| {
@@ -2686,9 +2780,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-italic",
-                                        "I",
+                                        LucideIcon::Italic,
+                                        "",
                                         style.italic,
                                         theme,
                                         |this, _, cx| {
@@ -2699,9 +2794,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-underline",
-                                        "U",
+                                        LucideIcon::Underline,
+                                        "",
                                         style.underline,
                                         theme,
                                         |this, _, cx| {
@@ -2712,9 +2808,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-fill-green",
-                                        "绿底",
+                                        LucideIcon::PaintBucket,
+                                        "绿",
                                         style.fill_color == Some(ColorRgb::from_u32_rgb(0xE8F3EC)),
                                         theme,
                                         |this, _, cx| {
@@ -2766,9 +2863,10 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(3.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-align-left",
-                                        "左对齐",
+                                        LucideIcon::AlignLeft,
+                                        "",
                                         style.h_align == HorizontalAlign::Left,
                                         theme,
                                         |this, _, cx| {
@@ -2780,9 +2878,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-align-center",
-                                        "居中",
+                                        LucideIcon::AlignCenter,
+                                        "",
                                         style.h_align == HorizontalAlign::Center,
                                         theme,
                                         |this, _, cx| {
@@ -2794,9 +2893,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-align-right",
-                                        "右对齐",
+                                        LucideIcon::AlignRight,
+                                        "",
                                         style.h_align == HorizontalAlign::Right,
                                         theme,
                                         |this, _, cx| {
@@ -2814,9 +2914,10 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(3.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-merge-center",
-                                        "合并居中",
+                                        LucideIcon::TableCellsMerge,
+                                        "合并",
                                         is_merged,
                                         theme,
                                         |this, w, cx| {
@@ -2840,9 +2941,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-wrap",
-                                        "自动换行",
+                                        LucideIcon::WrapText,
+                                        "换行",
                                         style.wrap_text,
                                         theme,
                                         |this, _, cx| {
@@ -2987,8 +3089,9 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(2.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "rb-cf-bar",
+                                        LucideIcon::BarChart2,
                                         "数据条",
                                         false,
                                         theme,
@@ -3062,7 +3165,7 @@ impl PlumeWorkspace {
                             .gap(px(3.0))
                             .child(Self::ribbon_tall_btn(
                                 "rb-autosum",
-                                "Σ",
+                                LucideIcon::Sigma,
                                 "求和",
                                 theme,
                                 |this, w, cx| {
@@ -3086,8 +3189,9 @@ impl PlumeWorkspace {
                                             .flex()
                                             .flex_row()
                                             .gap(px(2.0))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-sort-asc",
+                                                LucideIcon::ArrowDownAZ,
                                                 "升序",
                                                 false,
                                                 theme,
@@ -3107,8 +3211,9 @@ impl PlumeWorkspace {
                                                 },
                                                 cx,
                                             ))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-sort-desc",
+                                                LucideIcon::ArrowDownZA,
                                                 "降序",
                                                 false,
                                                 theme,
@@ -3128,8 +3233,9 @@ impl PlumeWorkspace {
                                                 },
                                                 cx,
                                             ))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-filter",
+                                                LucideIcon::Filter,
                                                 "筛选",
                                                 has_filter,
                                                 theme,
@@ -3156,12 +3262,13 @@ impl PlumeWorkspace {
                                             .flex()
                                             .flex_row()
                                             .gap(px(2.0))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-freeze",
+                                                LucideIcon::Snowflake,
                                                 if frozen_rows > 0 || frozen_cols > 0 {
                                                     "取消冻结"
                                                 } else {
-                                                    "冻结窗格"
+                                                    "冻结"
                                                 },
                                                 frozen_rows > 0 || frozen_cols > 0,
                                                 theme,
@@ -3196,8 +3303,9 @@ impl PlumeWorkspace {
                                                 },
                                                 cx,
                                             ))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "rb-clear",
+                                                LucideIcon::Eraser,
                                                 "清除",
                                                 false,
                                                 theme,
@@ -3283,7 +3391,7 @@ impl PlumeWorkspace {
                         .gap(px(4.0))
                         .child(Self::ribbon_tall_btn(
                             "doc-ins-tbl-3x3",
-                            "⊞",
+                            LucideIcon::Table,
                             "表格 3×3",
                             theme,
                             |this, _, cx| {
@@ -3298,7 +3406,7 @@ impl PlumeWorkspace {
                         ))
                         .child(Self::ribbon_tall_btn(
                             "doc-ins-tbl-4x4",
-                            "▦",
+                            LucideIcon::Table2,
                             "表格 4×4",
                             theme,
                             |this, _, cx| {
@@ -3364,7 +3472,7 @@ impl PlumeWorkspace {
                         .gap(px(4.0))
                         .child(Self::ribbon_tall_btn(
                             "doc-ins-pagebreak",
-                            "⏎",
+                            LucideIcon::SeparatorHorizontal,
                             if has_page_break { "取消分页" } else { "分页符" },
                             theme,
                             |this, _, cx| {
@@ -3599,8 +3707,9 @@ impl PlumeWorkspace {
                         .flex()
                         .flex_row()
                         .gap(px(4.0))
-                        .child(Self::ribbon_small_btn(
+                        .child(Self::ribbon_icon_btn(
                             "doc-view-ruler",
+                            LucideIcon::Ruler,
                             "水平标尺",
                             show_ruler,
                             theme,
@@ -3623,8 +3732,9 @@ impl PlumeWorkspace {
                             },
                             cx,
                         ))
-                        .child(Self::ribbon_small_btn(
+                        .child(Self::ribbon_icon_btn(
                             "doc-view-expand-pages",
+                            LucideIcon::Maximize2,
                             "展开全部懒分页",
                             false,
                             theme,
@@ -3746,7 +3856,7 @@ impl PlumeWorkspace {
                             .gap(px(3.0))
                             .child(Self::ribbon_tall_btn(
                                 "doc-paste",
-                                "📋",
+                                LucideIcon::ClipboardPaste,
                                 "粘贴",
                                 theme,
                                 |this, w, cx| this.paste_action(w, cx),
@@ -3762,16 +3872,18 @@ impl PlumeWorkspace {
                                             .flex()
                                             .flex_row()
                                             .gap(px(2.0))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "doc-copy",
+                                                LucideIcon::Copy,
                                                 "复制",
                                                 false,
                                                 theme,
                                                 |this, _, cx| this.copy_action(cx),
                                                 cx,
                                             ))
-                                            .child(Self::ribbon_small_btn(
+                                            .child(Self::ribbon_icon_btn(
                                                 "doc-del-para",
+                                                LucideIcon::Trash2,
                                                 "删段",
                                                 false,
                                                 theme,
@@ -3789,9 +3901,10 @@ impl PlumeWorkspace {
                                                 cx,
                                             )),
                                     )
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-add-para",
-                                        "+ 新增段落",
+                                        LucideIcon::Plus,
+                                        "新增段落",
                                         false,
                                         theme,
                                         |this, w, cx| {
@@ -3924,9 +4037,10 @@ impl PlumeWorkspace {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(3.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-bold",
-                                        "B",
+                                        LucideIcon::Bold,
+                                        "",
                                         cur_bold,
                                         theme,
                                         |this, _, cx| {
@@ -3937,9 +4051,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-italic",
-                                        "I",
+                                        LucideIcon::Italic,
+                                        "",
                                         cur_italic,
                                         theme,
                                         |this, _, cx| {
@@ -3950,9 +4065,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-underline",
-                                        "U",
+                                        LucideIcon::Underline,
+                                        "",
                                         cur_underline,
                                         theme,
                                         |this, _, cx| {
@@ -4006,9 +4122,10 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(2.0))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-al-left",
-                                        "左",
+                                        LucideIcon::AlignLeft,
+                                        "",
                                         cur_align == TextAlignKind::Left,
                                         theme,
                                         |this, _, cx| {
@@ -4019,9 +4136,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-al-center",
-                                        "居中",
+                                        LucideIcon::AlignCenter,
+                                        "",
                                         cur_align == TextAlignKind::Center,
                                         theme,
                                         |this, _, cx| {
@@ -4032,9 +4150,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-al-right",
-                                        "右",
+                                        LucideIcon::AlignRight,
+                                        "",
                                         cur_align == TextAlignKind::Right,
                                         theme,
                                         |this, _, cx| {
@@ -4045,9 +4164,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-al-justify",
-                                        "两端",
+                                        LucideIcon::AlignJustify,
+                                        "",
                                         cur_align == TextAlignKind::Justify,
                                         theme,
                                         |this, _, cx| {
@@ -4058,8 +4178,9 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-first-ind",
+                                        LucideIcon::Pilcrow,
                                         "首行缩进",
                                         has_first_indent,
                                         theme,
@@ -4116,9 +4237,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-ind-inc",
-                                        "缩+",
+                                        LucideIcon::IndentIncrease,
+                                        "",
                                         false,
                                         theme,
                                         |this, _, cx| {
@@ -4129,9 +4251,10 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-ind-dec",
-                                        "缩-",
+                                        LucideIcon::IndentDecrease,
+                                        "",
                                         false,
                                         theme,
                                         |this, _, cx| {
@@ -4142,8 +4265,9 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_small_btn(
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-ruler-toggle",
+                                        LucideIcon::Ruler,
                                         "标尺",
                                         show_ruler,
                                         theme,
@@ -4199,7 +4323,7 @@ impl PlumeWorkspace {
                             .gap(px(3.0))
                             .child(Self::ribbon_tall_btn(
                                 "doc-open-find",
-                                "⌕",
+                                LucideIcon::Search,
                                 "查找替换",
                                 theme,
                                 |this, w, cx| this.open_doc_find_bar(false, w, cx),
@@ -4207,7 +4331,7 @@ impl PlumeWorkspace {
                             ))
                             .child(Self::ribbon_tall_btn(
                                 "doc-quick-table",
-                                "⊞",
+                                LucideIcon::Table,
                                 "插表格",
                                 theme,
                                 |this, _, cx| {
@@ -4254,9 +4378,9 @@ impl PlumeWorkspace {
                 OfficeMode::Sheet => rgb(0x1D6F42),
                 OfficeMode::Doc => rgb(0x2B579A),
             };
-            let badge_char = match tab_mode {
-                OfficeMode::Sheet => "X",
-                OfficeMode::Doc => "W",
+            let badge_icon = match tab_mode {
+                OfficeMode::Sheet => LucideIcon::FileSpreadsheet,
+                OfficeMode::Doc => LucideIcon::FileText,
             };
             let label = if tab.is_dirty() {
                 format!("{} *", tab.title())
@@ -4293,20 +4417,7 @@ impl PlumeWorkspace {
                     MouseButton::Left,
                     cx.listener(move |this, _, w, cx| this.switch_tab(idx, w, cx)),
                 )
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .rounded(px(3.0))
-                        .bg(badge_color)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(gpui::white())
-                        .child(badge_char),
-                )
+                .child(lucide_icon(badge_icon, 13.0, badge_color))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -4322,9 +4433,7 @@ impl PlumeWorkspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
-                        .text_color(theme.text_muted)
-                        .hover(|s| s.bg(rgb(0xD8DEE8)).text_color(rgb(0x1F2329)))
+                        .hover(|s| s.bg(rgb(0xD8DEE8)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
@@ -4332,7 +4441,7 @@ impl PlumeWorkspace {
                                 this.close_tab(idx, w, cx);
                             }),
                         )
-                        .child("×"),
+                        .child(lucide_icon(LucideIcon::X, 11.0, theme.text_muted)),
                 );
             tabs_row = tabs_row.child(tab_el);
         }
@@ -4347,7 +4456,9 @@ impl PlumeWorkspace {
                     .mb(px(2.0))
                     .rounded(px(4.0))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap(px(3.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
                     .text_color(rgb(0x1D6F42))
@@ -4356,7 +4467,8 @@ impl PlumeWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _, w, cx| this.create_new_sheet(false, w, cx)),
                     )
-                    .child("+ 表格"),
+                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x1D6F42)))
+                    .child("表格"),
             )
             .child(
                 div()
@@ -4366,7 +4478,9 @@ impl PlumeWorkspace {
                     .mb(px(2.0))
                     .rounded(px(4.0))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap(px(3.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
                     .text_color(rgb(0x2B579A))
@@ -4375,7 +4489,8 @@ impl PlumeWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _, w, cx| this.create_new_doc(false, w, cx)),
                     )
-                    .child("+ 文档"),
+                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x2B579A)))
+                    .child("文档"),
             );
 
         div()
@@ -4388,7 +4503,7 @@ impl PlumeWorkspace {
             .flex()
             .flex_row()
             .items_center()
-            // 左侧固定快捷工具栏：保存 / 撤销 / 重做
+            // 左侧固定快捷工具栏：保存 / 撤销 / 重做（Lucide 矢量图标）
             .child(
                 div()
                     .flex()
@@ -4405,7 +4520,9 @@ impl PlumeWorkspace {
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .flex()
+                            .flex_row()
                             .items_center()
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(theme.text_primary)
@@ -4414,6 +4531,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.save_action(false, cx)),
                             )
+                            .child(lucide_icon(LucideIcon::Save, 13.0, theme.accent))
                             .child("保存"),
                     )
                     .child(
@@ -4423,7 +4541,9 @@ impl PlumeWorkspace {
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .flex()
+                            .flex_row()
                             .items_center()
+                            .gap(px(4.0))
                             .text_size(px(11.5))
                             .when(can_undo, |d| {
                                 d.cursor_pointer()
@@ -4435,7 +4555,16 @@ impl PlumeWorkspace {
                                     )
                             })
                             .when(!can_undo, |d| d.text_color(theme.text_muted))
-                            .child("↶ 撤销"),
+                            .child(lucide_icon(
+                                LucideIcon::Undo2,
+                                13.0,
+                                if can_undo {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
+                            .child("撤销"),
                     )
                     .child(
                         div()
@@ -4444,7 +4573,9 @@ impl PlumeWorkspace {
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .flex()
+                            .flex_row()
                             .items_center()
+                            .gap(px(4.0))
                             .text_size(px(11.5))
                             .when(can_redo, |d| {
                                 d.cursor_pointer()
@@ -4456,7 +4587,16 @@ impl PlumeWorkspace {
                                     )
                             })
                             .when(!can_redo, |d| d.text_color(theme.text_muted))
-                            .child("↷ 重做"),
+                            .child(lucide_icon(
+                                LucideIcon::Redo2,
+                                13.0,
+                                if can_redo {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
+                            .child("重做"),
                     ),
             )
             .child(tabs_row)
@@ -4535,7 +4675,7 @@ impl PlumeWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("✕"),
+                                    .child(lucide_icon(LucideIcon::X, 13.0, rgb(0xC62828))),
                             )
                             .child(
                                 div()
@@ -4547,8 +4687,6 @@ impl PlumeWorkspace {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.accent)
                                     .hover(move |s| s.bg(theme.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -4558,7 +4696,7 @@ impl PlumeWorkspace {
                                             this.commit_active_cell_input(val, 0, 0, w, cx);
                                         }),
                                     )
-                                    .child("✓"),
+                                    .child(lucide_icon(LucideIcon::Check, 13.5, theme.accent)),
                             )
                             .child(
                                 div()
@@ -4570,10 +4708,6 @@ impl PlumeWorkspace {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .italic()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.accent)
                                     .hover(move |s| s.bg(theme.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -4581,7 +4715,7 @@ impl PlumeWorkspace {
                                             this.begin_cell_edit(Some("=SUM(".into()), w, cx);
                                         }),
                                     )
-                                    .child("fx"),
+                                    .child(lucide_icon(LucideIcon::SquareFunction, 15.0, theme.accent)),
                             ),
                     )
                     // 公式输入区（原位编辑时同步回显实时文本，非原位编辑时直接承载可编辑输入框）
@@ -4795,9 +4929,14 @@ impl PlumeWorkspace {
                     .justify_between()
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent)
+                            .child(lucide_icon(LucideIcon::Search, 13.0, theme.accent))
                             .child("查找与替换（Ctrl+F / Ctrl+H）"),
                     )
                     .child(
@@ -4833,7 +4972,7 @@ impl PlumeWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("✕"),
+                                    .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
                             ),
                     ),
             )
@@ -4855,17 +4994,19 @@ impl PlumeWorkspace {
                             .border_color(theme.border_subtle)
                             .child(self.doc_find_input.clone()),
                     )
-                    .child(Self::ribbon_small_btn(
+                    .child(Self::ribbon_icon_btn(
                         "doc-find-prev",
-                        "↑",
+                        LucideIcon::ArrowUp,
+                        "",
                         false,
                         theme,
                         |this, _, cx| this.doc_find_step(-1, cx),
                         cx,
                     ))
-                    .child(Self::ribbon_small_btn(
+                    .child(Self::ribbon_icon_btn(
                         "doc-find-next",
-                        "↓",
+                        LucideIcon::ArrowDown,
+                        "",
                         false,
                         theme,
                         |this, _, cx| this.doc_find_step(1, cx),
@@ -5093,7 +5234,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
                     ),
             )
             .child(
@@ -5284,18 +5425,19 @@ impl PlumeWorkspace {
             .items_center()
             .gap(px(6.0));
 
-        for &(kind, glyph, name) in TaskPaneKind::all() {
+        for &(kind, icon, name) in TaskPaneKind::all() {
             let active = self.task_pane == Some(kind);
             rail = rail.child(
                 div()
                     .id(("rail-btn", kind as usize))
                     .w(px(26.0))
-                    .h(px(36.0))
+                    .h(px(38.0))
                     .rounded(px(4.0))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap(px(2.0))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(theme.accent_tint)
@@ -5319,7 +5461,15 @@ impl PlumeWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(div().text_size(px(11.5)).child(glyph))
+                    .child(lucide_icon(
+                        icon,
+                        14.0,
+                        if active {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        },
+                    ))
                     .child(div().text_size(px(8.5)).child(name)),
             );
         }
@@ -5690,7 +5840,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(lucide_icon(LucideIcon::X, 13.0, theme.text_muted)),
                     ),
             )
             .child(div().flex_1().p_3().overflow_hidden().child(body))
@@ -5859,7 +6009,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("◀"),
+                            .child(lucide_icon(LucideIcon::ChevronLeft, 13.0, theme.text_secondary)),
                     )
                     .child(
                         div()
@@ -5871,8 +6021,6 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_secondary)
                             .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -5883,7 +6031,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("▶"),
+                            .child(lucide_icon(LucideIcon::ChevronRight, 13.0, theme.text_secondary)),
                     )
                     .child(tabs)
                     .child(
@@ -5896,8 +6044,6 @@ impl PlumeWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_secondary)
                             .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -5910,7 +6056,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("+"),
+                            .child(lucide_icon(LucideIcon::Plus, 13.0, theme.text_secondary)),
                     )
                     .child(
                         div()
@@ -5919,7 +6065,9 @@ impl PlumeWorkspace {
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .flex()
+                            .flex_row()
                             .items_center()
+                            .gap(px(3.0))
                             .cursor_pointer()
                             .text_size(px(10.5))
                             .text_color(theme.text_secondary)
@@ -5930,6 +6078,7 @@ impl PlumeWorkspace {
                                     this.begin_sheet_rename(w, cx);
                                 }),
                             )
+                            .child(lucide_icon(LucideIcon::Pencil, 11.0, theme.text_secondary))
                             .child("重命名"),
                     )
                     .when(can_delete_sheet, |d| {
@@ -5940,7 +6089,9 @@ impl PlumeWorkspace {
                                 .px(px(6.0))
                                 .rounded(px(3.0))
                                 .flex()
+                                .flex_row()
                                 .items_center()
+                                .gap(px(3.0))
                                 .cursor_pointer()
                                 .text_size(px(10.5))
                                 .text_color(rgb(0xC62828))
@@ -5964,6 +6115,7 @@ impl PlumeWorkspace {
                                         cx.notify();
                                     }),
                                 )
+                                .child(lucide_icon(LucideIcon::Trash2, 11.0, rgb(0xC62828)))
                                 .child("删表"),
                         )
                     })
@@ -6092,7 +6244,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("−"),
+                            .child(lucide_icon(LucideIcon::Minus, 12.0, theme.text_secondary)),
                     )
                     .child(
                         div()
@@ -6130,7 +6282,7 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("+"),
+                            .child(lucide_icon(LucideIcon::Plus, 12.0, theme.text_secondary)),
                     ),
             )
     }

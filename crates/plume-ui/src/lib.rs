@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod doc_canvas;
+pub mod icons;
 pub mod native_dialog;
 pub mod sheet_canvas;
 pub mod text_input;
@@ -10,6 +11,7 @@ pub mod workspace;
 
 use gpui::App;
 
+pub use icons::{LucideIcon, PlumeAssets, lucide_icon};
 pub use text_input::{PlumeTextInput, TextInputEvent, register_text_input_keybindings};
 pub use theme::{OfficeMode, OfficeTheme};
 pub use workspace::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind};

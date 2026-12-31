@@ -6,14 +6,16 @@ use gpui::{
     App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use mimalloc::MiMalloc;
-use plume_ui::{PlumeWorkspace, register_keybindings};
+use plume_ui::{PlumeAssets, PlumeWorkspace, register_keybindings};
 
 /// 全局启用高性能 `mimalloc` 内存分配器以压低常驻内存并加速高频小对象分配。
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(PlumeAssets)
+        .run(|cx: &mut App| {
         register_keybindings(cx);
 
         let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);

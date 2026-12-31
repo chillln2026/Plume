@@ -8,6 +8,7 @@ use plume_doc::{
     TableView, TextAlignKind, WordDocument, WrappedLine, paragraph_metrics_px,
 };
 
+use crate::icons::{LucideIcon, lucide_icon};
 use crate::text_input::PlumeTextInput;
 use crate::theme::{OfficeTheme, color_rgb_to_hsla};
 
@@ -514,30 +515,35 @@ fn render_embedded_table(
     let on_add_col = on_action.clone();
     let on_del_tbl = on_action.clone();
 
-    let micro_btn = |id: (&'static str, usize), label: &'static str, danger: bool| {
-        div()
-            .id(id)
-            .h(px(19.0))
-            .px(px(6.0))
-            .rounded(px(3.0))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(px(10.0))
-            .text_color(if danger {
+    let micro_btn =
+        |id: (&'static str, usize), icon: LucideIcon, label: &'static str, danger: bool| {
+            let icon_color = if danger {
                 rgb(0xC62828)
             } else {
                 theme.text_secondary
-            })
-            .hover(move |s| {
-                s.bg(if danger {
-                    rgb(0xFDECEA)
-                } else {
-                    theme.hover_bg
+            };
+            div()
+                .id(id)
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .text_size(px(10.0))
+                .text_color(icon_color)
+                .hover(move |s| {
+                    s.bg(if danger {
+                        rgb(0xFDECEA)
+                    } else {
+                        theme.hover_bg
+                    })
                 })
-            })
-            .child(label)
-    };
+                .child(lucide_icon(icon, 11.0, icon_color))
+                .child(label)
+        };
 
     let toolbar = div()
         .w_full()
@@ -548,12 +554,25 @@ fn render_embedded_table(
         .justify_between()
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
                 .text_size(px(10.0))
                 .text_color(if is_active {
                     theme.accent
                 } else {
                     theme.text_muted
                 })
+                .child(lucide_icon(
+                    LucideIcon::Table,
+                    12.0,
+                    if is_active {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                ))
                 .child(format!("嵌入式表格 #{} ({row_count}×{col_count})", t_idx + 1)),
         )
         .child(
@@ -563,28 +582,28 @@ fn render_embedded_table(
                 .items_center()
                 .gap(px(2.0))
                 .child(
-                    micro_btn(("tbl-add-row", t_idx), "+ 行", false).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, w, cx| on_add_row(DocCanvasAction::AddTableRow(t_idx), w, cx),
-                    ),
+                    micro_btn(("tbl-add-row", t_idx), LucideIcon::Plus, "行", false)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_add_row(DocCanvasAction::AddTableRow(t_idx), w, cx)
+                        }),
                 )
                 .child(
-                    micro_btn(("tbl-del-row", t_idx), "- 行", false).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, w, cx| on_del_row(DocCanvasAction::RemoveTableRow(t_idx), w, cx),
-                    ),
+                    micro_btn(("tbl-del-row", t_idx), LucideIcon::Minus, "行", false)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_del_row(DocCanvasAction::RemoveTableRow(t_idx), w, cx)
+                        }),
                 )
                 .child(
-                    micro_btn(("tbl-add-col", t_idx), "+ 列", false).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, w, cx| on_add_col(DocCanvasAction::AddTableCol(t_idx), w, cx),
-                    ),
+                    micro_btn(("tbl-add-col", t_idx), LucideIcon::Plus, "列", false)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_add_col(DocCanvasAction::AddTableCol(t_idx), w, cx)
+                        }),
                 )
                 .child(
-                    micro_btn(("tbl-del", t_idx), "删表", true).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, w, cx| on_del_tbl(DocCanvasAction::DeleteTable(t_idx), w, cx),
-                    ),
+                    micro_btn(("tbl-del", t_idx), LucideIcon::Trash2, "删表", true)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_del_tbl(DocCanvasAction::DeleteTable(t_idx), w, cx)
+                        }),
                 ),
         );
 

@@ -13,7 +13,9 @@ use gpui::{
 use plume_core::{
     CHINESE_FONT_SIZES, CellStyle, ColorRgb, HorizontalAlign, WalJournal, format_font_size_label,
 };
-use plume_doc::{ParagraphStyleKind, TextAlignKind, WordDocument};
+use plume_doc::{
+    BodyBlockView, PageMargins, ParagraphStyleKind, TextAlignKind, WordDocument,
+};
 use plume_io::{DocumentFormat, col_to_name};
 use plume_sheet::{
     CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, SheetDocument, SortKey,
@@ -212,6 +214,16 @@ pub struct PlumeWorkspace {
     doc_editing_para: Option<usize>,
     /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
     doc_editing_table_cell: Option<(usize, usize, usize)>,
+    /// Word 查找与替换浮动工具栏是否展开。
+    doc_find_open: bool,
+    /// Word 查找关键字输入框实体。
+    doc_find_input: Entity<PlumeTextInput>,
+    /// Word 替换文本输入框实体。
+    doc_replace_input: Entity<PlumeTextInput>,
+    /// Word 查找是否区分大小写。
+    doc_find_case_sensitive: bool,
+    /// 当前定位到的查找命中序号。
+    doc_find_active_match: usize,
     /// 状态栏即时提示消息（如保存成功、已撤销、公式插入等）。
     status_hint: String,
     /// 本地 WAL 预写日志器。
@@ -241,6 +253,16 @@ impl PlumeWorkspace {
         let sheet_rename_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("工作表名称", cx);
             input.font_size_px = 11.5;
+            input
+        });
+        let doc_find_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("查找内容...", cx);
+            input.font_size_px = 12.0;
+            input
+        });
+        let doc_replace_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("替换为...", cx);
+            input.font_size_px = 12.0;
             input
         });
 
@@ -322,6 +344,52 @@ impl PlumeWorkspace {
             },
         );
 
+        // 订阅 Word 查找框与替换框事件
+        let sub_doc_find = cx.subscribe_in(
+            &doc_find_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    this.doc_find_active_match = 0;
+                    this.sync_doc_find_focus_paragraph(cx);
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.doc_find_step(1, cx);
+                }
+                TextInputEvent::TabSubmitted { .. } => {
+                    let h = this.doc_replace_input.focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.doc_find_open = false;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let sub_doc_replace = cx.subscribe_in(
+            &doc_replace_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.doc_replace_current(cx);
+                }
+                TextInputEvent::TabSubmitted { .. } => {
+                    let h = this.doc_find_input.focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.doc_find_open = false;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
         let wal_path = std::env::temp_dir().join("plume-office").join("autosave.wal.jsonl");
         let wal = WalJournal::open(&wal_path).ok();
         let wal_entry_count = wal
@@ -356,10 +424,21 @@ impl PlumeWorkspace {
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
             doc_editing_para: None,
             doc_editing_table_cell: None,
+            doc_find_open: false,
+            doc_find_input,
+            doc_replace_input,
+            doc_find_case_sensitive: false,
+            doc_find_active_match: 0,
             status_hint: "就绪".to_string(),
             wal,
             wal_entry_count,
-            _subscriptions: vec![sub_formula, sub_doc, sub_sheet_rename],
+            _subscriptions: vec![
+                sub_formula,
+                sub_doc,
+                sub_sheet_rename,
+                sub_doc_find,
+                sub_doc_replace,
+            ],
         }
     }
 
@@ -650,6 +729,7 @@ impl PlumeWorkspace {
         self.cell_editing = false;
         self.doc_editing_para = None;
         self.doc_editing_table_cell = None;
+        self.doc_find_open = false;
         self.file_menu_open = false;
         self.filter_popup_col = None;
         self.format_painter = None;
@@ -968,6 +1048,145 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
+    /// 打开或聚焦 Word 查找与替换浮动工具栏。
+    fn open_doc_find_bar(
+        &mut self,
+        focus_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc_find_open = true;
+        let query_empty = self.doc_find_input.read(cx).text().is_empty();
+        let target = if focus_replace && !query_empty {
+            self.doc_replace_input.focus_handle(cx)
+        } else {
+            self.doc_find_input.focus_handle(cx)
+        };
+        window.focus(&target, cx);
+        cx.notify();
+    }
+
+    /// 根据当前查找关键字将活动段落定位到当前命中的段落（并按需展开懒分页）。
+    fn sync_doc_find_focus_paragraph(&mut self, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let case_sensitive = self.doc_find_case_sensitive;
+        let mut active_idx = self.doc_find_active_match;
+        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            let matches = doc.find_matches(&query, case_sensitive);
+            if matches.is_empty() {
+                self.doc_find_active_match = 0;
+                self.status_hint = format!("未找到「{query}」");
+                return;
+            }
+            if active_idx >= matches.len() {
+                active_idx = 0;
+            }
+            let target_para = matches[active_idx].para_index;
+            doc.active_paragraph = target_para;
+            // 若命中段落超出首屏懒排范围则按需展开
+            let layout = doc.layout_pages();
+            let visible = layout.pages.iter().any(|p| {
+                p.blocks.iter().any(|b| match b {
+                    plume_doc::PageBlock::Paragraph { para, .. } => para.index == target_para,
+                    _ => false,
+                })
+            });
+            if !visible {
+                doc.expand_all_pages();
+            }
+            self.doc_find_active_match = active_idx;
+            self.status_hint = format!(
+                "查找「{query}」：{}/{}（第 {} 段）",
+                active_idx + 1,
+                matches.len(),
+                target_para + 1
+            );
+        }
+    }
+
+    /// 在查找结果中向前或向后跳转命中项。
+    fn doc_find_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let case_sensitive = self.doc_find_case_sensitive;
+        let total = match self.current_tab() {
+            DocumentTab::Doc(doc) => doc.find_matches(&query, case_sensitive).len(),
+            DocumentTab::Sheet(_) => 0,
+        };
+        if total == 0 {
+            self.status_hint = format!("未找到「{query}」");
+            cx.notify();
+            return;
+        }
+        let cur = self.doc_find_active_match.min(total - 1) as isize;
+        self.doc_find_active_match = (cur + delta).rem_euclid(total as isize) as usize;
+        self.sync_doc_find_focus_paragraph(cx);
+        cx.notify();
+    }
+
+    /// 替换当前定位到的单个查找命中项（支持撤销）。
+    fn doc_replace_current(&mut self, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.doc_replace_input.read(cx).text().to_string();
+        let case_sensitive = self.doc_find_case_sensitive;
+        let idx = self.doc_find_active_match;
+        let mut replaced = false;
+        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            let matches = doc.find_matches(&query, case_sensitive);
+            if let Some(m) = matches.get(idx).or_else(|| matches.first())
+                && doc.replace_single_match(m, &replacement).unwrap_or(false)
+            {
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.record_wal(
+                "doc_replace_one",
+                serde_json::json!({ "needle": query, "replacement": replacement }),
+            );
+            self.status_hint = "已替换当前命中项".to_string();
+            self.sync_doc_find_focus_paragraph(cx);
+        } else {
+            self.status_hint = format!("未找到可替换的「{query}」");
+        }
+        cx.notify();
+    }
+
+    /// 全文批量替换所有查找命中项（单次原子撤销可全部还原）。
+    fn doc_replace_all(&mut self, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.doc_replace_input.read(cx).text().to_string();
+        let case_sensitive = self.doc_find_case_sensitive;
+        let mut count = 0usize;
+        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            count = doc
+                .replace_all_undoable(&query, &replacement, case_sensitive)
+                .unwrap_or(0);
+        }
+        if count > 0 {
+            self.doc_find_active_match = 0;
+            self.record_wal(
+                "doc_replace_all",
+                serde_json::json!({ "needle": query, "replacement": replacement, "count": count }),
+            );
+            self.status_hint = format!("已替换全部 {count} 处匹配（支持 Ctrl+Z 撤销）");
+        } else {
+            self.status_hint = format!("未找到「{query}」");
+        }
+        cx.notify();
+    }
+
     /// 计算智能填充柄从源选区向右下拖拽时的单轴扩展预览矩形。
     fn compute_fill_preview(src: CellRange, hovered: CellCoord) -> CellRange {
         let (tl, br) = src.normalized();
@@ -1058,6 +1277,26 @@ impl PlumeWorkspace {
                     cx.notify();
                     return;
                 }
+                "f" => {
+                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
+                        self.open_doc_find_bar(false, window, cx);
+                        return;
+                    }
+                }
+                "h" => {
+                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
+                        self.open_doc_find_bar(true, window, cx);
+                        return;
+                    }
+                }
+                "enter" => {
+                    if let DocumentTab::Doc(d) = self.current_tab_mut() {
+                        d.add_paragraph_after_active("");
+                        let idx = d.active_paragraph;
+                        self.begin_doc_paragraph_edit(idx, window, cx);
+                        return;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1070,6 +1309,9 @@ impl PlumeWorkspace {
             self.fill_dragging = false;
             self.fill_preview = None;
             self.renaming_sheet_idx = None;
+            self.doc_find_open = false;
+            self.doc_editing_para = None;
+            self.doc_editing_table_cell = None;
             cx.notify();
             return;
         }
@@ -2983,13 +3225,15 @@ impl PlumeWorkspace {
         row.into_any_element()
     }
 
-    /// 文字处理模式 Ribbon 工具栏（含中文字号与 WPS 经典样式缩略卡）。
+    /// 文字处理模式 Ribbon 工具栏（覆盖开始 / 插入 / 页面布局 / 视图多页签、中文字号、缩进行距、表格插入与查找替换）。
     fn render_doc_ribbon(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
-        let (active_para_view, show_ruler) = match self.current_tab() {
-            DocumentTab::Doc(d) => {
-                let list = d.paragraphs_view();
-                (list.get(d.active_paragraph).cloned(), d.show_ruler)
-            }
+        let (active_para_view, show_ruler, margins, active_table) = match self.current_tab() {
+            DocumentTab::Doc(d) => (
+                d.state.paragraph_view(d.active_paragraph),
+                d.show_ruler,
+                d.page_margins,
+                d.active_table,
+            ),
             DocumentTab::Sheet(_) => return div().into_any_element(),
         };
 
@@ -3001,6 +3245,10 @@ impl PlumeWorkspace {
             .as_ref()
             .map(|p| p.alignment)
             .unwrap_or(TextAlignKind::Left);
+        let cur_font = active_para_view
+            .as_ref()
+            .map(|p| p.font_family.as_str())
+            .unwrap_or("SimSun");
         let cur_size = active_para_view
             .as_ref()
             .map(|p| p.font_size_tenth_pt)
@@ -3008,351 +3256,975 @@ impl PlumeWorkspace {
         let cur_bold = active_para_view.as_ref().is_some_and(|p| p.bold);
         let cur_italic = active_para_view.as_ref().is_some_and(|p| p.italic);
         let cur_underline = active_para_view.as_ref().is_some_and(|p| p.underline);
+        let cur_color = active_para_view.as_ref().and_then(|p| p.text_color);
+        let cur_line_sp = active_para_view
+            .as_ref()
+            .map(|p| p.line_spacing_multiple)
+            .unwrap_or(1.5);
+        let has_first_indent = active_para_view
+            .as_ref()
+            .is_some_and(|p| p.first_line_indent_pt > 0.5);
+        let has_page_break = active_para_view
+            .as_ref()
+            .is_some_and(|p| p.page_break_before);
 
-        let style_card = |id: &'static str,
-                          kind: ParagraphStyleKind,
-                          sample_sz: f32,
-                          sample_bold: bool,
-                          cx: &mut Context<Self>| {
-            let selected = cur_style == kind;
-            div()
-                .id(id)
-                .w(px(64.0))
-                .h(px(48.0))
-                .rounded(px(4.0))
-                .bg(if selected {
-                    theme.accent_tint
-                } else {
-                    theme.surface_white
-                })
-                .border_1()
-                .border_color(if selected {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                })
+        match self.ribbon_tab {
+            RibbonTab::Insert => div()
                 .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .cursor_pointer()
-                .hover(move |s| s.border_color(theme.accent))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                            d.set_active_style(kind);
-                            this.status_hint = format!("已应用样式: {}", kind.display_name());
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(
+                .flex_row()
+                .items_stretch()
+                .gap(px(4.0))
+                .child(Self::ribbon_group(
+                    "嵌入式表格",
+                    theme,
                     div()
-                        .text_size(px(sample_sz))
-                        .when(sample_bold, |d| d.font_weight(FontWeight::BOLD))
-                        .text_color(if selected {
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(Self::ribbon_tall_btn(
+                            "doc-ins-tbl-3x3",
+                            "⊞",
+                            "表格 3×3",
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    let idx = d.insert_table_after_active(3, 3);
+                                    this.status_hint =
+                                        format!("已插入 3×3 表格 #{}（点击单元格可直接编辑）", idx + 1);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_btn(
+                            "doc-ins-tbl-4x4",
+                            "▦",
+                            "表格 4×4",
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    let idx = d.insert_table_after_active(4, 4);
+                                    this.status_hint =
+                                        format!("已插入 4×4 表格 #{}（点击单元格可直接编辑）", idx + 1);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-ins-tbl-row",
+                                    "活动表 +行",
+                                    active_table.is_some(),
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            let target = d.active_table.unwrap_or(0);
+                                            if d.state.table_count() > target {
+                                                let _ = d.add_row_to_table(target);
+                                                this.status_hint =
+                                                    format!("已为表格 #{} 追加新行", target + 1);
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-ins-tbl-col",
+                                    "活动表 +列",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            let target = d.active_table.unwrap_or(0);
+                                            if d.state.table_count() > target {
+                                                let _ = d.add_col_to_table(target);
+                                                this.status_hint =
+                                                    format!("已为表格 #{} 追加新列", target + 1);
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "分页与段落",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(Self::ribbon_tall_btn(
+                            "doc-ins-pagebreak",
+                            "⏎",
+                            if has_page_break { "取消分页" } else { "分页符" },
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    let on = d.toggle_active_page_break();
+                                    this.status_hint = if on {
+                                        "已在当前段前插入强制分页符".to_string()
+                                    } else {
+                                        "已取消当前段前分页符".to_string()
+                                    };
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-ins-para",
+                                    "+ 插入段落",
+                                    false,
+                                    theme,
+                                    |this, w, cx| {
+                                        let next_idx =
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.add_paragraph_after_active("");
+                                                Some(d.active_paragraph)
+                                            } else {
+                                                None
+                                            };
+                                        if let Some(idx) = next_idx {
+                                            this.begin_doc_paragraph_edit(idx, w, cx);
+                                        }
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-del-para-ins",
+                                    "删除当前段",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.doc_editing_para = None;
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut()
+                                            && d.delete_active_paragraph().unwrap_or(false)
+                                        {
+                                            this.status_hint = "已删除当前段落（Ctrl+Z 可恢复）".to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+
+            RibbonTab::PageLayout => div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(4.0))
+                .child(Self::ribbon_group(
+                    "页边距（A4）",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(3.0))
+                        .child(Self::ribbon_small_btn(
+                            "doc-margin-normal",
+                            "常规边距",
+                            margins.label == PageMargins::NORMAL.label,
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.page_margins = PageMargins::NORMAL;
+                                    this.status_hint = "已切换为常规 A4 页边距".to_string();
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_small_btn(
+                            "doc-margin-narrow",
+                            "窄边距",
+                            margins.label == PageMargins::NARROW.label,
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.page_margins = PageMargins::NARROW;
+                                    this.status_hint = "已切换为窄页边距（增大正文版心）".to_string();
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_small_btn(
+                            "doc-margin-wide",
+                            "宽边距",
+                            margins.label == PageMargins::WIDE.label,
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.page_margins = PageMargins::WIDE;
+                                    this.status_hint = "已切换为宽页边距（适合阅读与公文）".to_string();
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "缩进与行距",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-first-ind",
+                                    "首行缩进 2 字",
+                                    has_first_indent,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            let on = d.toggle_active_first_line_indent();
+                                            this.status_hint = if on {
+                                                "已开启首行缩进 2 字符".to_string()
+                                            } else {
+                                                "已取消首行缩进".to_string()
+                                            };
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-ind-inc",
+                                    "缩进+",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            d.adjust_active_left_indent(true);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-ind-dec",
+                                    "缩进-",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            d.adjust_active_left_indent(false);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-ls-1",
+                                    "单倍行距",
+                                    (cur_line_sp - 1.0).abs() < 0.1,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            d.set_active_line_spacing(1.0);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-ls-15",
+                                    "1.5 倍行距",
+                                    (cur_line_sp - 1.5).abs() < 0.1,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            d.set_active_line_spacing(1.5);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "doc-pl-ls-2",
+                                    "2.0 倍行距",
+                                    (cur_line_sp - 2.0).abs() < 0.1,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            d.set_active_line_spacing(2.0);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+
+            RibbonTab::View => div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(4.0))
+                .child(Self::ribbon_group(
+                    "页面视图选项",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(Self::ribbon_small_btn(
+                            "doc-view-ruler",
+                            "水平标尺",
+                            show_ruler,
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.show_ruler = !d.show_ruler;
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_small_btn(
+                            "doc-view-zoom-100",
+                            "100% 缩放",
+                            false,
+                            theme,
+                            |this, _, cx| {
+                                this.current_tab_mut().set_zoom(1.0);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_small_btn(
+                            "doc-view-expand-pages",
+                            "展开全部懒分页",
+                            false,
+                            theme,
+                            |this, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.expand_all_pages();
+                                    this.status_hint = "已展开全部 A4 页面".to_string();
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+
+            _ => {
+                // 默认渲染经典 WPS 高信息密度“开始”文字排版功能区
+                let style_card = |id: &'static str,
+                                  kind: ParagraphStyleKind,
+                                  sample_sz: f32,
+                                  sample_bold: bool,
+                                  cx: &mut Context<Self>| {
+                    let selected = cur_style == kind;
+                    div()
+                        .id(id)
+                        .w(px(58.0))
+                        .h(px(48.0))
+                        .rounded(px(4.0))
+                        .bg(if selected {
+                            theme.accent_tint
+                        } else {
+                            theme.surface_white
+                        })
+                        .border_1()
+                        .border_color(if selected {
                             theme.accent
                         } else {
-                            theme.text_primary
+                            theme.border_subtle
                         })
-                        .child("AaBb"),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(theme.text_secondary)
-                        .child(kind.display_name()),
-                )
-        };
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.set_active_style(kind);
+                                    this.status_hint =
+                                        format!("已应用样式: {}", kind.display_name());
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(sample_sz))
+                                .when(sample_bold, |d| d.font_weight(FontWeight::BOLD))
+                                .text_color(if selected {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child("AaBb"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .child(kind.display_name()),
+                        )
+                };
 
-        div()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .gap(px(2.0))
-            // 剪贴板
-            .child(Self::ribbon_group(
-                "剪贴板",
-                theme,
+                let color_dot = |id: &'static str,
+                                 swatch: u32,
+                                 target: Option<ColorRgb>,
+                                 cx: &mut Context<Self>| {
+                    let selected = cur_color == target;
+                    div()
+                        .id(id)
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(swatch))
+                        .border_1()
+                        .border_color(if selected {
+                            theme.accent
+                        } else {
+                            rgb(0xCBD5E1)
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    d.set_active_text_color(target);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                };
+
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(3.0))
-                    .child(Self::ribbon_tall_btn(
-                        "doc-paste",
-                        "📋",
-                        "粘贴",
+                    .items_stretch()
+                    .gap(px(2.0))
+                    // 1. 剪贴板与段落增删
+                    .child(Self::ribbon_group(
+                        "剪贴板",
                         theme,
-                        |this, w, cx| this.paste_action(w, cx),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(Self::ribbon_small_btn(
-                                "doc-copy",
-                                "复制",
-                                false,
-                                theme,
-                                |this, _, cx| this.copy_action(cx),
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-add-para",
-                                "+ 段落",
-                                false,
-                                theme,
-                                |this, w, cx| {
-                                    let next_idx = if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.add_paragraph_after_active("");
-                                        Some(d.active_paragraph)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(idx) = next_idx {
-                                        this.begin_doc_paragraph_edit(idx, w, cx);
-                                    }
-                                },
-                                cx,
-                            )),
-                    )
-                    .into_any_element(),
-            ))
-            // 字体与中文字号
-            .child(Self::ribbon_group(
-                "字体与中文字号",
-                theme,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap(px(3.0))
-                            .child(Self::ribbon_small_btn(
-                                "doc-sz-wuhao",
-                                "五号",
-                                cur_size == 105,
+                            .child(Self::ribbon_tall_btn(
+                                "doc-paste",
+                                "📋",
+                                "粘贴",
                                 theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_font_size(105);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-sz-xiaosi",
-                                "小四",
-                                cur_size == 120,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_font_size(120);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-sz-sihao",
-                                "四号",
-                                cur_size == 140,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_font_size(140);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-sz-sanhao",
-                                "三号",
-                                cur_size == 160,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_font_size(160);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(3.0))
-                            .child(Self::ribbon_small_btn(
-                                "doc-bold",
-                                "B",
-                                cur_bold,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.toggle_bold();
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-italic",
-                                "I",
-                                cur_italic,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.toggle_italic();
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-underline",
-                                "U",
-                                cur_underline,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.toggle_underline();
-                                    }
-                                    cx.notify();
-                                },
+                                |this, w, cx| this.paste_action(w, cx),
                                 cx,
                             ))
                             .child(
                                 div()
-                                    .px_2()
                                     .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(format!(
-                                        "当前: {}",
-                                        format_font_size_label(cur_size, true)
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(Self::ribbon_small_btn(
+                                                "doc-copy",
+                                                "复制",
+                                                false,
+                                                theme,
+                                                |this, _, cx| this.copy_action(cx),
+                                                cx,
+                                            ))
+                                            .child(Self::ribbon_small_btn(
+                                                "doc-del-para",
+                                                "删段",
+                                                false,
+                                                theme,
+                                                |this, _, cx| {
+                                                    this.doc_editing_para = None;
+                                                    if let DocumentTab::Doc(d) =
+                                                        this.current_tab_mut()
+                                                        && d.delete_active_paragraph()
+                                                            .unwrap_or(false)
+                                                    {
+                                                        this.status_hint = "已删除当前段落".to_string();
+                                                    }
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-add-para",
+                                        "+ 新增段落",
+                                        false,
+                                        theme,
+                                        |this, w, cx| {
+                                            let next_idx = if let DocumentTab::Doc(d) =
+                                                this.current_tab_mut()
+                                            {
+                                                d.add_paragraph_after_active("");
+                                                Some(d.active_paragraph)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(idx) = next_idx {
+                                                this.begin_doc_paragraph_edit(idx, w, cx);
+                                            }
+                                        },
+                                        cx,
                                     )),
-                            ),
-                    )
-                    .into_any_element(),
-            ))
-            // 段落对齐
-            .child(Self::ribbon_group(
-                "段落",
-                theme,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
+                            )
+                            .into_any_element(),
+                    ))
+                    // 2. 字体、中文字号与文字颜色
+                    .child(Self::ribbon_group(
+                        "字体与中文字号",
+                        theme,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-fn-song",
+                                        "宋体",
+                                        cur_font.eq_ignore_ascii_case("SimSun")
+                                            || cur_font == "宋体",
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_family("SimSun");
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-fn-yahei",
+                                        "雅黑",
+                                        cur_font.contains("YaHei"),
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_family("Microsoft YaHei");
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-fn-hei",
+                                        "黑体",
+                                        cur_font.eq_ignore_ascii_case("SimHei"),
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_family("SimHei");
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-sz-wuhao",
+                                        "五号",
+                                        cur_size == 105,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_size(105);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-sz-xiaosi",
+                                        "小四",
+                                        cur_size == 120,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_size(120);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-sz-sihao",
+                                        "四号",
+                                        cur_size == 140,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_size(140);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-sz-sanhao",
+                                        "三号",
+                                        cur_size == 160,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_font_size(160);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-bold",
+                                        "B",
+                                        cur_bold,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.toggle_bold();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-italic",
+                                        "I",
+                                        cur_italic,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.toggle_italic();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-underline",
+                                        "U",
+                                        cur_underline,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.toggle_underline();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(div().w(px(4.0)))
+                                    .child(color_dot("doc-col-black", 0x1F2329, None, cx))
+                                    .child(color_dot(
+                                        "doc-col-blue",
+                                        0x2B579A,
+                                        Some(ColorRgb::from_u32_rgb(0x2B579A)),
+                                        cx,
+                                    ))
+                                    .child(color_dot(
+                                        "doc-col-red",
+                                        0xC62828,
+                                        Some(ColorRgb::from_u32_rgb(0xC62828)),
+                                        cx,
+                                    ))
+                                    .child(color_dot(
+                                        "doc-col-green",
+                                        0x1D6F42,
+                                        Some(ColorRgb::from_u32_rgb(0x1D6F42)),
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .pl_1()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format_font_size_label(cur_size, true)),
+                                    ),
+                            )
+                            .into_any_element(),
+                    ))
+                    // 3. 段落对齐、行距与缩进
+                    .child(Self::ribbon_group(
+                        "段落与行距",
+                        theme,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-al-left",
+                                        "左",
+                                        cur_align == TextAlignKind::Left,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_alignment(TextAlignKind::Left);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-al-center",
+                                        "居中",
+                                        cur_align == TextAlignKind::Center,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_alignment(TextAlignKind::Center);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-al-right",
+                                        "右",
+                                        cur_align == TextAlignKind::Right,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_alignment(TextAlignKind::Right);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-al-justify",
+                                        "两端",
+                                        cur_align == TextAlignKind::Justify,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_alignment(TextAlignKind::Justify);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-first-ind",
+                                        "首行缩进",
+                                        has_first_indent,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.toggle_active_first_line_indent();
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ls-1",
+                                        "1.0x",
+                                        (cur_line_sp - 1.0).abs() < 0.1,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_line_spacing(1.0);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ls-15",
+                                        "1.5x",
+                                        (cur_line_sp - 1.5).abs() < 0.1,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_line_spacing(1.5);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ls-2",
+                                        "2.0x",
+                                        (cur_line_sp - 2.0).abs() < 0.1,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.set_active_line_spacing(2.0);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ind-inc",
+                                        "缩+",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.adjust_active_left_indent(true);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ind-dec",
+                                        "缩-",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.adjust_active_left_indent(false);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-ruler-toggle",
+                                        "标尺",
+                                        show_ruler,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                                d.show_ruler = !d.show_ruler;
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element(),
+                    ))
+                    // 4. 样式缩略卡
+                    .child(Self::ribbon_group(
+                        "样式",
+                        theme,
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(style_card(
+                                "doc-style-normal",
+                                ParagraphStyleKind::Normal,
+                                12.0,
+                                false,
+                                cx,
+                            ))
+                            .child(style_card(
+                                "doc-style-h1",
+                                ParagraphStyleKind::Heading1,
+                                15.0,
+                                true,
+                                cx,
+                            ))
+                            .child(style_card(
+                                "doc-style-h2",
+                                ParagraphStyleKind::Heading2,
+                                13.5,
+                                true,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    // 5. 查找替换与快捷插表
+                    .child(Self::ribbon_group(
+                        "查找与表格",
+                        theme,
                         div()
                             .flex()
                             .flex_row()
                             .gap(px(3.0))
-                            .child(Self::ribbon_small_btn(
-                                "doc-al-left",
-                                "左对齐",
-                                cur_align == TextAlignKind::Left,
+                            .child(Self::ribbon_tall_btn(
+                                "doc-open-find",
+                                "⌕",
+                                "查找替换",
+                                theme,
+                                |this, w, cx| this.open_doc_find_bar(false, w, cx),
+                                cx,
+                            ))
+                            .child(Self::ribbon_tall_btn(
+                                "doc-quick-table",
+                                "⊞",
+                                "插表格",
                                 theme,
                                 |this, _, cx| {
                                     if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_alignment(TextAlignKind::Left);
+                                        let idx = d.insert_table_after_active(3, 3);
+                                        this.status_hint =
+                                            format!("已插入 3×3 表格 #{}", idx + 1);
                                     }
                                     cx.notify();
                                 },
                                 cx,
                             ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-al-center",
-                                "居中",
-                                cur_align == TextAlignKind::Center,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_alignment(TextAlignKind::Center);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(3.0))
-                            .child(Self::ribbon_small_btn(
-                                "doc-al-right",
-                                "右对齐",
-                                cur_align == TextAlignKind::Right,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.set_active_alignment(TextAlignKind::Right);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_small_btn(
-                                "doc-ruler-toggle",
-                                "标尺",
-                                show_ruler,
-                                theme,
-                                |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
-                                        d.show_ruler = !d.show_ruler;
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    )
-                    .into_any_element(),
-            ))
-            // 样式缩略卡
-            .child(Self::ribbon_group(
-                "样式",
-                theme,
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .child(style_card(
-                        "doc-style-normal",
-                        ParagraphStyleKind::Normal,
-                        12.0,
-                        false,
-                        cx,
+                            .into_any_element(),
                     ))
-                    .child(style_card(
-                        "doc-style-h1",
-                        ParagraphStyleKind::Heading1,
-                        15.0,
-                        true,
-                        cx,
-                    ))
-                    .child(style_card(
-                        "doc-style-h2",
-                        ParagraphStyleKind::Heading2,
-                        13.5,
-                        true,
-                        cx,
-                    ))
-                    .into_any_element(),
-            ))
-            .into_any_element()
+                    .into_any_element()
+            }
+        }
     }
 
     // ==================== 区域 3：快捷工具栏 + 下置文档标签栏（28px） ====================
@@ -3827,21 +4699,228 @@ impl PlumeWorkspace {
             }
             DocumentTab::Doc(doc) => {
                 let ws_entity = cx.entity().downgrade();
+                let find_query = if self.doc_find_open {
+                    self.doc_find_input.read(cx).text().to_string()
+                } else {
+                    String::new()
+                };
+                let find_matches = if !find_query.is_empty() {
+                    doc.find_matches(&find_query, self.doc_find_case_sensitive)
+                } else {
+                    Vec::new()
+                };
+                let match_total = find_matches.len();
                 let opts = DocCanvasOptions {
                     editing_para: self.doc_editing_para,
                     editing_table_cell: self.doc_editing_table_cell,
                     editor: &self.doc_input,
-                    find_query: "",
-                    find_matches: &[],
-                    active_match_index: 0,
+                    find_query: &find_query,
+                    find_matches: &find_matches,
+                    active_match_index: self.doc_find_active_match,
                 };
-                render_doc_canvas(doc, theme, opts, move |action, window, cx| {
+                let doc_body = render_doc_canvas(doc, theme, opts, move |action, window, cx| {
                     let _ = ws_entity.update(cx, |this, cx| {
                         this.handle_doc_canvas_action(action, window, cx);
                     });
-                })
+                });
+
+                let mut host = div()
+                    .id("doc-canvas-host")
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        if event.modifiers.control {
+                            let dy = match event.delta {
+                                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                ScrollDelta::Lines(pt) => pt.y * 48.0,
+                            };
+                            let z = this.current_tab().zoom();
+                            let step = if dy > 0.0 { 0.1 } else { -0.1 };
+                            this.current_tab_mut().set_zoom(z + step);
+                            cx.notify();
+                        }
+                    }))
+                    .child(doc_body);
+
+                if self.doc_find_open {
+                    host = host.child(self.render_doc_find_overlay(match_total, theme, cx));
+                }
+
+                host.into_any_element()
             }
         }
+    }
+
+    /// 渲染 Word 右上角浮动查找与替换工具面板（支持上下跳转、单处替换、全部替换与区分大小写）。
+    fn render_doc_find_overlay(
+        &self,
+        match_total: usize,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let counter_label = if match_total == 0 {
+            "0 / 0".to_string()
+        } else {
+            format!(
+                "{} / {}",
+                self.doc_find_active_match.min(match_total - 1) + 1,
+                match_total
+            )
+        };
+        let cs_active = self.doc_find_case_sensitive;
+
+        div()
+            .id("doc-find-replace-bar")
+            .absolute()
+            .top(px(12.0))
+            .right(px(20.0))
+            .w(px(360.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.accent)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            // 标题行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child("查找与替换（Ctrl+F / Ctrl+H）"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(counter_label),
+                            )
+                            .child(
+                                div()
+                                    .id("doc-find-close")
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.doc_find_open = false;
+                                            w.focus(&this.workspace_focus, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    ),
+            )
+            // 查找行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(self.doc_find_input.clone()),
+                    )
+                    .child(Self::ribbon_small_btn(
+                        "doc-find-prev",
+                        "↑",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_find_step(-1, cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "doc-find-next",
+                        "↓",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_find_step(1, cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "doc-find-cs",
+                        "Aa",
+                        cs_active,
+                        theme,
+                        |this, _, cx| {
+                            this.doc_find_case_sensitive = !this.doc_find_case_sensitive;
+                            this.doc_find_active_match = 0;
+                            this.sync_doc_find_focus_paragraph(cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            // 替换行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(self.doc_replace_input.clone()),
+                    )
+                    .child(Self::ribbon_small_btn(
+                        "doc-replace-one",
+                        "替换",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_replace_current(cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "doc-replace-all",
+                        "全替换",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_replace_all(cx),
+                        cx,
+                    )),
+            )
+            .into_any_element()
     }
 
     /// 渲染自动筛选列的下拉过滤与快捷排序浮层面板。
@@ -4361,8 +5440,14 @@ impl PlumeWorkspace {
                     ))
                     .into_any_element(),
                 DocumentTab::Doc(_) => {
-                    let mut col = div().flex().flex_col().gap(px(6.0));
-                    for &(label, sz) in CHINESE_FONT_SIZES.iter().take(10) {
+                    let mut col = div()
+                        .id("pane-doc-sizes-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0));
+                    for &(label, sz) in CHINESE_FONT_SIZES {
                         col = col.child(self.pane_action_card(
                             ("pane-doc-sz", sz as usize),
                             format!("字号：{label} ({:.1} pt)", sz as f32 / 10.0),
@@ -4371,6 +5456,7 @@ impl PlumeWorkspace {
                             move |this, _, cx| {
                                 if let DocumentTab::Doc(d) = this.current_tab_mut() {
                                     d.set_active_font_size(sz);
+                                    this.status_hint = format!("已应用字号：{label}");
                                 }
                                 cx.notify();
                             },
@@ -4425,32 +5511,74 @@ impl PlumeWorkspace {
                         .into_any_element()
                 }
                 DocumentTab::Doc(d) => {
-                    let mut col = div().flex().flex_col().gap(px(4.0));
-                    for p in d.paragraphs_view() {
-                        let p_idx = p.index;
-                        let preview: String = p.text.chars().take(18).collect();
-                        col = col.child(
-                            div()
-                                .id(("outline-p", p_idx))
-                                .px_2()
-                                .py_1()
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .hover(move |s| s.bg(theme.hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, w, cx| {
-                                        this.begin_doc_paragraph_edit(p_idx, w, cx);
-                                    }),
-                                )
-                                .child(format!(
-                                    "[{}] {}",
-                                    p.style.display_name(),
-                                    if preview.is_empty() { "空段" } else { &preview }
-                                )),
-                        );
+                    let mut col = div()
+                        .id("pane-doc-outline-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0));
+                    for block in d.body_blocks_view() {
+                        match block {
+                            BodyBlockView::Paragraph(p) => {
+                                let p_idx = p.index;
+                                let preview: String = p.text.chars().take(18).collect();
+                                let is_cur = p_idx == d.active_paragraph;
+                                col = col.child(
+                                    div()
+                                        .id(("outline-p", p_idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .when(is_cur, |el| {
+                                            el.bg(theme.accent_tint)
+                                                .text_color(theme.accent)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!is_cur, |el| {
+                                            el.text_color(theme.text_primary)
+                                                .hover(move |s| s.bg(theme.hover_bg))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, w, cx| {
+                                                this.begin_doc_paragraph_edit(p_idx, w, cx);
+                                            }),
+                                        )
+                                        .child(format!(
+                                            "[{}] {}",
+                                            p.style.display_name(),
+                                            if preview.is_empty() { "空段" } else { &preview }
+                                        )),
+                                );
+                            }
+                            BodyBlockView::Table(t) => {
+                                let t_idx = t.table_index;
+                                let r = t.rows.len();
+                                let c = t.rows.first().map(Vec::len).unwrap_or(0);
+                                col = col.child(
+                                    div()
+                                        .id(("outline-t", t_idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.accent)
+                                        .bg(rgb(0xEEF3FA))
+                                        .hover(move |s| s.bg(theme.accent_tint))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, w, cx| {
+                                                this.begin_doc_table_cell_edit(t_idx, 0, 0, w, cx);
+                                            }),
+                                        )
+                                        .child(format!("[表格 #{}] {r} 行 × {c} 列", t_idx + 1)),
+                                );
+                            }
+                        }
                     }
                     col.into_any_element()
                 }
@@ -4896,11 +6024,22 @@ impl PlumeWorkspace {
             }
             DocumentTab::Doc(doc) => {
                 let st = doc.stats();
+                let char_col = if self.doc_editing_para.is_some() {
+                    self.doc_input.read(cx).text().chars().count()
+                } else {
+                    0
+                };
+                let loc = doc.cursor_location(char_col);
                 format!(
-                    "第 1/{} 页   第 1 节   第 {} 段   共 {} 字   |   {}",
-                    st.page_count,
-                    doc.active_paragraph + 1,
+                    "第 {}/{} 页   第 {} 节   第 {} 行 第 {} 列   共 {} 字（{} 段 / {} 表）   |   {}",
+                    loc.page,
+                    loc.total_pages,
+                    loc.section,
+                    loc.line,
+                    loc.col,
                     st.word_count,
+                    st.paragraph_count,
+                    st.table_count,
                     self.status_hint
                 )
             }

@@ -1579,6 +1579,24 @@ impl WorkbookState {
         hits
     }
 
+    /// 计算工作表已用数据区域的最大行列索引 `(max_row, max_col)`（用于 `Ctrl+A` 全选与滚动条范围动态计算）。
+    pub fn used_bounds(&self, sheet: usize) -> (u32, u32) {
+        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
+            return (0, 0);
+        };
+        let mut max_r = 0u32;
+        let mut max_c = 0u32;
+        for (r1, c1, _) in ws.sheet_data.cells() {
+            if r1 > 0 {
+                max_r = max_r.max((r1 - 1) as u32);
+            }
+            if c1 > 0 {
+                max_c = max_c.max((c1 - 1) as u32);
+            }
+        }
+        (max_r, max_c)
+    }
+
     /// 实时统计选中区域的计数、求和与平均值（大选区自动采用 Rayon 并行规约）。
     pub fn selection_stats(&self, sheet: usize, range: CellRange) -> SelectionStats {
         let (tl, br) = range.normalized();

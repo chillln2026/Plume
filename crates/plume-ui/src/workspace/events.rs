@@ -1,10 +1,13 @@
 //! 全局键盘快捷键分发以及电子表格画布的鼠标选区、智能填充柄拖拽、格式刷与滚轮缩放处理。
 
 use gpui::{
-    Context, Focusable, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
-    ScrollEvent, Window,
+    Context, CursorStyle, Focusable, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ScrollDelta, ScrollEvent, Window,
 };
+use plume_io::col_to_name;
 use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
+
+use crate::sheet_canvas::ResizeGuide;
 
 use super::{DocumentTab, PlumeWorkspace};
 
@@ -149,6 +152,9 @@ impl PlumeWorkspace {
             self.format_painter_locked = false;
             self.fill_dragging = false;
             self.fill_preview = None;
+            self.resizing_col = None;
+            self.resizing_row = None;
+            self.resize_guide = None;
             self.renaming_sheet_idx = None;
             self.doc_find_open = false;
             self.doc_editing_para = None;
@@ -237,6 +243,81 @@ impl PlumeWorkspace {
 
         let snap = self.grid_layout.borrow().clone();
 
+        // 0. 优先命中列宽/行高表头分隔线（单击拖拽调宽/调高，双击自动适配最佳列宽/行高）
+        if let Some((col, _)) = snap.hit_test_col_resize(event.position) {
+            if self.cell_editing {
+                let text = self.formula_input.read(cx).text().to_string();
+                self.commit_active_cell_input(text, 0, 0, window, cx);
+            }
+            if event.click_count >= 2 {
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                    let fitted = sheet.state.auto_fit_col_width(sheet.active_sheet, col);
+                    self.status_hint = format!(
+                        "已自动调整 {} 列宽为 {:.0} px ({:.1} 字符)",
+                        col_to_name(col),
+                        fitted,
+                        fitted / 9.0
+                    );
+                }
+                self.record_wal("auto_fit_col", serde_json::json!({ "col": col }));
+                cx.notify();
+                return;
+            }
+            let init_w = match self.current_tab() {
+                DocumentTab::Sheet(sheet) => sheet.state.col_width_px(sheet.active_sheet, col),
+                DocumentTab::Doc(_) => DEFAULT_COL_WIDTH_PX,
+            };
+            let lx = f32::from(event.position.x - snap.bounds.left());
+            self.resizing_col = Some((col, f32::from(event.position.x), init_w));
+            self.resize_guide = Some(ResizeGuide::Col { x: lx });
+            self.grid_hover_cursor = Some(CursorStyle::ResizeColumn);
+            self.status_hint = format!(
+                "调整 {} 列宽: {:.0} px ({:.1} 字符)",
+                col_to_name(col),
+                init_w,
+                init_w / 9.0
+            );
+            cx.notify();
+            return;
+        }
+
+        if let Some((row, _)) = snap.hit_test_row_resize(event.position) {
+            if self.cell_editing {
+                let text = self.formula_input.read(cx).text().to_string();
+                self.commit_active_cell_input(text, 0, 0, window, cx);
+            }
+            if event.click_count >= 2 {
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                    let fitted = sheet.state.auto_fit_row_height(sheet.active_sheet, row);
+                    self.status_hint = format!(
+                        "已自动调整第 {} 行高为 {:.0} px ({:.1} 磅)",
+                        row + 1,
+                        fitted,
+                        fitted / 1.5625
+                    );
+                }
+                self.record_wal("auto_fit_row", serde_json::json!({ "row": row }));
+                cx.notify();
+                return;
+            }
+            let init_h = match self.current_tab() {
+                DocumentTab::Sheet(sheet) => sheet.state.row_height_px(sheet.active_sheet, row),
+                DocumentTab::Doc(_) => DEFAULT_ROW_HEIGHT_PX,
+            };
+            let ly = f32::from(event.position.y - snap.bounds.top());
+            self.resizing_row = Some((row, f32::from(event.position.y), init_h));
+            self.resize_guide = Some(ResizeGuide::Row { y: ly });
+            self.grid_hover_cursor = Some(CursorStyle::ResizeRow);
+            self.status_hint = format!(
+                "调整第 {} 行高: {:.0} px ({:.1} 磅)",
+                row + 1,
+                init_h,
+                init_h / 1.5625
+            );
+            cx.notify();
+            return;
+        }
+
         // 1. 优先命中自动筛选表头下拉按钮
         if let Some(col) = snap.hit_test_filter_button(event.position) {
             self.filter_popup_col = if self.filter_popup_col == Some(col) {
@@ -321,17 +402,84 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 表格画布鼠标拖动（区分智能填充柄预览与常规框选）。
+    /// 表格画布鼠标移动（动态切换列宽/行高调整光标，或驱动实时列宽/行高拖拽、智能填充柄与框选）。
     pub(super) fn on_grid_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.dragging() {
+        let snap = self.grid_layout.borrow().clone();
+
+        if let Some((col, start_x, init_w)) = self.resizing_col {
+            if !event.dragging() {
+                self.resizing_col = None;
+                self.resize_guide = None;
+                cx.notify();
+                return;
+            }
+            let dx = f32::from(event.position.x) - start_x;
+            let mut updated_w = init_w;
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                let z = sheet.zoom.clamp(0.5, 2.5);
+                updated_w = (init_w + dx / z).clamp(24.0, 600.0);
+                sheet.state.set_col_width_px(sheet.active_sheet, col, updated_w);
+            }
+            let lx = f32::from(event.position.x - snap.bounds.left()).max(46.0);
+            self.resize_guide = Some(ResizeGuide::Col { x: lx });
+            self.status_hint = format!(
+                "列 {} 宽度: {:.0} px ({:.1} 字符)",
+                col_to_name(col),
+                updated_w,
+                updated_w / 9.0
+            );
+            cx.notify();
             return;
         }
-        let snap = self.grid_layout.borrow().clone();
+
+        if let Some((row, start_y, init_h)) = self.resizing_row {
+            if !event.dragging() {
+                self.resizing_row = None;
+                self.resize_guide = None;
+                cx.notify();
+                return;
+            }
+            let dy = f32::from(event.position.y) - start_y;
+            let mut updated_h = init_h;
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                let z = sheet.zoom.clamp(0.5, 2.5);
+                updated_h = (init_h + dy / z).clamp(16.0, 400.0);
+                sheet.state.set_row_height_px(sheet.active_sheet, row, updated_h);
+            }
+            let ly = f32::from(event.position.y - snap.bounds.top()).max(24.0);
+            self.resize_guide = Some(ResizeGuide::Row { y: ly });
+            self.status_hint = format!(
+                "第 {} 行高: {:.0} px ({:.1} 磅)",
+                row + 1,
+                updated_h,
+                updated_h / 1.5625
+            );
+            cx.notify();
+            return;
+        }
+
+        if !event.dragging() {
+            let next_cursor = if snap.hit_test_col_resize(event.position).is_some() {
+                Some(CursorStyle::ResizeColumn)
+            } else if snap.hit_test_row_resize(event.position).is_some() {
+                Some(CursorStyle::ResizeRow)
+            } else if snap.hit_test_fill_handle(event.position) {
+                Some(CursorStyle::Crosshair)
+            } else {
+                None
+            };
+            if self.grid_hover_cursor != next_cursor {
+                self.grid_hover_cursor = next_cursor;
+                cx.notify();
+            }
+            return;
+        }
+
         if self.fill_dragging {
             if let Some(coord) = snap.hit_test_cell(event.position)
                 && let DocumentTab::Sheet(sheet) = self.current_tab()
@@ -357,13 +505,51 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 结束鼠标框选、提交智能填充柄扩展或落地格式刷样式。
+    /// 结束列宽/行高拖拽、鼠标框选、提交智能填充柄扩展或落地格式刷样式。
     pub(super) fn on_grid_mouse_up(
         &mut self,
         _: &MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((col, _, _)) = self.resizing_col.take() {
+            self.resize_guide = None;
+            if let DocumentTab::Sheet(sheet) = self.current_tab() {
+                let w = sheet.state.col_width_px(sheet.active_sheet, col);
+                self.record_wal(
+                    "resize_col",
+                    serde_json::json!({ "col": col, "width_px": w }),
+                );
+                self.status_hint = format!(
+                    "已调整 {} 列宽为 {:.0} px ({:.1} 字符)",
+                    col_to_name(col),
+                    w,
+                    w / 9.0
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some((row, _, _)) = self.resizing_row.take() {
+            self.resize_guide = None;
+            if let DocumentTab::Sheet(sheet) = self.current_tab() {
+                let h = sheet.state.row_height_px(sheet.active_sheet, row);
+                self.record_wal(
+                    "resize_row",
+                    serde_json::json!({ "row": row, "height_px": h }),
+                );
+                self.status_hint = format!(
+                    "已调整第 {} 行高为 {:.0} px ({:.1} 磅)",
+                    row + 1,
+                    h,
+                    h / 1.5625
+                );
+            }
+            cx.notify();
+            return;
+        }
+
         if self.fill_dragging {
             self.fill_dragging = false;
             if let Some(preview) = self.fill_preview.take() {

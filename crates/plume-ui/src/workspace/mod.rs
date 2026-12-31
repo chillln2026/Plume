@@ -24,7 +24,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px, rgb,
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use plume_core::{CellStyle, WalJournal, WalRecord};
 use plume_doc::WordDocument;
@@ -33,7 +34,7 @@ use plume_sheet::{CellCoord, CellRange, SheetDocument};
 
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::native_dialog::default_wal_journal_path;
-use crate::sheet_canvas::GridLayoutSnapshot;
+use crate::sheet_canvas::{GridLayoutSnapshot, ResizeGuide};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{OfficeMode, OfficeTheme};
 
@@ -200,6 +201,14 @@ pub struct PlumeWorkspace {
     editing_coord: CellCoord,
     /// 表格鼠标拖选状态标志。
     grid_dragging: bool,
+    /// 正在拖拽列标题右侧分隔线调宽：`(列索引, 起始鼠标 X, 起始未缩放列宽 px)`。
+    resizing_col: Option<(u32, f32, f32)>,
+    /// 正在拖拽行号底部分隔线调高：`(行索引, 起始鼠标 Y, 起始未缩放行高 px)`。
+    resizing_row: Option<(u32, f32, f32)>,
+    /// 列宽/行高拖拽时的全画布虚线辅助指示线。
+    resize_guide: Option<ResizeGuide>,
+    /// 表格画布动态悬停光标（列分隔线 `↔` / 行分隔线 `↕` / 默认网格光标）。
+    grid_hover_cursor: Option<CursorStyle>,
     /// 智能填充柄是否正在拖拽。
     fill_dragging: bool,
     /// 智能填充柄拖拽过程中的虚线预览目标区域。
@@ -483,6 +492,10 @@ impl PlumeWorkspace {
             cell_editing: false,
             editing_coord: CellCoord::new(2, 4),
             grid_dragging: false,
+            resizing_col: None,
+            resizing_row: None,
+            resize_guide: None,
+            grid_hover_cursor: None,
             fill_dragging: false,
             fill_preview: None,
             format_painter: None,

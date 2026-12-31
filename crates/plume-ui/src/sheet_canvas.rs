@@ -34,7 +34,16 @@ const FORMULA_REF_PALETTE: [(u32, u32); 6] = [
     (0x16A34A, 0x16A34A1A), // 绿
 ];
 
-/// 单帧可见视口几何快照（含 4 象限冻结窗格分界与填充柄/筛选按钮命中框）。
+/// 拖拽表头列宽或行高分隔线时的实时辅助指示线坐标（相对画布左上角）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResizeGuide {
+    /// 列宽调整垂直辅助线（画布局部 X 坐标）。
+    Col { x: f32 },
+    /// 行高调整水平辅助线（画布局部 Y 坐标）。
+    Row { y: f32 },
+}
+
+/// 单帧可见视口几何快照（含 4 象限冻结窗格分界与填充柄/筛选按钮/行列调宽命中框）。
 #[derive(Debug, Clone, Default)]
 pub struct GridLayoutSnapshot {
     /// 画布在窗口中的绝对边界。
@@ -114,6 +123,58 @@ impl GridLayoutSnapshot {
             .map(|(r, _, _)| *r)
     }
 
+    /// 判断鼠标是否点击在列标题右侧分隔线上（±4.5px 抓握区），命中返回 `(列索引, 当前缩放后列宽)`。
+    pub fn hit_test_col_resize(&self, pos: Point<Pixels>) -> Option<(u32, f32)> {
+        let lx = f32::from(pos.x - self.bounds.left());
+        let ly = f32::from(pos.y - self.bounds.top());
+        if lx < ROW_HEADER_WIDTH || ly < 0.0 || ly >= COL_HEADER_HEIGHT {
+            return None;
+        }
+        const TOL: f32 = 4.5;
+        for &(c, x0, x1) in &self.frozen_col_spans {
+            if (lx - x1).abs() <= TOL {
+                return Some((c, (x1 - x0).max(16.0)));
+            }
+        }
+        let list = if self.scroll_col_spans.is_empty() {
+            &self.col_spans
+        } else {
+            &self.scroll_col_spans
+        };
+        for &(c, x0, x1) in list {
+            if x1 >= self.freeze_x - TOL && (lx - x1).abs() <= TOL {
+                return Some((c, (x1 - x0).max(16.0)));
+            }
+        }
+        None
+    }
+
+    /// 判断鼠标是否点击在行号标题底部分隔线上（±4.5px 抓握区），命中返回 `(行索引, 当前缩放后行高)`。
+    pub fn hit_test_row_resize(&self, pos: Point<Pixels>) -> Option<(u32, f32)> {
+        let lx = f32::from(pos.x - self.bounds.left());
+        let ly = f32::from(pos.y - self.bounds.top());
+        if lx < 0.0 || lx >= ROW_HEADER_WIDTH || ly < COL_HEADER_HEIGHT {
+            return None;
+        }
+        const TOL: f32 = 4.5;
+        for &(r, y0, y1) in &self.frozen_row_spans {
+            if (ly - y1).abs() <= TOL {
+                return Some((r, (y1 - y0).max(14.0)));
+            }
+        }
+        let list = if self.scroll_row_spans.is_empty() {
+            &self.row_spans
+        } else {
+            &self.scroll_row_spans
+        };
+        for &(r, y0, y1) in list {
+            if y1 >= self.freeze_y - TOL && (ly - y1).abs() <= TOL {
+                return Some((r, (y1 - y0).max(14.0)));
+            }
+        }
+        None
+    }
+
     /// 判断鼠标是否点击在列标题上。
     pub fn hit_test_col_header(&self, pos: Point<Pixels>) -> Option<u32> {
         let lx = f32::from(pos.x - self.bounds.left());
@@ -184,6 +245,8 @@ pub struct SheetPaintPayload {
     pub formula_refs: Vec<FormulaRefHighlight>,
     /// 智能填充柄拖拽过程中的虚线预览目标区域。
     pub fill_preview: Option<CellRange>,
+    /// 拖拽表头调整列宽/行高时的实时虚线辅助线。
+    pub resize_guide: Option<ResizeGuide>,
     /// 滚动区水平子像素偏移。
     pub sub_scroll_x: f32,
     /// 滚动区垂直子像素偏移。
@@ -201,7 +264,7 @@ impl SheetPaintPayload {
         Self::capture_with_overlays(doc, theme, est_viewport_w, est_viewport_h, Vec::new(), None)
     }
 
-    /// 完整捕获接口（支持公式彩色引用高亮与智能填充柄拖拽预览）。
+    /// 完整捕获接口（支持公式彩色引用高亮、智能填充柄预览与行列调宽辅助线）。
     pub fn capture_with_overlays(
         doc: &SheetDocument,
         theme: OfficeTheme,
@@ -209,6 +272,27 @@ impl SheetPaintPayload {
         est_viewport_h: f32,
         formula_refs: Vec<FormulaRefHighlight>,
         fill_preview: Option<CellRange>,
+    ) -> Self {
+        Self::capture_with_overlays_and_guide(
+            doc,
+            theme,
+            est_viewport_w,
+            est_viewport_h,
+            formula_refs,
+            fill_preview,
+            None,
+        )
+    }
+
+    /// 完整捕获接口（附带列宽/行高拖拽辅助线）。
+    pub fn capture_with_overlays_and_guide(
+        doc: &SheetDocument,
+        theme: OfficeTheme,
+        est_viewport_w: f32,
+        est_viewport_h: f32,
+        formula_refs: Vec<FormulaRefHighlight>,
+        fill_preview: Option<CellRange>,
+        resize_guide: Option<ResizeGuide>,
     ) -> Self {
         let zoom = doc.zoom.clamp(0.5, 2.5);
         let sheet_idx = doc.active_sheet;
@@ -239,16 +323,50 @@ impl SheetPaintPayload {
             }
         }
 
-        // 2. O(1) 定位滚动起始列与起始行（从 frozen_cols / frozen_rows 之后起算）
-        let scroll_col_offset = ((doc.scroll_x.max(0.0) / def_col).floor() as u32)
-            .min(MAX_COLS.saturating_sub(frozen_cols + 1));
-        let first_scroll_col = frozen_cols + scroll_col_offset;
-        let sub_scroll_x = doc.scroll_x.max(0.0) - (scroll_col_offset as f32 * def_col);
+        // 2. 定位滚动起始列与起始行（存在自定义列宽时精确累加实际列宽，避免宽列横向滚动错位；10万行仍走 O(1) 快速路径）
+        let target_sx = doc.scroll_x.max(0.0);
+        let (first_scroll_col, sub_scroll_x) = if doc.state.has_custom_col_widths(sheet_idx)
+            && target_sx < 60_000.0
+        {
+            let mut c = frozen_cols;
+            let mut acc = 0.0f32;
+            while c + 1 < MAX_COLS {
+                let w = doc.state.col_width_px(sheet_idx, c) * zoom;
+                if w > 0.0 && acc + w > target_sx {
+                    break;
+                }
+                acc += w;
+                c += 1;
+            }
+            (c, (target_sx - acc).max(0.0))
+        } else {
+            let offset = ((target_sx / def_col).floor() as u32)
+                .min(MAX_COLS.saturating_sub(frozen_cols + 1));
+            (frozen_cols + offset, target_sx - offset as f32 * def_col)
+        };
 
-        let scroll_row_offset = ((doc.scroll_y.max(0.0) / def_row).floor() as u32)
-            .min(MAX_ROWS.saturating_sub(frozen_rows + 1));
-        let first_scroll_row = frozen_rows + scroll_row_offset;
-        let sub_scroll_y = doc.scroll_y.max(0.0) - (scroll_row_offset as f32 * def_row);
+        let target_sy = doc.scroll_y.max(0.0);
+        let max_custom_r = doc.state.max_custom_row(sheet_idx);
+        let (first_scroll_row, sub_scroll_y) = if max_custom_r > 0
+            && max_custom_r <= 2000
+            && target_sy < (max_custom_r as f32 + 20.0) * def_row * 2.0
+        {
+            let mut r = frozen_rows;
+            let mut acc = 0.0f32;
+            while r + 1 < MAX_ROWS {
+                let h = doc.state.row_height_px(sheet_idx, r) * zoom;
+                if h > 0.0 && acc + h > target_sy {
+                    break;
+                }
+                acc += h;
+                r += 1;
+            }
+            (r, (target_sy - acc).max(0.0))
+        } else {
+            let offset = ((target_sy / def_row).floor() as u32)
+                .min(MAX_ROWS.saturating_sub(frozen_rows + 1));
+            (frozen_rows + offset, target_sy - offset as f32 * def_row)
+        };
 
         let max_w = (est_viewport_w - ROW_HEADER_WIDTH - frozen_w).max(800.0) + 240.0;
         let max_h = (est_viewport_h - COL_HEADER_HEIGHT - frozen_h).max(600.0) + 180.0;
@@ -330,6 +448,7 @@ impl SheetPaintPayload {
             auto_filter: doc.auto_filter().cloned(),
             formula_refs,
             fill_preview,
+            resize_guide,
             sub_scroll_x,
             sub_scroll_y,
         }
@@ -795,6 +914,34 @@ fn paint_spreadsheet(
         ),
         p.theme.border_subtle,
     ));
+
+    // 列宽/行高拖拽时的全画布实时虚线辅助指示线
+    if let Some(guide) = p.resize_guide {
+        match guide {
+            ResizeGuide::Col { x } => {
+                let gx = snap_px(ox + x, scale);
+                window.paint_quad(quad(
+                    Bounds::new(point(gx, bounds.top()), size(px(1.5), bounds.size.height)),
+                    px(0.0),
+                    gpui::transparent_black(),
+                    px(1.5),
+                    p.theme.accent,
+                    BorderStyle::Dashed,
+                ));
+            }
+            ResizeGuide::Row { y } => {
+                let gy = snap_px(oy + y, scale);
+                window.paint_quad(quad(
+                    Bounds::new(point(bounds.left(), gy), size(bounds.size.width, px(1.5))),
+                    px(0.0),
+                    gpui::transparent_black(),
+                    px(1.5),
+                    p.theme.accent,
+                    BorderStyle::Dashed,
+                ));
+            }
+        }
+    }
 }
 
 /// 绘制单个象限的单元格背景、数据条、网格线、文字与合并单元格。
@@ -848,14 +995,51 @@ fn paint_quadrant(
             }
         }
 
-        // 3. 普通单元格文字
+        // 3. 普通单元格文字（遵循 Excel/WPS 规则：右侧相邻为空时允许左对齐文本自然溢出，右侧非空时严格裁剪在格内）
         for &(r, y0, y1) in row_spans {
-            for &(c, x0, x1) in col_spans {
+            for (ci, &(c, x0, x1)) in col_spans.iter().enumerate() {
                 if p.merged_regions.iter().any(|m| m.contains(r, c)) {
                     continue;
                 }
                 if let Some(cell) = p.cell_map.get(&(r, c)) {
-                    paint_cell_text(cell, ox + x0, oy + y0, x1 - x0, y1 - y0, p.zoom, p.theme, window, cx);
+                    let eff_align = match cell.h_align {
+                        HorizontalAlign::General => {
+                            if cell.is_numeric {
+                                HorizontalAlign::Right
+                            } else {
+                                HorizontalAlign::Left
+                            }
+                        }
+                        other => other,
+                    };
+                    let mut clip_right = x1;
+                    if matches!(eff_align, HorizontalAlign::Left | HorizontalAlign::General)
+                        && !cell.wrap_text
+                    {
+                        for &(nc, _, nx1) in col_spans.iter().skip(ci + 1) {
+                            let occupied = p
+                                .cell_map
+                                .get(&(r, nc))
+                                .is_some_and(|d| !d.text.is_empty())
+                                || p.merged_regions.iter().any(|m| m.contains(r, nc));
+                            if occupied {
+                                break;
+                            }
+                            clip_right = nx1;
+                        }
+                    }
+                    paint_cell_text(
+                        cell,
+                        ox + x0,
+                        oy + y0,
+                        x1 - x0,
+                        clip_right - x0,
+                        y1 - y0,
+                        p.zoom,
+                        p.theme,
+                        window,
+                        cx,
+                    );
                 }
             }
         }
@@ -871,7 +1055,7 @@ fn paint_quadrant(
                 window.paint_quad(fill(rect, p.theme.surface_white));
                 if let Some(cell) = p.cell_map.get(&(m.start_row, m.start_col)) {
                     paint_cell_background_and_bar(cell, ox + mx, oy + my, mw, mh, scale, window);
-                    paint_cell_text(cell, ox + mx, oy + my, mw, mh, p.zoom, p.theme, window, cx);
+                    paint_cell_text(cell, ox + mx, oy + my, mw, mw, mh, p.zoom, p.theme, window, cx);
                 }
                 if p.show_gridlines {
                     window.paint_quad(quad(
@@ -929,13 +1113,14 @@ fn paint_cell_background_and_bar(
     }
 }
 
-/// 在给定单元格矩形内执行 DirectWrite 文字整形与裁剪绘制。
+/// 在给定单元格矩形内执行 DirectWrite 文字整形与裁剪绘制（支持空邻格溢出与自动换行）。
 #[allow(clippy::too_many_arguments)]
 fn paint_cell_text(
     cell: &CellRenderData,
     x: f32,
     y: f32,
     w: f32,
+    clip_w: f32,
     h: f32,
     zoom: f32,
     theme: OfficeTheme,
@@ -947,9 +1132,9 @@ fn paint_cell_text(
     }
     let cell_bounds = Bounds::new(
         point(px(x + 1.0), px(y + 1.0)),
-        size(px((w - 2.0).max(0.0)), px((h - 2.0).max(0.0))),
+        size(px((clip_w - 2.0).max(0.0)), px((h - 2.0).max(0.0))),
     );
-    let pad_x = 6.0 * zoom;
+    let pad_x = (6.0 * zoom).min((w * 0.18).max(2.0));
     let font_size = px((cell.font_size_pt * 1.18 * zoom).clamp(8.0, 48.0));
 
     let mut f = font(cell.font_family.clone());
@@ -980,9 +1165,6 @@ fn paint_cell_text(
         underline,
         strikethrough: None,
     };
-    let shaped = window
-        .text_system()
-        .shape_line(text, font_size, &[run], None);
 
     let effective_align = match cell.h_align {
         HorizontalAlign::General => {
@@ -994,12 +1176,52 @@ fn paint_cell_text(
         }
         other => other,
     };
+    let line_h = font_size * 1.25;
+
+    if cell.wrap_text && w > pad_x * 2.0 + 8.0 {
+        let wrap_w = px((w - pad_x * 2.0).max(12.0));
+        if let Ok(lines) = window
+            .text_system()
+            .shape_text(text, font_size, &[run], Some(wrap_w), None)
+        {
+            let align = match effective_align {
+                HorizontalAlign::Center => TextAlign::Center,
+                HorizontalAlign::Right => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            let total_h: Pixels = lines
+                .iter()
+                .map(|l| l.size(line_h).height)
+                .fold(px(0.0), |a, b| a + b);
+            let mut cur_y = px(y) + ((px(h) - total_h) * 0.5).max(px(2.0));
+            let wrap_box = Bounds::new(point(px(x + pad_x), px(y)), size(wrap_w, px(h)));
+            window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
+                for wl in lines {
+                    let lh_block = wl.size(line_h).height;
+                    let _ = wl.paint(
+                        point(px(x + pad_x), cur_y),
+                        line_h,
+                        align,
+                        Some(wrap_box),
+                        window,
+                        cx,
+                    );
+                    cur_y += lh_block;
+                }
+            });
+            return;
+        }
+        return;
+    }
+
+    let shaped = window
+        .text_system()
+        .shape_line(text, font_size, &[run], None);
     let text_x = match effective_align {
         HorizontalAlign::Right => px(x + w - pad_x) - shaped.width,
         HorizontalAlign::Center => px(x) + (px(w) - shaped.width) * 0.5,
         _ => px(x + pad_x),
     };
-    let line_h = font_size * 1.25;
     let text_y = px(y) + ((px(h) - line_h) * 0.5).max(px(1.0));
 
     window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {

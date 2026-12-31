@@ -33,16 +33,19 @@ impl PlumeWorkspace {
                     Vec::new()
                 };
 
-                let payload = SheetPaintPayload::capture_with_overlays(
+                let payload = SheetPaintPayload::capture_with_overlays_and_guide(
                     sheet,
                     theme,
                     f32::from(vp.width),
                     f32::from(vp.height),
                     formula_refs,
                     self.fill_preview,
+                    self.resize_guide,
                 );
                 let grid_canvas = build_sheet_canvas(payload, self.grid_layout.clone());
-                let grid_cursor = if self.format_painter.is_some() {
+                let grid_cursor = if let Some(c) = self.grid_hover_cursor {
+                    c
+                } else if self.format_painter.is_some() {
                     CursorStyle::PointingHand
                 } else {
                     CursorStyle::Crosshair

@@ -501,6 +501,10 @@ impl PlumeWorkspace {
         self.format_painter_locked = false;
         self.fill_dragging = false;
         self.fill_preview = None;
+        self.resizing_col = None;
+        self.resizing_row = None;
+        self.resize_guide = None;
+        self.grid_hover_cursor = None;
         self.renaming_sheet_idx = None;
         self.active_tab = idx;
         // 切换模式时若原 RibbonTab 在新模式不存在则回退至“开始”

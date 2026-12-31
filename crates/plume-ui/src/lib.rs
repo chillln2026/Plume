@@ -108,5 +108,21 @@ mod tests {
             )),
             Some(10)
         );
+        // 命中冻结列 A 右侧分隔线（调宽手柄）
+        assert_eq!(
+            snap.hit_test_col_resize(point(
+                px(10.0 + ROW_HEADER_WIDTH + 90.0),
+                px(20.0 + 10.0),
+            )),
+            Some((0, 90.0))
+        );
+        // 命中冻结行 1 底部分隔线（调高手柄）
+        assert_eq!(
+            snap.hit_test_row_resize(point(
+                px(10.0 + 16.0),
+                px(20.0 + COL_HEADER_HEIGHT + 24.0),
+            )),
+            Some((0, 24.0))
+        );
     }
 }

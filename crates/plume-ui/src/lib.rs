@@ -1,5 +1,6 @@
 //! Plume Office GPUI 原生界面层：经典 WPS 7 区双模式主框架、虚拟化表格画布与 A4 文档画布。
 
+pub mod clipboard;
 pub mod doc_canvas;
 pub mod native_dialog;
 pub mod sheet_canvas;

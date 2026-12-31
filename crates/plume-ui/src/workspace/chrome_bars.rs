@@ -265,6 +265,9 @@ impl PlumeWorkspace {
     pub(super) fn render_context_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
         match self.current_tab() {
             DocumentTab::Sheet(sheet) => {
+                if !sheet.show_formula_bar {
+                    return div().into_any_element();
+                }
                 let name_box = if sheet.selection.is_single() {
                     sheet.active_cell.to_a1()
                 } else {

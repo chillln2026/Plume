@@ -495,6 +495,7 @@ impl PlumeWorkspace {
         self.doc_editing_para = None;
         self.doc_editing_table_cell = None;
         self.doc_find_open = false;
+        self.sheet_comment_open = false;
         self.file_menu_open = false;
         self.filter_popup_col = None;
         self.format_painter = None;
@@ -958,4 +959,235 @@ impl PlumeWorkspace {
         }
         cx.notify();
     }
+
+    // ==================== 表格查找替换与批注编辑 ====================
+
+    /// 在电子表格中查找并跳转至第 `delta` 步匹配单元格（同时滚动视口确保可见）。
+    pub(super) fn sheet_find_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            cx.notify();
+            return;
+        }
+        let cs = self.doc_find_case_sensitive;
+        let hits = match self.current_tab() {
+            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            DocumentTab::Doc(_) => Vec::new(),
+        };
+        if hits.is_empty() {
+            self.doc_find_active_match = 0;
+            self.status_hint = format!("表格中未找到「{query}」");
+            cx.notify();
+            return;
+        }
+        let cur = self.doc_find_active_match.min(hits.len() - 1) as isize;
+        let next_idx = (cur + delta).rem_euclid(hits.len() as isize) as usize;
+        self.doc_find_active_match = next_idx;
+        let target = hits[next_idx];
+        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            s.active_cell = target;
+            s.selection = plume_sheet::CellRange::single(target);
+            let cell_top = target.row as f32 * plume_sheet::DEFAULT_ROW_HEIGHT_PX * s.zoom;
+            let cell_left = target.col as f32 * plume_sheet::DEFAULT_COL_WIDTH_PX * s.zoom;
+            if cell_top < s.scroll_y || cell_top > s.scroll_y + 420.0 {
+                s.scroll_y = (cell_top - 120.0).max(0.0);
+            }
+            if cell_left < s.scroll_x || cell_left > s.scroll_x + 860.0 {
+                s.scroll_x = (cell_left - 160.0).max(0.0);
+            }
+        }
+        self.sync_formula_bar_from_active_cell(Some(window), cx);
+        self.status_hint = format!(
+            "查找「{query}」：{}/{}（{}）",
+            next_idx + 1,
+            hits.len(),
+            target.to_a1()
+        );
+        cx.notify();
+    }
+
+    /// 替换电子表格当前命中单元格内的匹配文本。
+    pub(super) fn sheet_replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.doc_replace_input.read(cx).text().to_string();
+        let cs = self.doc_find_case_sensitive;
+        let hits = match self.current_tab() {
+            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            DocumentTab::Doc(_) => Vec::new(),
+        };
+        let Some(&target) = hits.get(self.doc_find_active_match).or_else(|| hits.first()) else {
+            self.status_hint = format!("未找到可替换的「{query}」");
+            cx.notify();
+            return;
+        };
+        let mut ok = false;
+        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            let raw = s.state.get_cell_input(s.active_sheet, target.row, target.col);
+            let next = replace_substring(&raw, &query, &replacement, cs);
+            if next != raw && s.commit_cell_edit(target, next).is_ok() {
+                ok = true;
+            }
+        }
+        if ok {
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            self.status_hint = format!("已替换 {} 内容", target.to_a1());
+            self.sheet_find_step(0, window, cx);
+        } else {
+            self.status_hint = "当前命中单元为计算结果，未直接改写公式".to_string();
+            cx.notify();
+        }
+    }
+
+    /// 批量替换电子表格中所有命中单元格内容。
+    pub(super) fn sheet_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.doc_find_input.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.doc_replace_input.read(cx).text().to_string();
+        let cs = self.doc_find_case_sensitive;
+        let hits = match self.current_tab() {
+            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            DocumentTab::Doc(_) => Vec::new(),
+        };
+        let mut replaced = 0usize;
+        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            for target in hits {
+                let raw = s.state.get_cell_input(s.active_sheet, target.row, target.col);
+                let next = replace_substring(&raw, &query, &replacement, cs);
+                if next != raw && s.commit_cell_edit(target, next).is_ok() {
+                    replaced += 1;
+                }
+            }
+        }
+        self.sync_formula_bar_from_active_cell(Some(window), cx);
+        self.status_hint = if replaced > 0 {
+            format!("已批量替换表格中 {replaced} 个单元格")
+        } else {
+            format!("未找到可替换的「{query}」")
+        };
+        cx.notify();
+    }
+
+    /// 打开当前活动单元格的批注编辑器（有批注时载入原文，无批注时新建）。
+    pub(super) fn open_sheet_comment_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = match self.current_tab() {
+            DocumentTab::Sheet(s) => s
+                .state
+                .cell_comment(s.active_sheet, s.active_cell.row, s.active_cell.col)
+                .unwrap_or("")
+                .to_string(),
+            DocumentTab::Doc(_) => return,
+        };
+        self.sheet_comment_open = true;
+        self.sheet_comment_input.update(cx, |input, cx| {
+            input.set_text(existing, Some(window), cx);
+        });
+        let h = self.sheet_comment_input.focus_handle(cx);
+        window.focus(&h, cx);
+        window.prevent_default();
+        cx.notify();
+    }
+
+    /// 提交当前活动单元格批注文本。
+    pub(super) fn commit_sheet_comment(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sheet_comment_open = false;
+        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            let coord = s.active_cell;
+            s.state
+                .set_cell_comment(s.active_sheet, coord.row, coord.col, text.clone());
+            self.status_hint = if text.trim().is_empty() {
+                format!("已删除 {} 批注", coord.to_a1())
+            } else {
+                format!("已保存 {} 批注", coord.to_a1())
+            };
+        }
+        window.focus(&self.workspace_focus, cx);
+        cx.notify();
+    }
+
+    /// 在全部批注之间跳转（`delta = 1` 下一条 / `-1` 上一条）。
+    pub(super) fn step_sheet_comment(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let target_opt = match self.current_tab() {
+            DocumentTab::Sheet(s) => {
+                let mut coords: Vec<plume_sheet::CellCoord> = s
+                    .state
+                    .comments_map(s.active_sheet)
+                    .keys()
+                    .map(|&(r, c)| plume_sheet::CellCoord::new(r, c))
+                    .collect();
+                coords.sort_by_key(|c| (c.row, c.col));
+                if coords.is_empty() {
+                    None
+                } else {
+                    let cur = s.active_cell;
+                    let idx = if delta >= 0 {
+                        coords
+                            .iter()
+                            .position(|c| (c.row, c.col) > (cur.row, cur.col))
+                            .unwrap_or(0)
+                    } else {
+                        coords
+                            .iter()
+                            .rposition(|c| (c.row, c.col) < (cur.row, cur.col))
+                            .unwrap_or(coords.len() - 1)
+                    };
+                    Some((coords[idx], coords.len(), idx + 1))
+                }
+            }
+            DocumentTab::Doc(_) => None,
+        };
+        if let Some((coord, total, ord)) = target_opt {
+            if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                s.active_cell = coord;
+                s.selection = plume_sheet::CellRange::single(coord);
+                let comment_preview = s
+                    .state
+                    .cell_comment(s.active_sheet, coord.row, coord.col)
+                    .unwrap_or("")
+                    .to_string();
+                self.status_hint = format!(
+                    "批注 ({ord}/{total}) {}: {comment_preview}",
+                    coord.to_a1()
+                );
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+        } else {
+            self.status_hint = "当前工作表暂无批注".to_string();
+        }
+        cx.notify();
+    }
+}
+
+/// 区分或不区分大小写的子串替换辅助函数。
+fn replace_substring(src: &str, needle: &str, replacement: &str, case_sensitive: bool) -> String {
+    if needle.is_empty() {
+        return src.to_string();
+    }
+    if case_sensitive {
+        return src.replace(needle, replacement);
+    }
+    let lower_src = src.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    if lower_src.len() != src.len() {
+        return src.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    while let Some(pos) = lower_src[last..].find(&lower_needle) {
+        let abs = last + pos;
+        out.push_str(&src[last..abs]);
+        out.push_str(replacement);
+        last = abs + lower_needle.len();
+    }
+    out.push_str(&src[last..]);
+    out
 }

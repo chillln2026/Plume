@@ -29,6 +29,8 @@ impl PlumeWorkspace {
                     || self.formula_input.focus_handle(cx).is_focused(window);
                 let formula_refs = if editing_formula {
                     extract_formula_references(self.formula_input.read(cx).text())
+                } else if sheet.trace_precedents {
+                    extract_formula_references(&sheet.active_formula_bar_text())
                 } else {
                     Vec::new()
                 };
@@ -95,6 +97,22 @@ impl PlumeWorkspace {
                 if let Some(filter_col) = self.filter_popup_col {
                     container =
                         container.child(self.render_filter_popup_overlay(filter_col, theme, cx));
+                }
+
+                // 电子表格查找与替换浮动面板（Ctrl+F / 开始->查找）
+                if self.doc_find_open {
+                    let q = self.doc_find_input.read(cx).text().to_string();
+                    let match_total = sheet
+                        .state
+                        .find_all_matching_cells(sheet.active_sheet, &q, self.doc_find_case_sensitive)
+                        .len();
+                    container = container.child(self.render_doc_find_overlay(match_total, theme, cx));
+                }
+
+                // 单元格批注编辑器浮层（审阅->新建/编辑批注）
+                if self.sheet_comment_open {
+                    let a1 = sheet.active_cell.to_a1();
+                    container = container.child(self.render_sheet_comment_overlay(&a1, theme, cx));
                 }
 
                 container.into_any_element()
@@ -288,7 +306,13 @@ impl PlumeWorkspace {
                         "",
                         false,
                         theme,
-                        |this, _, cx| this.doc_find_step(-1, cx),
+                        |this, w, cx| {
+                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                                this.sheet_find_step(-1, w, cx);
+                            } else {
+                                this.doc_find_step(-1, cx);
+                            }
+                        },
                         cx,
                     ))
                     .child(Self::ribbon_icon_btn(
@@ -297,7 +321,13 @@ impl PlumeWorkspace {
                         "",
                         false,
                         theme,
-                        |this, _, cx| this.doc_find_step(1, cx),
+                        |this, w, cx| {
+                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                                this.sheet_find_step(1, w, cx);
+                            } else {
+                                this.doc_find_step(1, cx);
+                            }
+                        },
                         cx,
                     ))
                     .child(Self::ribbon_small_btn(
@@ -305,11 +335,15 @@ impl PlumeWorkspace {
                         "Aa",
                         cs_active,
                         theme,
-                        |this, _, cx| {
+                        |this, w, cx| {
                             this.doc_find_case_sensitive = !this.doc_find_case_sensitive;
                             this.doc_find_active_match = 0;
-                            this.sync_doc_find_focus_paragraph(cx);
-                            cx.notify();
+                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                                this.sheet_find_step(0, w, cx);
+                            } else {
+                                this.sync_doc_find_focus_paragraph(cx);
+                                cx.notify();
+                            }
                         },
                         cx,
                     )),
@@ -337,7 +371,13 @@ impl PlumeWorkspace {
                         "替换",
                         false,
                         theme,
-                        |this, _, cx| this.doc_replace_current(cx),
+                        |this, w, cx| {
+                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                                this.sheet_replace_current(w, cx);
+                            } else {
+                                this.doc_replace_current(cx);
+                            }
+                        },
                         cx,
                     ))
                     .child(Self::ribbon_small_btn(
@@ -345,7 +385,123 @@ impl PlumeWorkspace {
                         "全替换",
                         false,
                         theme,
-                        |this, _, cx| this.doc_replace_all(cx),
+                        |this, w, cx| {
+                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                                this.sheet_replace_all(w, cx);
+                            } else {
+                                this.doc_replace_all(cx);
+                            }
+                        },
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 渲染电子表格单元格批注浮动编辑气泡。
+    pub(super) fn render_sheet_comment_overlay(
+        &self,
+        cell_a1: &str,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("sheet-comment-editor")
+            .absolute()
+            .top(px(40.0))
+            .right(px(24.0))
+            .w(px(280.0))
+            .bg(gpui::rgb(0xFEFCE8))
+            .border_1()
+            .border_color(gpui::rgb(0xD97706))
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0x92400E))
+                            .child(lucide_icon(
+                                LucideIcon::MessageSquarePlus,
+                                13.0,
+                                gpui::rgb(0xD97706),
+                            ))
+                            .child(format!("单元格 {cell_a1} 批注")),
+                    )
+                    .child(
+                        div()
+                            .id("sheet-comment-close")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.sheet_comment_open = false;
+                                    w.focus(&this.workspace_focus, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_h(px(52.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(theme.surface_white)
+                    .border_1()
+                    .border_color(gpui::rgb(0xFCD34D))
+                    .child(self.sheet_comment_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(4.0))
+                    .child(Self::ribbon_small_btn(
+                        "sheet-comment-delete",
+                        "清空删除",
+                        false,
+                        theme,
+                        |this, w, cx| this.commit_sheet_comment(String::new(), w, cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "sheet-comment-save",
+                        "保存批注",
+                        true,
+                        theme,
+                        |this, w, cx| {
+                            let txt = this.sheet_comment_input.read(cx).text().to_string();
+                            this.commit_sheet_comment(txt, w, cx);
+                        },
                         cx,
                     )),
             )

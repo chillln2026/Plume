@@ -229,16 +229,20 @@ pub struct PlumeWorkspace {
     doc_editing_para: Option<usize>,
     /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
     doc_editing_table_cell: Option<(usize, usize, usize)>,
-    /// Word 查找与替换浮动工具栏是否展开。
+    /// 查找与替换浮动工具栏是否展开（表格/文字双模式共用）。
     doc_find_open: bool,
-    /// Word 查找关键字输入框实体。
+    /// 查找关键字输入框实体。
     doc_find_input: Entity<PlumeTextInput>,
-    /// Word 替换文本输入框实体。
+    /// 替换文本输入框实体。
     doc_replace_input: Entity<PlumeTextInput>,
-    /// Word 查找是否区分大小写。
+    /// 查找是否区分大小写。
     doc_find_case_sensitive: bool,
     /// 当前定位到的查找命中序号。
     doc_find_active_match: usize,
+    /// 表格批注编辑浮动气泡是否展开。
+    sheet_comment_open: bool,
+    /// 表格批注输入框实体。
+    sheet_comment_input: Entity<PlumeTextInput>,
     /// 状态栏即时提示消息（如保存成功、已撤销、公式插入等）。
     status_hint: String,
     /// 本地 WAL 预写日志器。
@@ -294,6 +298,13 @@ impl PlumeWorkspace {
         let doc_replace_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("替换为...", cx);
             input.font_size_px = 12.0;
+            input
+        });
+        let sheet_comment_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("输入单元格批注内容，Enter 保存...", cx);
+            input.font_size_px = 12.0;
+            input.multiline = true;
+            input.accent_color = rgb(0x1D6F42);
             input
         });
 
@@ -416,18 +427,26 @@ impl PlumeWorkspace {
             },
         );
 
-        // 订阅 Word 查找框与替换框事件
+        // 订阅 Word/Sheet 共用查找框与替换框事件
         let sub_doc_find = cx.subscribe_in(
             &doc_find_input,
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed(_) => {
                     this.doc_find_active_match = 0;
-                    this.sync_doc_find_focus_paragraph(cx);
-                    cx.notify();
+                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                        this.sheet_find_step(0, window, cx);
+                    } else {
+                        this.sync_doc_find_focus_paragraph(cx);
+                        cx.notify();
+                    }
                 }
                 TextInputEvent::Submitted(_) => {
-                    this.doc_find_step(1, cx);
+                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                        this.sheet_find_step(1, window, cx);
+                    } else {
+                        this.doc_find_step(1, cx);
+                    }
                 }
                 TextInputEvent::TabSubmitted { .. } => {
                     let h = this.doc_replace_input.focus_handle(cx);
@@ -451,7 +470,11 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
                 TextInputEvent::Submitted(_) => {
-                    this.doc_replace_current(cx);
+                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                        this.sheet_replace_current(window, cx);
+                    } else {
+                        this.doc_replace_current(cx);
+                    }
                 }
                 TextInputEvent::TabSubmitted { .. } => {
                     let h = this.doc_find_input.focus_handle(cx);
@@ -459,6 +482,29 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_find_open = false;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+                TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown => {}
+            },
+        );
+        let sub_sheet_comment = cx.subscribe_in(
+            &sheet_comment_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.commit_sheet_comment(val.clone(), window, cx);
+                }
+                TextInputEvent::TabSubmitted { value, .. } => {
+                    this.commit_sheet_comment(value.clone(), window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.sheet_comment_open = false;
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
@@ -511,6 +557,8 @@ impl PlumeWorkspace {
             doc_replace_input,
             doc_find_case_sensitive: false,
             doc_find_active_match: 0,
+            sheet_comment_open: false,
+            sheet_comment_input,
             status_hint: initial_status,
             wal,
             wal_entry_count,
@@ -522,6 +570,7 @@ impl PlumeWorkspace {
                 sub_sheet_rename,
                 sub_doc_find,
                 sub_doc_replace,
+                sub_sheet_comment,
             ],
         }
     }

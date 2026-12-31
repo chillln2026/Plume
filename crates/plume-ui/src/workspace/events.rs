@@ -43,7 +43,8 @@ impl PlumeWorkspace {
             || self.doc_input.focus_handle(cx).is_focused(window)
             || self.sheet_rename_input.focus_handle(cx).is_focused(window)
             || self.doc_find_input.focus_handle(cx).is_focused(window)
-            || self.doc_replace_input.focus_handle(cx).is_focused(window);
+            || self.doc_replace_input.focus_handle(cx).is_focused(window)
+            || self.sheet_comment_input.focus_handle(cx).is_focused(window);
 
         if ctrl {
             match ks.key.as_str() {
@@ -114,16 +115,12 @@ impl PlumeWorkspace {
                     return;
                 }
                 "f" => {
-                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
-                        self.open_doc_find_bar(false, window, cx);
-                        return;
-                    }
+                    self.open_doc_find_bar(false, window, cx);
+                    return;
                 }
                 "h" => {
-                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
-                        self.open_doc_find_bar(true, window, cx);
-                        return;
-                    }
+                    self.open_doc_find_bar(true, window, cx);
+                    return;
                 }
                 "enter" => {
                     if self.doc_editing_para.is_some() || self.doc_editing_table_cell.is_some() {
@@ -157,6 +154,7 @@ impl PlumeWorkspace {
             self.resize_guide = None;
             self.renaming_sheet_idx = None;
             self.doc_find_open = false;
+            self.sheet_comment_open = false;
             self.doc_editing_para = None;
             self.doc_editing_table_cell = None;
             cx.notify();

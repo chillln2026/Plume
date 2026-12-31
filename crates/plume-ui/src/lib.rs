@@ -60,6 +60,8 @@ mod tests {
     fn grid_layout_hit_testing_maps_cells_headers_frozen_and_fill_handle() {
         let snap = GridLayoutSnapshot {
             bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(800.0), px(600.0))),
+            row_header_w: ROW_HEADER_WIDTH,
+            col_header_h: COL_HEADER_HEIGHT,
             freeze_x: ROW_HEADER_WIDTH + 90.0,
             freeze_y: COL_HEADER_HEIGHT + 24.0,
             frozen_col_spans: vec![(0, ROW_HEADER_WIDTH, ROW_HEADER_WIDTH + 90.0)],

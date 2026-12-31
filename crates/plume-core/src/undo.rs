@@ -1,15 +1,17 @@
+//! 通用可撤销/重做命令栈与批量事务组合模块。
+
 use std::fmt::Debug;
 
 use anyhow::Result;
 
-/// Reversible editing command applied to a document or workbook `Target`.
+/// 可逆编辑命令接口，作用于文档或工作簿目标对象 `Target`。
 pub trait Command<Target>: Debug {
     fn label(&self) -> &str;
     fn execute(&mut self, target: &mut Target) -> Result<()>;
     fn undo(&mut self, target: &mut Target) -> Result<()>;
 }
 
-/// Groups multiple sub-commands into a single atomic Undo/Redo transaction.
+/// 将多条子命令打包为单次原子撤销/重做事务。
 #[derive(Debug)]
 pub struct BatchCommand<Target> {
     label: String,
@@ -49,7 +51,7 @@ impl<Target: Debug> Command<Target> for BatchCommand<Target> {
     }
 }
 
-/// Bounded Undo/Redo history stack with clean/dirty tracking relative to the last save point.
+/// 带深度上限的撤销/重做历史栈，精确追踪相对上次保存点的脏标记（`*`）。
 #[derive(Debug)]
 pub struct UndoStack<Target> {
     undo_stack: Vec<Box<dyn Command<Target>>>,
@@ -78,14 +80,14 @@ impl<Target> UndoStack<Target> {
         }
     }
 
-    /// Executes `cmd` against `target` and records it on the undo stack.
+    /// 执行命令并将其压入撤销历史栈。
     pub fn execute(&mut self, mut cmd: Box<dyn Command<Target>>, target: &mut Target) -> Result<()> {
         cmd.execute(target)?;
         self.push_executed(cmd);
         Ok(())
     }
 
-    /// Records a command whose mutation has already been applied to `target`.
+    /// 记录已提前应用于目标对象的命令。
     pub fn push_executed(&mut self, cmd: Box<dyn Command<Target>>) {
         self.redo_stack.clear();
         self.undo_stack.push(cmd);

@@ -1,15 +1,18 @@
+//! 全局去重样式池与中文字号映射表。
+
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-/// Compact 32-bit handle into the global deduplicated [`StylePool`].
+/// 全局去重样式池 [`StylePool`] 的 32 位紧凑句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct StyleId(pub u32);
 
 impl StyleId {
+    /// 默认样式句柄（宋体 11pt、无填充、常规对齐）。
     pub const DEFAULT: Self = Self(0);
 }
 
-/// Exact sRGB(+alpha) color value.
+/// 精确 sRGB（含 Alpha 通道）颜色值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColorRgb {
     pub r: u8,
@@ -45,7 +48,7 @@ impl ColorRgb {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
 
-    /// Parses `#RRGGBB`, `RRGGBB`, `#AARRGGBB`, or `AARRGGBB`.
+    /// 解析 `#RRGGBB`、`RRGGBB`、`#AARRGGBB` 或 `AARRGGBB` 格式颜色字符串。
     pub fn from_hex(s: &str) -> Option<Self> {
         let hex = s.trim().trim_start_matches('#');
         match hex.len() {
@@ -141,9 +144,9 @@ impl Borders {
     }
 }
 
-/// Complete visual and formatting style for a spreadsheet cell or text run.
-/// Font size is stored in tenths of a point (e.g. `110` = 11.0pt, `105` = 10.5pt / 五号)
-/// to ensure exact `Eq + Hash` deduplication.
+/// 单元格或文本片段的完整视觉与格式样式。
+/// 字号以 0.1 磅为单位存储（如 `110` 表示 11.0pt，`105` 表示五号 10.5pt），
+/// 以保证精确实现 `Eq + Hash` 去重。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CellStyle {
     pub font_family: String,
@@ -193,7 +196,7 @@ impl CellStyle {
     }
 }
 
-/// Deduplicating pool mapping [`CellStyle`] instances to compact [`StyleId`] handles.
+/// 全局去重样式池，将 [`CellStyle`] 映射为紧凑的 [`StyleId`] 句柄。
 #[derive(Debug, Clone)]
 pub struct StylePool {
     styles: Vec<CellStyle>,
@@ -258,7 +261,7 @@ impl StylePool {
     }
 }
 
-/// Standard Chinese typographic font sizes mapped to tenths of a point.
+/// 中文标准字号与 0.1 磅值的映射表。
 pub const CHINESE_FONT_SIZES: &[(&str, u16)] = &[
     ("初号", 420),
     ("小初", 360),
@@ -278,7 +281,7 @@ pub const CHINESE_FONT_SIZES: &[(&str, u16)] = &[
     ("八号", 50),
 ];
 
-/// Resolves a Chinese font size label (e.g. `"小四"`, `"五号"`) to tenths of a point.
+/// 将中文字号名称（如 `"小四"`、`"五号"`）解析为 0.1 磅值。
 pub fn chinese_font_size_to_tenth_pt(name: &str) -> Option<u16> {
     let trimmed = name.trim();
     CHINESE_FONT_SIZES
@@ -287,7 +290,7 @@ pub fn chinese_font_size_to_tenth_pt(name: &str) -> Option<u16> {
         .map(|(_, size)| *size)
 }
 
-/// Formats a size in tenths of a point as a Chinese label when exact, or numeric points otherwise.
+/// 将 0.1 磅字号格式化为显示标签（开启中文优先时精确匹配中文字号名）。
 pub fn format_font_size_label(tenth_pt: u16, prefer_chinese: bool) -> String {
     if prefer_chinese
         && let Some((label, _)) = CHINESE_FONT_SIZES.iter().find(|(_, sz)| *sz == tenth_pt)

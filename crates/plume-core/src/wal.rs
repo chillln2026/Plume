@@ -1,3 +1,5 @@
+//! 本地预写日志（WAL）自动备份模块，用于异常崩溃恢复。
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -7,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PlumeResult;
 
-/// A single persisted write-ahead log entry for crash recovery.
+/// 单条持久化预写日志记录。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WalRecord {
     pub seq: u64,
@@ -17,7 +19,7 @@ pub struct WalRecord {
     pub payload: serde_json::Value,
 }
 
-/// Append-only local WAL journal stored as newline-delimited JSON.
+/// 采用按行 JSON（NDJSON）格式追加写入的本地 WAL 日志器。
 #[derive(Debug)]
 pub struct WalJournal {
     path: PathBuf,
@@ -94,7 +96,7 @@ impl WalJournal {
         Ok(records)
     }
 
-    /// Truncates the WAL after the document has been durably saved.
+    /// 在文档已落盘保存后截断清空 WAL 检查点日志。
     pub fn checkpoint_clear(&mut self) -> PlumeResult<()> {
         if self.path.exists() {
             File::create(&self.path)?;

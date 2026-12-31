@@ -7,8 +7,8 @@ authors.workspace = true
 
 [dependencies]
 plume-core.workspace = true
-plume-ooxml.workspace = true
-ropey.workspace = true
+plume-io.workspace = true
+rdocx.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true

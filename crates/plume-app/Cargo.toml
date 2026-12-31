@@ -7,9 +7,9 @@ authors.workspace = true
 
 [dependencies]
 plume-core.workspace = true
+plume-io.workspace = true
 plume-sheet.workspace = true
 plume-doc.workspace = true
-plume-ooxml.workspace = true
 plume-ui.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

@@ -7,9 +7,9 @@ authors.workspace = true
 
 [dependencies]
 plume-core.workspace = true
+plume-io.workspace = true
 plume-sheet.workspace = true
 plume-doc.workspace = true
-plume-ooxml.workspace = true
 gpui.workspace = true
 unicode-segmentation.workspace = true
 rustc-hash.workspace = true

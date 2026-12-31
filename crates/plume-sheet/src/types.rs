@@ -249,3 +249,110 @@ pub struct SheetMetaInfo {
     /// 冻结列数。
     pub frozen_cols: u32,
 }
+
+/// 电子表格页面打印方向（对应 WPS 页面布局 -> 纸张方向）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageOrientation {
+    /// 纵向打印。
+    #[default]
+    Portrait,
+    /// 横向打印。
+    Landscape,
+}
+
+/// 电子表格纸张规格（对应 WPS 页面布局 -> 纸张大小）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PaperSizeKind {
+    #[default]
+    A4,
+    A3,
+    Letter,
+}
+
+impl PaperSizeKind {
+    /// 返回中文规格显示名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+            Self::Letter => "信纸",
+        }
+    }
+}
+
+/// 电子表格页边距预设（对应 WPS 页面布局 -> 页边距）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageMarginPreset {
+    #[default]
+    Normal,
+    Narrow,
+    Wide,
+}
+
+impl PageMarginPreset {
+    /// 返回中文预设名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "常规",
+            Self::Narrow => "窄边距",
+            Self::Wide => "宽边距",
+        }
+    }
+}
+
+/// 工作表页面打印配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetPageSetup {
+    pub orientation: PageOrientation,
+    pub paper_size: PaperSizeKind,
+    pub margins: PageMarginPreset,
+    /// 打印缩放百分比（默认 100%，`0` 表示“适应一页宽”）。
+    pub scale_percent: u16,
+    /// 是否将首行设为每页重复打印的顶端标题行。
+    pub repeat_header_row: bool,
+}
+
+impl Default for SheetPageSetup {
+    fn default() -> Self {
+        Self {
+            orientation: PageOrientation::Portrait,
+            paper_size: PaperSizeKind::A4,
+            margins: PageMarginPreset::Normal,
+            scale_percent: 100,
+            repeat_header_row: false,
+        }
+    }
+}
+
+/// 表格工作簿视图模式（对应 WPS 视图 -> 普通 / 分页预览）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SheetViewMode {
+    /// 普通网格视图。
+    #[default]
+    Normal,
+    /// 分页预览（叠加蓝色打印分页虚线与页码水印）。
+    PageBreakPreview,
+}
+
+/// 表格画布视觉护眼主题（对应 WPS 视图 -> 护眼模式 / 夜间模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SheetVisualTheme {
+    /// 标准纯白表格纸面。
+    #[default]
+    Default,
+    /// WPS 经典豆沙绿护眼底色。
+    EyeCare,
+    /// 低蓝光深色夜间模式。
+    Night,
+}
+
+/// 经典套用表格样式预设（对应 WPS 开始 -> 表格样式 / 插入 -> 表格）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableStylePreset {
+    /// 经典表格绿表头 + 淡绿斑马纹。
+    ClassicGreen,
+    /// 商务办公蓝表头 + 淡蓝斑马纹。
+    BusinessBlue,
+    /// 极简雅致灰表头 + 浅灰斑马纹。
+    SlateGray,
+}

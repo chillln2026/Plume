@@ -2,14 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use plume_core::{CellStyle, ColorRgb, Command, HorizontalAlign, PlumeResult, UndoStack};
+use anyhow::{Result, bail};
+use plume_core::{
+    CellStyle, ColorRgb, Command, HorizontalAlign, PlumeResult, UndoStack, VerticalAlign,
+};
+use rustc_hash::FxHashMap;
 
 use crate::cf::ConditionalFormatRule;
 use crate::formula::adjust_number_format_decimals;
 use crate::types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, MAX_COLS, MAX_ROWS, MergedRegion,
-    SelectionStats, SheetMetaInfo, SortKey,
+    SelectionStats, SheetMetaInfo, SheetViewMode, SheetVisualTheme, SortKey, TableStylePreset,
 };
 use crate::workbook::WorkbookState;
 
@@ -217,6 +220,20 @@ pub struct SheetDocument {
     pub zoom: f32,
     /// 是否显示网格线。
     pub show_gridlines: bool,
+    /// 是否显示顶部公式编辑栏（对应 WPS 视图 -> 编辑栏）。
+    pub show_formula_bar: bool,
+    /// 是否显示左侧行号与顶部列标（对应 WPS 视图 -> 显示行号列标）。
+    pub show_headers: bool,
+    /// WPS 经典阅读模式（聚光灯十字高亮当前活动单元格所在整行与整列）。
+    pub reading_mode: bool,
+    /// 是否在画布上常驻展开全部批注便签（对应 WPS 审阅 -> 显示所有批注）。
+    pub show_comments: bool,
+    /// 是否持续追踪显示当前活动公式单元格的前驱引用区域（对应 WPS 公式 -> 追踪引用单元格）。
+    pub trace_precedents: bool,
+    /// 视图模式（普通视图 / 分页预览）。
+    pub view_mode: SheetViewMode,
+    /// 视觉护眼主题（默认白底 / 护眼豆沙绿 / 夜间模式）。
+    pub visual_theme: SheetVisualTheme,
 }
 
 impl SheetDocument {
@@ -261,6 +278,13 @@ impl SheetDocument {
             scroll_y: 0.0,
             zoom: 1.0,
             show_gridlines: true,
+            show_formula_bar: true,
+            show_headers: true,
+            reading_mode: false,
+            show_comments: false,
+            trace_precedents: false,
+            view_mode: SheetViewMode::Normal,
+            visual_theme: SheetVisualTheme::Default,
         }
     }
 
@@ -286,8 +310,11 @@ impl SheetDocument {
         Ok(())
     }
 
-    /// 提交单元格编辑内容（写入撤销栈并即时重算公式）。
+    /// 提交单元格编辑内容（写入撤销栈并即时重算公式，受保护工作表会拦截修改）。
     pub fn commit_cell_edit(&mut self, coord: CellCoord, new_input: impl Into<String>) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
         let anchor = self.resolve_merge_anchor(coord);
         let new_input = new_input.into();
         let old_input = self
@@ -320,6 +347,9 @@ impl SheetDocument {
 
     /// 清空当前选区单元格内容（支持原子撤销）。
     pub fn clear_selection(&mut self) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
         let (tl, br) = self.selection.normalized();
         let max_r = br.row.min(tl.row.saturating_add(5000));
         let max_c = br.col.min(tl.col.saturating_add(256));
@@ -400,6 +430,397 @@ impl SheetDocument {
     /// 设置选区水平对齐方式。
     pub fn set_horizontal_align(&mut self, align: HorizontalAlign) -> Result<()> {
         self.modify_selection_style("设置对齐方式", |s| s.h_align = align)
+    }
+
+    /// 设置选区垂直对齐方式（顶对齐 / 垂直居中 / 底对齐）。
+    pub fn set_vertical_align(&mut self, align: VerticalAlign) -> Result<()> {
+        self.modify_selection_style("设置垂直对齐", |s| s.v_align = align)
+    }
+
+    /// 增大或减小选区字号（按 0.1 磅为单位步进，钳制在 8pt..=48pt）。
+    pub fn step_font_size(&mut self, delta_tenth_pt: i16) -> Result<()> {
+        let label = if delta_tenth_pt >= 0 {
+            "增大字号"
+        } else {
+            "减小字号"
+        };
+        self.modify_selection_style(label, |s| {
+            let cur = s.font_size_tenth_pt as i16;
+            s.font_size_tenth_pt = (cur + delta_tenth_pt).clamp(80, 480) as u16;
+        })
+    }
+
+    /// 设置选区字体族（如 `SimSun` / `Microsoft YaHei` / `SimHei` / `KaiTi`）。
+    pub fn set_font_family(&mut self, family: &str) -> Result<()> {
+        let fam = family.to_string();
+        self.modify_selection_style("切换字体", |s| s.font_family = fam.clone())
+    }
+
+    /// 为当前选区套用 WPS 风格表格样式（深色粗体表头 + 隔行斑马纹底色，支持原子撤销）。
+    pub fn apply_table_style(&mut self, preset: TableStylePreset) -> Result<()> {
+        let (tl, br) = self.selection.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(1000));
+        let max_c = br.col.min(tl.col.saturating_add(64));
+        let (hdr_bg, hdr_fg, stripe_bg) = match preset {
+            TableStylePreset::ClassicGreen => (
+                ColorRgb::from_u32_rgb(0x1D6F42),
+                ColorRgb::from_u32_rgb(0xFFFFFF),
+                ColorRgb::from_u32_rgb(0xEEF6F1),
+            ),
+            TableStylePreset::BusinessBlue => (
+                ColorRgb::from_u32_rgb(0x2B579A),
+                ColorRgb::from_u32_rgb(0xFFFFFF),
+                ColorRgb::from_u32_rgb(0xEDF3FB),
+            ),
+            TableStylePreset::SlateGray => (
+                ColorRgb::from_u32_rgb(0x475569),
+                ColorRgb::from_u32_rgb(0xFFFFFF),
+                ColorRgb::from_u32_rgb(0xF1F5F9),
+            ),
+        };
+        let mut changes = Vec::new();
+        for r in tl.row..=max_r {
+            for c in tl.col..=max_c {
+                let old = self.state.get_cell_style(self.active_sheet, r, c);
+                let mut next = old.clone();
+                if r == tl.row {
+                    next.bold = true;
+                    next.fill_color = Some(hdr_bg);
+                    next.text_color = Some(hdr_fg);
+                    next.h_align = HorizontalAlign::Center;
+                } else if (r - tl.row) % 2 == 0 {
+                    next.fill_color = Some(stripe_bg);
+                    if next.text_color == Some(ColorRgb::from_u32_rgb(0xFFFFFF)) {
+                        next.text_color = None;
+                    }
+                } else {
+                    next.fill_color = None;
+                    if next.text_color == Some(ColorRgb::from_u32_rgb(0xFFFFFF)) {
+                        next.text_color = None;
+                    }
+                }
+                if next != old {
+                    changes.push((r, c, old, next));
+                }
+            }
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let cmd = SetRangeStyleCmd {
+            label: "套用表格样式".to_string(),
+            sheet: self.active_sheet,
+            changes,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)
+    }
+
+    /// 在选区内高亮所有重复出现的非空值（标红底深红字，支持原子撤销，返回高亮格数）。
+    pub fn highlight_duplicates_in_selection(&mut self) -> Result<usize> {
+        let (tl, br) = self.selection.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(5000));
+        let max_c = br.col.min(tl.col.saturating_add(64));
+        let mut counts: FxHashMap<String, usize> = FxHashMap::default();
+        for r in tl.row..=max_r {
+            for c in tl.col..=max_c {
+                let txt = self.state.get_display_text(self.active_sheet, r, c);
+                if !txt.trim().is_empty() {
+                    *counts.entry(txt).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut changes = Vec::new();
+        for r in tl.row..=max_r {
+            for c in tl.col..=max_c {
+                let txt = self.state.get_display_text(self.active_sheet, r, c);
+                if counts.get(&txt).copied().unwrap_or(0) > 1 {
+                    let old = self.state.get_cell_style(self.active_sheet, r, c);
+                    let mut next = old.clone();
+                    next.fill_color = Some(ColorRgb::from_u32_rgb(0xFDE2E1));
+                    next.text_color = Some(ColorRgb::from_u32_rgb(0xB91C1C));
+                    if next != old {
+                        changes.push((r, c, old, next));
+                    }
+                }
+            }
+        }
+        let hit_count = changes.len();
+        if !changes.is_empty() {
+            let cmd = SetRangeStyleCmd {
+                label: "高亮重复项".to_string(),
+                sheet: self.active_sheet,
+                changes,
+            };
+            self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        }
+        Ok(hit_count)
+    }
+
+    /// 删除选区内重复行（按整行显示文本去重，保留首次出现，支持原子撤销，返回删除行数）。
+    pub fn remove_duplicates_in_selection(&mut self) -> Result<usize> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        let (tl, br) = self.selection.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(5000));
+        let max_c = br.col.min(tl.col.saturating_add(64));
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut kept_rows: Vec<Vec<(String, CellStyle)>> = Vec::new();
+        let mut removed = 0usize;
+
+        for r in tl.row..=max_r {
+            let key: Vec<String> = (tl.col..=max_c)
+                .map(|c| self.state.get_display_text(self.active_sheet, r, c))
+                .collect();
+            let all_empty = key.iter().all(|s| s.trim().is_empty());
+            if !all_empty && !seen.insert(key) {
+                removed += 1;
+                continue;
+            }
+            let row_data = (tl.col..=max_c)
+                .map(|c| {
+                    (
+                        self.state.get_cell_input(self.active_sheet, r, c),
+                        self.state.get_cell_style(self.active_sheet, r, c),
+                    )
+                })
+                .collect();
+            kept_rows.push(row_data);
+        }
+
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        let mut changes = Vec::new();
+        for (offset, r) in (tl.row..=max_r).enumerate() {
+            for (ci, c) in (tl.col..=max_c).enumerate() {
+                let old_in = self.state.get_cell_input(self.active_sheet, r, c);
+                let old_st = self.state.get_cell_style(self.active_sheet, r, c);
+                let (new_in, new_st) = kept_rows
+                    .get(offset)
+                    .and_then(|row| row.get(ci))
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), CellStyle::default()));
+                if old_in != new_in || old_st != new_st {
+                    changes.push((r, c, old_in, old_st, new_in, new_st));
+                }
+            }
+        }
+        let cmd = BatchCellsAndStylesCmd {
+            label: "删除重复项".to_string(),
+            sheet: self.active_sheet,
+            changes,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        Ok(removed)
+    }
+
+    /// 文本分列：按常见分隔符（逗号/中文逗号/空格/分号/制表符）将当前选区首列拆分到右侧相邻列，支持原子撤销。
+    pub fn split_selection_text_to_columns(&mut self) -> Result<usize> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        let (tl, br) = self.selection.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(2000));
+        let src_col = tl.col;
+        let mut changes = Vec::new();
+        let mut split_rows = 0usize;
+
+        for r in tl.row..=max_r {
+            let txt = self.state.get_display_text(self.active_sheet, r, src_col);
+            let parts: Vec<&str> = txt
+                .split(|ch: char| matches!(ch, ',' | '，' | ';' | '；' | '\t' | ' '))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() <= 1 {
+                continue;
+            }
+            split_rows += 1;
+            for (idx, part) in parts.into_iter().enumerate() {
+                let c = src_col + idx as u32;
+                if c >= MAX_COLS {
+                    break;
+                }
+                let old_in = self.state.get_cell_input(self.active_sheet, r, c);
+                if old_in != part {
+                    changes.push((r, c, old_in, part.to_string()));
+                }
+            }
+        }
+        if !changes.is_empty() {
+            let cmd = PasteCellsCmd {
+                sheet: self.active_sheet,
+                changes,
+            };
+            self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        }
+        Ok(split_rows)
+    }
+
+    /// 基于当前选区一键生成分类汇总 / 数据透视汇总工作表（按首列分组统计计数与数值列求和）。
+    pub fn create_pivot_summary_sheet(&mut self) -> Result<(usize, usize)> {
+        let (tl, br) = if !self.selection.is_single() && self.selection.row_count() >= 2 {
+            self.selection.normalized()
+        } else {
+            let end_r = self.state.detect_data_end_row(self.active_sheet, 0, 0, 8);
+            (CellCoord::new(0, 0), CellCoord::new(end_r.max(1), 6))
+        };
+        let max_r = br.row.min(tl.row.saturating_add(5000));
+        let max_c = br.col.min(tl.col.saturating_add(24));
+        let src_sheet = self.active_sheet;
+
+        // 寻找第一个含数值的列作为汇总值列
+        let val_col = ((tl.col + 1)..=max_c)
+            .find(|&c| {
+                ((tl.row + 1)..=max_r)
+                    .any(|r| self.state.get_cell_number(src_sheet, r, c).is_some())
+            })
+            .unwrap_or(tl.col);
+
+        let key_header = {
+            let h = self.state.get_display_text(src_sheet, tl.row, tl.col);
+            if h.is_empty() { "分组维度".to_string() } else { h }
+        };
+        let val_header = {
+            let h = self.state.get_display_text(src_sheet, tl.row, val_col);
+            if h.is_empty() || val_col == tl.col {
+                "数值合计".to_string()
+            } else {
+                format!("{h}（合计）")
+            }
+        };
+
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: FxHashMap<String, (usize, f64)> = FxHashMap::default();
+        for r in (tl.row + 1)..=max_r {
+            let key = self.state.get_display_text(src_sheet, r, tl.col);
+            if key.trim().is_empty() {
+                continue;
+            }
+            let num = self
+                .state
+                .get_cell_number(src_sheet, r, val_col)
+                .unwrap_or(0.0);
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let entry = groups.entry(key).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += num;
+        }
+        let group_count = order.len();
+        let sheet_name = format!("透视汇总{}", self.state.sheet_count() + 1);
+        let new_idx = self.state.add_sheet_named(&sheet_name);
+        self.state.set_col_width_px(new_idx, 0, 148.0);
+        self.state.set_col_width_px(new_idx, 1, 92.0);
+        self.state.set_col_width_px(new_idx, 2, 136.0);
+        let _ = self.state.set_cell_input_no_eval(new_idx, 0, 0, &key_header);
+        let _ = self.state.set_cell_input_no_eval(new_idx, 0, 1, "计数");
+        let _ = self.state.set_cell_input_no_eval(new_idx, 0, 2, &val_header);
+
+        for (i, k) in order.iter().enumerate() {
+            let r = (i + 1) as u32;
+            let (cnt, sum) = groups[k];
+            let _ = self.state.set_cell_input_no_eval(new_idx, r, 0, k);
+            let _ = self
+                .state
+                .set_cell_input_no_eval(new_idx, r, 1, &cnt.to_string());
+            let _ = self
+                .state
+                .set_cell_input_no_eval(new_idx, r, 2, &format!("{sum:.2}"));
+        }
+        let total_r = (group_count + 1) as u32;
+        let _ = self.state.set_cell_input_no_eval(new_idx, total_r, 0, "总计");
+        if group_count > 0 {
+            let _ = self.state.set_cell_input_no_eval(
+                new_idx,
+                total_r,
+                1,
+                &format!("=SUM(B2:B{})", group_count + 1),
+            );
+            let _ = self.state.set_cell_input_no_eval(
+                new_idx,
+                total_r,
+                2,
+                &format!("=SUM(C2:C{})", group_count + 1),
+            );
+        }
+        self.state.evaluate();
+        self.select_sheet(new_idx);
+        self.selection = CellRange::new(CellCoord::new(0, 0), CellCoord::new(total_r, 2));
+        let _ = self.apply_table_style(TableStylePreset::ClassicGreen);
+        self.selection = CellRange::single(CellCoord::new(0, 0));
+        Ok((new_idx, group_count))
+    }
+
+    /// 对当前选区中文内容执行简繁一键互转（支持原子撤销，返回转换单元格数）。
+    pub fn convert_selection_trad_simp(&mut self, to_traditional: bool) -> Result<usize> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        let (tl, br) = self.selection.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(2000));
+        let max_c = br.col.min(tl.col.saturating_add(64));
+        let mut changes = Vec::new();
+        for r in tl.row..=max_r {
+            for c in tl.col..=max_c {
+                let raw = self.state.get_cell_input(self.active_sheet, r, c);
+                if raw.is_empty() || raw.starts_with('=') {
+                    continue;
+                }
+                let converted = convert_zh_script(&raw, to_traditional);
+                if converted != raw {
+                    changes.push((r, c, raw, converted));
+                }
+            }
+        }
+        let count = changes.len();
+        if !changes.is_empty() {
+            let cmd = PasteCellsCmd {
+                sheet: self.active_sheet,
+                changes,
+            };
+            self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        }
+        Ok(count)
+    }
+
+    /// 在当前活动行上方插入一行。
+    pub fn insert_row_at_active(&mut self) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        self.state.insert_rows(self.active_sheet, self.active_cell.row, 1)?;
+        Ok(())
+    }
+
+    /// 删除当前活动行。
+    pub fn delete_active_row(&mut self) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        self.state.delete_rows(self.active_sheet, self.active_cell.row, 1)?;
+        Ok(())
+    }
+
+    /// 在当前活动列左侧插入一列。
+    pub fn insert_col_at_active(&mut self) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        self.state.insert_columns(self.active_sheet, self.active_cell.col, 1)?;
+        Ok(())
+    }
+
+    /// 删除当前活动列。
+    pub fn delete_active_col(&mut self) -> Result<()> {
+        if self.state.is_sheet_protected(self.active_sheet) {
+            bail!("当前工作表已开启保护，请先在「审阅」中取消保护");
+        }
+        self.state.delete_columns(self.active_sheet, self.active_cell.col, 1)?;
+        Ok(())
     }
 
     /// 设置选区背景填充色。
@@ -833,4 +1254,50 @@ impl SheetDocument {
     pub fn selection_stats(&self) -> SelectionStats {
         self.state.selection_stats(self.active_sheet, self.selection)
     }
+}
+
+/// 常用办公词汇简繁单字互转表（零外部依赖，覆盖日常报表高频汉字）。
+fn convert_zh_script(input: &str, to_traditional: bool) -> String {
+    const PAIRS: &[(char, char)] = &[
+        ('报', '報'), ('销', '銷'), ('总', '總'), ('计', '計'), ('汇', '匯'),
+        ('表', '錶'), ('格', '格'), ('数', '數'), ('据', '據'), ('区', '區'),
+        ('域', '域'), ('产', '產'), ('业', '業'), ('务', '務'), ('财', '財'),
+        ('经', '經'), ('济', '濟'), ('费', '費'), ('实', '實'), ('现', '現'),
+        ('发', '發'), ('展', '展'), ('华', '華'), ('东', '東'), ('国', '國'),
+        ('际', '際'), ('开', '開'), ('关', '關'), ('门', '門'), ('间', '間'),
+        ('时', '時'), ('电', '電'), ('脑', '腦'), ('软', '軟'), ('体', '體'),
+        ('系', '係'), ('统', '統'), ('网', '網'), ('络', '絡'), ('页', '頁'),
+        ('边', '邊'), ('纸', '紙'), ('张', '張'), ('设', '設'), ('置', '置'),
+        ('图', '圖'), ('标', '標'), ('题', '題'), ('注', '註'), ('释', '釋'),
+        ('审', '審'), ('阅', '閱'), ('视', '視'), ('显', '顯'), ('护', '護'),
+        ('锁', '鎖'), ('编', '編'), ('辑', '輯'), ('删', '刪'), ('复', '複'),
+        ('项', '項'), ('筛', '篩'), ('选', '選'), ('冻', '凍'), ('结', '結'),
+        ('合', '合'), ('并', '併'), ('单', '單'), ('价', '價'), ('额', '額'),
+        ('达', '達'), ('优', '優'), ('备', '備'), ('份', '份'), ('档', '檔'),
+        ('录', '錄'), ('进', '進'), ('退', '退'), ('运', '運'), ('营', '營'),
+        ('预', '預'), ('算', '算'), ('执', '執'), ('研', '研'), ('云', '雲'),
+        ('基', '基'), ('础', '礎'), ('设', '設'), ('施', '施'), ('教', '教'),
+        ('专', '專'), ('个', '個'), ('企', '企'), ('万', '萬'), ('亿', '億'),
+        ('转', '轉'), ('简', '簡'), ('繁', '繁'), ('换', '換'), ('查', '查'),
+        ('找', '找'), ('替', '替'), ('错', '錯'), ('误', '誤'), ('检', '檢'),
+        ('验', '驗'), ('证', '證'), ('书', '書'), ('号', '號'), ('码', '碼'),
+        ('线', '線'), ('栏', '欄'), ('窗', '窗'), ('冻', '凍'), ('节', '節'),
+        ('点', '點'), ('处', '處'), ('理', '理'), ('资', '資'), ('源', '源'),
+        ('说', '說'), ('话', '話'), ('请', '請'), ('议', '議'), ('论', '論'),
+        ('评', '評'), ('记', '記'), ('订', '訂'), ('单', '單'), ('货', '貨'),
+        ('质', '質'), ('量', '量'), ('规', '規'), ('范', '範'), ('则', '則'),
+        ('条', '條'), ('样', '樣'), ('类', '類'), ('别', '別'), ('级', '級'),
+        ('层', '層'), ('环', '環'), ('境', '境'), ('应', '應'), ('对', '對'),
+        ('当', '當'), ('无', '無'), ('损', '損'), ('兼', '兼'), ('容', '容'),
+    ];
+    input
+        .chars()
+        .map(|ch| {
+            if to_traditional {
+                PAIRS.iter().find(|(s, _)| *s == ch).map(|(_, t)| *t).unwrap_or(ch)
+            } else {
+                PAIRS.iter().find(|(_, t)| *t == ch).map(|(s, _)| *s).unwrap_or(ch)
+            }
+        })
+        .collect()
 }

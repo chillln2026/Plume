@@ -14,8 +14,9 @@ pub use formula::{
 };
 pub use types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
-    DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, SelectionStats, SheetMetaInfo,
-    SortKey,
+    DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, PageMarginPreset, PageOrientation,
+    PaperSizeKind, SelectionStats, SheetMetaInfo, SheetPageSetup, SheetViewMode, SheetVisualTheme,
+    SortKey, TableStylePreset,
 };
 pub use workbook::{SheetViewExt, WorkbookState};
 
@@ -245,5 +246,48 @@ mod tests {
         assert!(fitted_w > 180.0, "长中文自适应列宽应大于 180px，实际: {fitted_w}");
         let fitted_h = state.auto_fit_row_height(0, 0);
         assert!(fitted_h >= DEFAULT_ROW_HEIGHT_PX);
+    }
+
+    #[test]
+    fn wps_ribbon_data_review_and_pivot_operations_work() {
+        let mut doc = SheetDocument::new_blank("WPS功能测试.xlsx").unwrap();
+        doc.commit_cell_edit(CellCoord::new(0, 0), "部门").unwrap();
+        doc.commit_cell_edit(CellCoord::new(0, 1), "预算").unwrap();
+        doc.commit_cell_edit(CellCoord::new(1, 0), "研发").unwrap();
+        doc.commit_cell_edit(CellCoord::new(1, 1), "100").unwrap();
+        doc.commit_cell_edit(CellCoord::new(2, 0), "研发").unwrap();
+        doc.commit_cell_edit(CellCoord::new(2, 1), "100").unwrap();
+        doc.commit_cell_edit(CellCoord::new(3, 0), "市场").unwrap();
+        doc.commit_cell_edit(CellCoord::new(3, 1), "250").unwrap();
+
+        // 高亮重复项与删除重复项
+        doc.selection = CellRange::new(CellCoord::new(1, 0), CellCoord::new(3, 1));
+        assert!(doc.highlight_duplicates_in_selection().unwrap() >= 2);
+        assert_eq!(doc.remove_duplicates_in_selection().unwrap(), 1);
+        assert_eq!(doc.cell_render_data(2, 0).text, "市场");
+
+        // 文本分列
+        doc.commit_cell_edit(CellCoord::new(5, 0), "华东,华南,华北").unwrap();
+        doc.selection = CellRange::single(CellCoord::new(5, 0));
+        assert_eq!(doc.split_selection_text_to_columns().unwrap(), 1);
+        assert_eq!(doc.cell_render_data(5, 1).text, "华南");
+        assert_eq!(doc.cell_render_data(5, 2).text, "华北");
+
+        // 简繁转换 + 批注 + 保护工作表拦截
+        doc.selection = CellRange::single(CellCoord::new(5, 0));
+        assert_eq!(doc.convert_selection_trad_simp(true).unwrap(), 1);
+        assert_eq!(doc.cell_render_data(5, 0).text, "華東");
+        doc.state.set_cell_comment(0, 0, 0, "年度核对备注");
+        assert_eq!(doc.state.cell_comment(0, 0, 0), Some("年度核对备注"));
+        assert!(doc.state.toggle_sheet_protected(0));
+        assert!(doc.commit_cell_edit(CellCoord::new(0, 0), "被拦").is_err());
+        assert!(!doc.state.toggle_sheet_protected(0));
+
+        // 一键生成数据透视汇总表
+        doc.selection = CellRange::new(CellCoord::new(0, 0), CellCoord::new(2, 1));
+        let (new_idx, groups) = doc.create_pivot_summary_sheet().unwrap();
+        assert_eq!(new_idx, 1);
+        assert_eq!(groups, 2);
+        assert_eq!(doc.cell_render_data(3, 2).text, "350");
     }
 }

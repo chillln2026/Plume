@@ -23,10 +23,10 @@ use crate::cf::{CellCfDecoration, ConditionalFormatRule, eval_three_color_scale}
 use crate::types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, SelectionStats, SheetMetaInfo,
-    SortKey,
+    SheetPageSetup, SortKey,
 };
 
-/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存、`RoaringBitmap` 隐藏/筛选位图、条件格式与筛选配置）。
+/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存、`RoaringBitmap` 隐藏/筛选位图、条件格式、批注、保护与页面设置）。
 #[derive(Debug, Clone, Default)]
 pub struct SheetViewExt {
     /// 稀疏自定义列宽覆盖（像素）。
@@ -43,6 +43,16 @@ pub struct SheetViewExt {
     pub auto_filter: Option<AutoFilterState>,
     /// 条件格式规则列表。
     pub cf_rules: Vec<ConditionalFormatRule>,
+    /// 单元格批注映射 `(row, col) -> 批注文本`（对应 WPS 审阅 -> 批注）。
+    pub comments: FxHashMap<(u32, u32), String>,
+    /// 是否开启工作表只读保护（对应 WPS 审阅 -> 保护工作表）。
+    pub protected: bool,
+    /// 页面打印配置（对应 WPS 页面布局）。
+    pub page_setup: SheetPageSetup,
+    /// 自定义打印区域（对应 WPS 页面布局 -> 打印区域）。
+    pub print_area: Option<CellRange>,
+    /// 手动插入的水平分页符行号列表（从 0 开始）。
+    pub page_break_rows: Vec<u32>,
 }
 
 impl SheetViewExt {
@@ -1314,6 +1324,259 @@ impl WorkbookState {
     pub fn set_frozen_panes(&mut self, sheet: usize, rows: u32, cols: u32) {
         let _ = self.model.set_frozen_rows(sheet as u32, rows as i32);
         let _ = self.model.set_frozen_columns(sheet as u32, cols as i32);
+    }
+
+    // ==================== 行列插删、批注、保护、页面设置与错误/查找扫描 ====================
+
+    /// 在指定行上方插入若干空白行并自动平移下方公式与引用。
+    pub fn insert_rows(&mut self, sheet: usize, row: u32, count: u32) -> PlumeResult<()> {
+        self.model
+            .insert_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
+            .map_err(PlumeError::Document)?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 删除指定起始行起的若干行并自动重算依赖公式。
+    pub fn delete_rows(&mut self, sheet: usize, row: u32, count: u32) -> PlumeResult<()> {
+        self.model
+            .delete_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
+            .map_err(PlumeError::Document)?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 在指定列左侧插入若干空白列并自动平移右侧公式与引用。
+    pub fn insert_columns(&mut self, sheet: usize, col: u32, count: u32) -> PlumeResult<()> {
+        self.model
+            .insert_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
+            .map_err(PlumeError::Document)?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 删除指定起始列起的若干列并自动重算依赖公式。
+    pub fn delete_columns(&mut self, sheet: usize, col: u32, count: u32) -> PlumeResult<()> {
+        self.model
+            .delete_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
+            .map_err(PlumeError::Document)?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 取消当前工作表所有手动隐藏的行并同步至 IronCalc。
+    pub fn unhide_all_rows(&mut self, sheet: usize) -> usize {
+        let rows: Vec<u32> = self
+            .sheet_exts
+            .get(sheet)
+            .map(|e| e.hidden_rows.iter().collect())
+            .unwrap_or_default();
+        let count = rows.len();
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.hidden_rows.clear();
+        }
+        for r in rows {
+            let _ = self.model.set_row_hidden(sheet as u32, (r + 1) as i32, false);
+        }
+        count
+    }
+
+    /// 设置或隐藏指定列。
+    pub fn set_col_hidden(&mut self, sheet: usize, col: u32, hidden: bool) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            if hidden {
+                ext.hidden_cols.insert(col);
+            } else {
+                ext.hidden_cols.remove(col);
+            }
+        }
+        let _ = self
+            .model
+            .set_column_hidden(sheet as u32, (col + 1) as i32, hidden);
+    }
+
+    /// 取消当前工作表所有手动隐藏的列。
+    pub fn unhide_all_cols(&mut self, sheet: usize) -> usize {
+        let cols: Vec<u32> = self
+            .sheet_exts
+            .get(sheet)
+            .map(|e| e.hidden_cols.iter().collect())
+            .unwrap_or_default();
+        let count = cols.len();
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.hidden_cols.clear();
+        }
+        for c in cols {
+            let _ = self
+                .model
+                .set_column_hidden(sheet as u32, (c + 1) as i32, false);
+        }
+        count
+    }
+
+    /// 设置指定单元格批注（传空串等价于删除批注）。
+    pub fn set_cell_comment(&mut self, sheet: usize, row: u32, col: u32, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            if text.trim().is_empty() {
+                ext.comments.remove(&(row, col));
+            } else {
+                ext.comments.insert((row, col), text);
+            }
+        }
+    }
+
+    /// 删除指定单元格批注。
+    pub fn delete_cell_comment(&mut self, sheet: usize, row: u32, col: u32) -> bool {
+        self.sheet_exts
+            .get_mut(sheet)
+            .and_then(|ext| ext.comments.remove(&(row, col)))
+            .is_some()
+    }
+
+    /// 查询指定单元格批注文本。
+    pub fn cell_comment(&self, sheet: usize, row: u32, col: u32) -> Option<&str> {
+        self.sheet_exts
+            .get(sheet)
+            .and_then(|ext| ext.comments.get(&(row, col)))
+            .map(String::as_str)
+    }
+
+    /// 返回当前工作表全部批注映射的克隆（供 GPU 画布绘制红色角标与批注便签）。
+    pub fn comments_map(&self, sheet: usize) -> FxHashMap<(u32, u32), String> {
+        self.sheet_exts
+            .get(sheet)
+            .map(|ext| ext.comments.clone())
+            .unwrap_or_default()
+    }
+
+    /// 查询当前工作表是否开启保护模式。
+    pub fn is_sheet_protected(&self, sheet: usize) -> bool {
+        self.sheet_exts.get(sheet).is_some_and(|ext| ext.protected)
+    }
+
+    /// 切换工作表保护状态并返回切换后的状态。
+    pub fn toggle_sheet_protected(&mut self, sheet: usize) -> bool {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.protected = !ext.protected;
+            ext.protected
+        } else {
+            false
+        }
+    }
+
+    /// 读取当前工作表页面打印配置。
+    pub fn page_setup(&self, sheet: usize) -> SheetPageSetup {
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.page_setup)
+            .unwrap_or_default()
+    }
+
+    /// 修改当前工作表页面打印配置。
+    pub fn mutate_page_setup(&mut self, sheet: usize, f: impl FnOnce(&mut SheetPageSetup)) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            f(&mut ext.page_setup);
+        }
+    }
+
+    /// 读取打印区域。
+    pub fn print_area(&self, sheet: usize) -> Option<CellRange> {
+        self.sheet_exts.get(sheet).and_then(|e| e.print_area)
+    }
+
+    /// 设置或清除打印区域。
+    pub fn set_print_area(&mut self, sheet: usize, area: Option<CellRange>) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.print_area = area;
+        }
+    }
+
+    /// 在指定行上方切换手动水平分页符，返回切换后是否包含该分页符。
+    pub fn toggle_page_break_row(&mut self, sheet: usize, row: u32) -> bool {
+        let Some(ext) = self.sheet_exts.get_mut(sheet) else {
+            return false;
+        };
+        if let Some(pos) = ext.page_break_rows.iter().position(|&r| r == row) {
+            ext.page_break_rows.remove(pos);
+            false
+        } else {
+            ext.page_break_rows.push(row);
+            ext.page_break_rows.sort_unstable();
+            true
+        }
+    }
+
+    /// 返回当前工作表手动水平分页符列表。
+    pub fn page_break_rows(&self, sheet: usize) -> Vec<u32> {
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.page_break_rows.clone())
+            .unwrap_or_default()
+    }
+
+    /// 扫描工作表中下一个公式错误单元格（如 `#DIV/0!`、`#NAME?`、`#REF!`、`#VALUE!`）。
+    pub fn find_next_error_cell(&self, sheet: usize, after: CellCoord) -> Option<CellCoord> {
+        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
+            return None;
+        };
+        let mut errs: Vec<CellCoord> = ws
+            .sheet_data
+            .cells()
+            .filter_map(|(r1, c1, cell)| {
+                if matches!(cell.get_type(), IcCellType::ErrorValue) && r1 > 0 && c1 > 0 {
+                    Some(CellCoord::new((r1 - 1) as u32, (c1 - 1) as u32))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        errs.sort_by_key(|c| (c.row, c.col));
+        errs.iter()
+            .copied()
+            .find(|c| (c.row, c.col) > (after.row, after.col))
+            .or_else(|| errs.first().copied())
+    }
+
+    /// 全表查找包含指定关键字的所有单元格坐标（按先行后列排序，用于表格 `Ctrl+F` 定位）。
+    pub fn find_all_matching_cells(
+        &self,
+        sheet: usize,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Vec<CellCoord> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
+            return Vec::new();
+        };
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let mut hits: Vec<CellCoord> = ws
+            .sheet_data
+            .cells()
+            .filter_map(|(r1, c1, _)| {
+                if r1 <= 0 || c1 <= 0 {
+                    return None;
+                }
+                let r = (r1 - 1) as u32;
+                let c = (c1 - 1) as u32;
+                let disp = self.get_display_text(sheet, r, c);
+                let raw = self.get_cell_input(sheet, r, c);
+                let matched = if case_sensitive {
+                    disp.contains(&needle) || raw.contains(&needle)
+                } else {
+                    disp.to_lowercase().contains(&needle) || raw.to_lowercase().contains(&needle)
+                };
+                matched.then_some(CellCoord::new(r, c))
+            })
+            .collect();
+        hits.sort_by_key(|c| (c.row, c.col));
+        hits
     }
 
     /// 实时统计选中区域的计数、求和与平均值（大选区自动采用 Rayon 并行规约）。

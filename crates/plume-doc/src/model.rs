@@ -1,11 +1,14 @@
-//! 基于 `rdocx` 的 Word 文档底层状态与段落渲染视图模型（不向 UI 层暴露第三方类型）。
+//! 基于 `rdocx` 的 Word 文档底层状态、富文本段落属性、嵌入式表格与查找替换模型（严禁向 UI 层暴露第三方类型）。
 
 use std::fmt;
 use std::path::Path;
 
 use plume_core::{ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
-use rdocx::{Alignment as RdocxAlign, Document as RdocxDoc};
+use rdocx::{
+    Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, Document as RdocxDoc,
+    Length as RdocxLength, ParagraphRef, TableRef,
+};
 
 /// Word 段落内置样式类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,11 +16,11 @@ pub enum ParagraphStyleKind {
     /// 正文样式（默认宋体五号 10.5pt）。
     #[default]
     Normal,
-    /// 一级标题（黑体二号/三号加粗）。
+    /// 一级标题（二号加粗 18pt）。
     Heading1,
-    /// 二级标题（黑体四号加粗）。
+    /// 二级标题（四号加粗 14pt）。
     Heading2,
-    /// 三级标题（小四加粗）。
+    /// 三级标题（小四加粗 12pt）。
     Heading3,
 }
 
@@ -67,11 +70,63 @@ pub enum TextAlignKind {
     Justify,
 }
 
+/// 页面页边距预设配置（96 DPI 逻辑像素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMargins {
+    /// 预设显示名称。
+    pub label: &'static str,
+    /// 上边距（像素）。
+    pub top_px: f32,
+    /// 下边距（像素）。
+    pub bottom_px: f32,
+    /// 左边距（像素）。
+    pub left_px: f32,
+    /// 右边距（像素）。
+    pub right_px: f32,
+}
+
+impl PageMargins {
+    /// 常规页边距（上下 2.54cm / 左右 2.0cm 风格，兼顾 WPS 视觉比例）。
+    pub const NORMAL: Self = Self {
+        label: "常规",
+        top_px: 72.0,
+        bottom_px: 72.0,
+        left_px: 76.0,
+        right_px: 76.0,
+    };
+
+    /// 窄页边距（更大正文版心，适合宽表格与密集文档）。
+    pub const NARROW: Self = Self {
+        label: "窄边距",
+        top_px: 48.0,
+        bottom_px: 48.0,
+        left_px: 48.0,
+        right_px: 48.0,
+    };
+
+    /// 宽页边距（适合公文与阅读排版）。
+    pub const WIDE: Self = Self {
+        label: "宽边距",
+        top_px: 88.0,
+        bottom_px: 88.0,
+        left_px: 108.0,
+        right_px: 108.0,
+    };
+}
+
+impl Default for PageMargins {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
 /// 面向 GPU 纸张画布的段落只读渲染快照。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParagraphView {
-    /// 段落索引（从 0 开始）。
+    /// 段落序号（从 0 开始，与 `WordState::paragraph_mut` 一致）。
     pub index: usize,
+    /// 在文档正文子项中的槽位序号。
+    pub body_slot: usize,
     /// 段落完整文本内容。
     pub text: String,
     /// 段落样式级别。
@@ -90,18 +145,65 @@ pub struct ParagraphView {
     pub underline: bool,
     /// 文本颜色。
     pub text_color: Option<ColorRgb>,
+    /// 行距倍数（如 `1.0` / `1.5` / `2.0`）。
+    pub line_spacing_multiple: f32,
+    /// 左缩进（磅）。
+    pub indent_left_pt: f32,
+    /// 首行缩进（磅，中文两字符约 `21.0pt`）。
+    pub first_line_indent_pt: f32,
+    /// 段前间距（磅）。
+    pub space_before_pt: f32,
+    /// 段后间距（磅）。
+    pub space_after_pt: f32,
+    /// 是否段前强制分页。
+    pub page_break_before: bool,
 }
 
-/// 文档实时统计指标（供状态栏显示页码、节、行/列与字数）。
+/// 面向 GPU 纸张画布的嵌入式 Word 表格只读渲染快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableView {
+    /// 表格序号（从 0 开始，与 `WordState::table_mut` 一致）。
+    pub table_index: usize,
+    /// 在文档正文子项中的槽位序号。
+    pub body_slot: usize,
+    /// 二维单元格文本矩阵（行 × 列）。
+    pub rows: Vec<Vec<String>>,
+}
+
+/// 文档正文有序流块（精确保持段落与表格在原 `.docx` 中的穿插顺序）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyBlockView {
+    /// 文本段落块。
+    Paragraph(ParagraphView),
+    /// 嵌入式表格块。
+    Table(TableView),
+}
+
+/// 查找命中结果条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindMatch {
+    /// 命中的段落序号。
+    pub para_index: usize,
+    /// 命中子串在段落中的起始字节偏移。
+    pub byte_start: usize,
+    /// 命中子串在段落中的结束字节偏移。
+    pub byte_end: usize,
+    /// 命中在段落中的 0 起始字符列偏移。
+    pub char_col: usize,
+}
+
+/// 文档实时统计指标（供状态栏显示页码、节、段落、表格与实时中英文字数）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DocStats {
     /// 估算总页数（至少为 1）。
     pub page_count: usize,
     /// 段落总数。
     pub paragraph_count: usize,
-    /// 非空白字符统计（中文字按字计，英文按词计）。
+    /// 表格总数。
+    pub table_count: usize,
+    /// 非空白词/字统计（中文按字计，英文数字按词计）。
     pub word_count: usize,
-    /// 含标点字符总数。
+    /// 含标点非空白字符总数。
     pub char_count: usize,
 }
 
@@ -115,6 +217,7 @@ impl fmt::Debug for WordState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WordState")
             .field("paragraph_count", &self.inner.paragraph_count())
+            .field("table_count", &self.inner.table_count())
             .finish()
     }
 }
@@ -127,45 +230,107 @@ impl WordState {
         Self { inner }
     }
 
-    /// 创建中文排版演示文档，展示标题样式、中文字号与无损 `.docx` 能力。
+    /// 创建中文排版演示文档，展示标题样式、首行缩进、1.5 倍行距、中文避头尾断行与嵌入式表格。
     pub fn new_welcome_sample() -> Self {
         let mut inner = RdocxDoc::new();
         {
             let mut p = inner.add_paragraph("Plume Office 技术架构白皮书");
             p.set_style("Heading1");
             p.set_alignment(RdocxAlign::Center);
+            p.set_space_after(RdocxLength::pt(10.0));
+            apply_run_props(&mut p, |r| {
+                r.set_bold(true);
+                r.set_size(18.0);
+                r.set_font("Microsoft YaHei");
+            });
             p.mark().set_bold(true);
             p.mark().set_size(18.0);
+            p.mark().set_font("Microsoft YaHei");
         }
         {
             let mut p = inner.add_paragraph("一、项目概述");
             p.set_style("Heading2");
+            p.set_space_before(RdocxLength::pt(8.0));
+            p.set_space_after(RdocxLength::pt(4.0));
+            apply_run_props(&mut p, |r| {
+                r.set_bold(true);
+                r.set_size(14.0);
+                r.set_color("2B579A");
+            });
             p.mark().set_bold(true);
             p.mark().set_size(14.0);
+            p.mark().set_color("2B579A");
         }
         {
             let mut p = inner.add_paragraph(
                 "Plume Office 是一款纯 Rust 打造的 Windows 原生高性能办公套件，单窗口无缝集成电子表格（.xlsx）与文字处理（.docx）双引擎，采用 GPUI Direct3D 11 硬件加速渲染与 mimalloc 全局内存分配器，彻底告别 Electron 的高内存占用。",
             );
+            p.set_first_line_indent(RdocxLength::pt(21.0));
+            p.set_line_spacing_multiple(1.5);
+            apply_run_props(&mut p, |r| {
+                r.set_size(10.5);
+                r.set_font("SimSun");
+            });
             p.mark().set_size(10.5);
+            p.mark().set_font("SimSun");
         }
         {
-            let mut p = inner.add_paragraph("二、核心架构亮点");
+            let mut p = inner.add_paragraph("二、核心技术指标对比");
             p.set_style("Heading2");
+            p.set_space_before(RdocxLength::pt(8.0));
+            p.set_space_after(RdocxLength::pt(4.0));
+            apply_run_props(&mut p, |r| {
+                r.set_bold(true);
+                r.set_size(14.0);
+                r.set_color("2B579A");
+            });
             p.mark().set_bold(true);
             p.mark().set_size(14.0);
+            p.mark().set_color("2B579A");
+        }
+        {
+            let mut tbl = inner.add_table(3, 3);
+            tbl.set_borders(RdocxBorderStyle::Single, 4, "B8C2CE");
+            tbl.set_width_pct(100.0);
+            let seed = [
+                ["模块", "底层引擎", "核心优势"],
+                ["电子表格 (.xlsx)", "IronCalc + RoaringBitmap", "稀疏计算、4 象限冻结、CF_HTML 互通"],
+                ["文字处理 (.docx)", "rdocx + 懒分页引擎", "无损 XML 透传、中文标点避头尾、多页 A4"],
+            ];
+            for (r_idx, row_vals) in seed.iter().enumerate() {
+                for (c_idx, val) in row_vals.iter().enumerate() {
+                    if let Some(mut cell) = tbl.cell(r_idx, c_idx) {
+                        cell.set_text(val);
+                    }
+                }
+            }
+        }
+        {
+            let mut p = inner.add_paragraph("三、中文排版与无损兼容");
+            p.set_style("Heading2");
+            p.set_space_before(RdocxLength::pt(10.0));
+            p.set_space_after(RdocxLength::pt(4.0));
+            apply_run_props(&mut p, |r| {
+                r.set_bold(true);
+                r.set_size(14.0);
+                r.set_color("2B579A");
+            });
+            p.mark().set_bold(true);
+            p.mark().set_size(14.0);
+            p.mark().set_color("2B579A");
         }
         {
             let mut p = inner.add_paragraph(
-                "1. 电子表格引擎复用 IronCalc 计算内核，支持稀疏行列存储、RoaringBitmap 隐藏行位图与依赖图增量公式重算。",
+                "排版内核严格遵循中文标点避头尾禁则（如逗号、句号、书名号与括号），同时支持“初号至八号”中国标准字号映射、段落首行缩进、倍距行高、快速查找替换，并在回写 .docx 文件时完整保留原文档的批注、修订与页眉页脚等未编辑节点。",
             );
+            p.set_first_line_indent(RdocxLength::pt(21.0));
+            p.set_line_spacing_multiple(1.5);
+            apply_run_props(&mut p, |r| {
+                r.set_size(10.5);
+                r.set_font("SimSun");
+            });
             p.mark().set_size(10.5);
-        }
-        {
-            let mut p = inner.add_paragraph(
-                "2. 文字处理引擎复用 rdocx 完整 OOXML 文档树，编辑并保存既有 .docx 文档时无损透传批注、修订、页眉页脚与绘图节点。",
-            );
-            p.mark().set_size(10.5);
+            p.mark().set_font("SimSun");
         }
         Self { inner }
     }
@@ -203,6 +368,39 @@ impl WordState {
         self.inner.paragraph_count()
     }
 
+    /// 返回表格总数。
+    pub fn table_count(&self) -> usize {
+        self.inner.table_count()
+    }
+
+    /// 查找指定段落索引在正文子项流中的槽位序号。
+    pub fn body_slot_for_paragraph(&self, para_index: usize) -> Option<usize> {
+        let mut p_seen = 0usize;
+        for (slot, item) in self.inner.body_items().enumerate() {
+            if matches!(item, BodyItemRef::Paragraph(_)) {
+                if p_seen == para_index {
+                    return Some(slot);
+                }
+                p_seen += 1;
+            }
+        }
+        None
+    }
+
+    /// 查找指定表格索引在正文子项流中的槽位序号。
+    pub fn body_slot_for_table(&self, table_index: usize) -> Option<usize> {
+        let mut t_seen = 0usize;
+        for (slot, item) in self.inner.body_items().enumerate() {
+            if matches!(item, BodyItemRef::Table(_)) {
+                if t_seen == table_index {
+                    return Some(slot);
+                }
+                t_seen += 1;
+            }
+        }
+        None
+    }
+
     /// 读取指定段落纯文本。
     pub fn paragraph_text(&self, index: usize) -> String {
         self.inner
@@ -211,7 +409,7 @@ impl WordState {
             .unwrap_or_default()
     }
 
-    /// 更新指定段落文本内容。
+    /// 更新指定段落文本内容（自动同步沿用段落原有字体/字号/加粗等样式标记）。
     pub fn set_paragraph_text(&mut self, index: usize, text: &str) -> PlumeResult<()> {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             para.set_text(text)
@@ -222,38 +420,60 @@ impl WordState {
         Ok(())
     }
 
-    /// 在指定索引处插入新段落。
-    pub fn insert_paragraph(&mut self, index: usize, text: &str) {
-        let clamped = index.min(self.inner.paragraph_count());
-        let _ = self.inner.insert_paragraph(clamped, text);
+    /// 在指定段落索引之后插入新段落，返回新段落的段落索引。
+    pub fn insert_paragraph_after(&mut self, after_para_index: usize, text: &str) -> usize {
+        let target_slot = self
+            .body_slot_for_paragraph(after_para_index)
+            .map(|s| s + 1)
+            .unwrap_or_else(|| self.inner.body_items().count());
+        let _ = self.inner.insert_paragraph(target_slot, text);
+        (after_para_index + 1).min(self.inner.paragraph_count().saturating_sub(1))
     }
 
-    /// 设置段落样式（正文 / 标题 1 / 标题 2 / 标题 3）。
+    /// 在指定段落索引位置插入新段落（用于撤销删除段落时精确还原）。
+    pub fn insert_paragraph_at(&mut self, para_index: usize, text: &str) {
+        let slot = if para_index == 0 {
+            0
+        } else {
+            self.body_slot_for_paragraph(para_index)
+                .unwrap_or_else(|| self.inner.body_items().count())
+        };
+        let _ = self.inner.insert_paragraph(slot, text);
+    }
+
+    /// 删除指定段落（文档至少保留 1 个段落）。
+    pub fn remove_paragraph(&mut self, para_index: usize) -> bool {
+        if self.inner.paragraph_count() <= 1 {
+            return false;
+        }
+        let Some(slot) = self.body_slot_for_paragraph(para_index) else {
+            return false;
+        };
+        self.inner.remove_content(slot)
+    }
+
+    /// 设置段落样式（正文 / 标题 1 / 标题 2 / 标题 3），同步刷新所有 Run 样式。
     pub fn set_paragraph_style(&mut self, index: usize, style: ParagraphStyleKind) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             para.set_style(style.to_oxml_style_id());
-            match style {
-                ParagraphStyleKind::Normal => {
-                    para.mark().set_bold(false);
-                    para.mark().set_size(10.5);
-                }
-                ParagraphStyleKind::Heading1 => {
-                    para.mark().set_bold(true);
-                    para.mark().set_size(18.0);
-                }
-                ParagraphStyleKind::Heading2 => {
-                    para.mark().set_bold(true);
-                    para.mark().set_size(14.0);
-                }
-                ParagraphStyleKind::Heading3 => {
-                    para.mark().set_bold(true);
-                    para.mark().set_size(12.0);
-                }
-            }
+            let (bold, size_pt, color_hex) = match style {
+                ParagraphStyleKind::Normal => (false, 10.5, None),
+                ParagraphStyleKind::Heading1 => (true, 18.0, Some("1F2329")),
+                ParagraphStyleKind::Heading2 => (true, 14.0, Some("2B579A")),
+                ParagraphStyleKind::Heading3 => (true, 12.0, Some("2B579A")),
+            };
+            para.mark().set_bold(bold);
+            para.mark().set_size(size_pt);
+            para.mark().set_color_value(color_hex);
+            apply_run_props(&mut para, |r| {
+                r.set_bold(bold);
+                r.set_size(size_pt);
+                r.set_color_value(color_hex);
+            });
         }
     }
 
-    /// 设置段落对齐方式。
+    /// 设置段落水平对齐方式。
     pub fn set_paragraph_alignment(&mut self, index: usize, align: TextAlignKind) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             let r_align = match align {
@@ -266,50 +486,368 @@ impl WordState {
         }
     }
 
-    /// 切换段落默认加粗属性。
+    /// 切换段落加粗属性（同步作用于段落标记与所有已有 Run）。
     pub fn toggle_paragraph_bold(&mut self, index: usize) {
         let cur = self
-            .paragraphs_view()
-            .get(index)
+            .paragraph_view(index)
             .map(|p| p.bold)
             .unwrap_or(false);
+        let next = !cur;
         if let Some(mut para) = self.inner.paragraph_mut(index) {
-            para.mark().set_bold(!cur);
+            para.mark().set_bold(next);
+            apply_run_props(&mut para, |r| r.set_bold(next));
         }
     }
 
-    /// 切换段落默认斜体属性。
+    /// 切换段落斜体属性。
     pub fn toggle_paragraph_italic(&mut self, index: usize) {
         let cur = self
-            .paragraphs_view()
-            .get(index)
+            .paragraph_view(index)
             .map(|p| p.italic)
             .unwrap_or(false);
+        let next = !cur;
         if let Some(mut para) = self.inner.paragraph_mut(index) {
-            para.mark().set_italic(!cur);
+            para.mark().set_italic(next);
+            apply_run_props(&mut para, |r| r.set_italic(next));
         }
     }
 
-    /// 切换段落默认下划线属性。
+    /// 切换段落下划线属性。
     pub fn toggle_paragraph_underline(&mut self, index: usize) {
         let cur = self
-            .paragraphs_view()
-            .get(index)
+            .paragraph_view(index)
             .map(|p| p.underline)
             .unwrap_or(false);
+        let next = !cur;
         if let Some(mut para) = self.inner.paragraph_mut(index) {
-            para.mark().set_underline(!cur);
+            para.mark().set_underline(next);
+            apply_run_props(&mut para, |r| r.set_underline(next));
         }
     }
 
     /// 设置段落字号（0.1 磅为单位，支持中文字号如五号 `105`、小四 `120`）。
     pub fn set_paragraph_font_size(&mut self, index: usize, tenth_pt: u16) {
+        let pt = tenth_pt as f64 / 10.0;
         if let Some(mut para) = self.inner.paragraph_mut(index) {
-            para.mark().set_size(tenth_pt as f64 / 10.0);
+            para.mark().set_size(pt);
+            apply_run_props(&mut para, |r| r.set_size(pt));
         }
     }
 
-    /// 全局文本查找替换，返回替换次数。
+    /// 设置段落字体族（如 `SimSun`、`Microsoft YaHei`、`SimHei`、`KaiTi`）。
+    pub fn set_paragraph_font_family(&mut self, index: usize, font_name: &str) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.mark().set_font(font_name);
+            apply_run_props(&mut para, |r| r.set_font(font_name));
+        }
+    }
+
+    /// 设置段落文字颜色（`None` 清除颜色恢复正文默认黑）。
+    pub fn set_paragraph_text_color(&mut self, index: usize, color: Option<ColorRgb>) {
+        let hex = color.map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.mark().set_color_value(hex.as_deref());
+            apply_run_props(&mut para, |r| r.set_color_value(hex.as_deref()));
+        }
+    }
+
+    /// 设置段落倍距行高（如 `1.0` 单倍、`1.5` 倍、`2.0` 双倍）。
+    pub fn set_paragraph_line_spacing(&mut self, index: usize, multiple: f32) {
+        let clamped = multiple.clamp(1.0, 3.0) as f64;
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.set_line_spacing_multiple(clamped);
+        }
+    }
+
+    /// 设置段落首行缩进（磅，`0.0` 表示取消首行缩进，中文两字符约 `21.0pt`）。
+    pub fn set_paragraph_first_line_indent(&mut self, index: usize, pt: f32) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            if pt <= 0.1 {
+                para.set_signed_first_line_indent_value(None);
+            } else {
+                para.set_first_line_indent(RdocxLength::pt(pt as f64));
+            }
+        }
+    }
+
+    /// 调整段落左缩进（增减磅数，步长如 `18.0pt` / `-18.0pt`）。
+    pub fn adjust_paragraph_left_indent(&mut self, index: usize, delta_pt: f32) {
+        let cur = self
+            .paragraph_view(index)
+            .map(|p| p.indent_left_pt)
+            .unwrap_or(0.0);
+        let next = (cur + delta_pt).clamp(0.0, 180.0);
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            if next <= 0.1 {
+                para.set_indent_left_value(None);
+            } else {
+                para.set_indent_left(RdocxLength::pt(next as f64));
+            }
+        }
+    }
+
+    /// 开关段落前的强制分页符（`w:pageBreakBefore`），返回切换后的状态。
+    pub fn toggle_paragraph_page_break_before(&mut self, index: usize) -> bool {
+        let cur = self
+            .paragraph_view(index)
+            .map(|p| p.page_break_before)
+            .unwrap_or(false);
+        let next = !cur;
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.set_page_break_before(next);
+        }
+        next
+    }
+
+    // ==================== 嵌入式基础表格操作 ====================
+
+    /// 在指定段落之后插入带细边框的嵌入式 Word 表格，返回新表格的 0 起始表格序号。
+    pub fn insert_table_after_paragraph(
+        &mut self,
+        after_para_index: usize,
+        rows: usize,
+        cols: usize,
+    ) -> usize {
+        let rows = rows.clamp(1, 30);
+        let cols = cols.clamp(1, 12);
+        let slot = self
+            .body_slot_for_paragraph(after_para_index)
+            .map(|s| s + 1)
+            .unwrap_or_else(|| self.inner.body_items().count());
+
+        {
+            let mut tbl = self.inner.insert_table(slot, rows, cols);
+            tbl.set_borders(RdocxBorderStyle::Single, 4, "B8C2CE");
+            tbl.set_width_pct(100.0);
+            for c in 0..cols {
+                if let Some(mut cell) = tbl.cell(0, c) {
+                    cell.set_text(&format!("表头 {}", c + 1));
+                }
+            }
+        }
+
+        // 计算新表格在全表序列中的 0 起始序号
+        let mut t_idx = 0usize;
+        for (i, item) in self.inner.body_items().enumerate() {
+            if matches!(item, BodyItemRef::Table(_)) {
+                if i == slot {
+                    return t_idx;
+                }
+                t_idx += 1;
+            }
+        }
+        self.inner.table_count().saturating_sub(1)
+    }
+
+    /// 读取指定表格单元格纯文本。
+    pub fn table_cell_text(&self, table_index: usize, row: usize, col: usize) -> String {
+        self.inner
+            .table(table_index)
+            .and_then(|t| t.cell(row, col).map(|c| c.text()))
+            .unwrap_or_default()
+    }
+
+    /// 修改指定表格单元格文本。
+    pub fn set_table_cell_text(
+        &mut self,
+        table_index: usize,
+        row: usize,
+        col: usize,
+        text: &str,
+    ) -> PlumeResult<()> {
+        let mut table = self
+            .inner
+            .table_mut(table_index)
+            .ok_or_else(|| PlumeError::Document(format!("表格 #{table_index} 不存在")))?;
+        let mut cell = table
+            .cell(row, col)
+            .ok_or_else(|| PlumeError::Document(format!("表格单元格 ({row},{col}) 越界")))?;
+        cell.try_set_text(text)
+            .map_err(|e| PlumeError::Document(format!("写入表格单元格失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 向指定表格末尾追加一行，返回追加后的总行数。
+    pub fn add_table_row(&mut self, table_index: usize) -> PlumeResult<usize> {
+        let mut table = self
+            .inner
+            .table_mut(table_index)
+            .ok_or_else(|| PlumeError::Document(format!("表格 #{table_index} 不存在")))?;
+        table
+            .add_row()
+            .map_err(|e| PlumeError::Document(format!("新增表格行失败: {e}")))?;
+        Ok(table.row_count())
+    }
+
+    /// 删除指定表格的某一行（至少保留 1 行）。
+    pub fn remove_table_row(&mut self, table_index: usize, row_index: usize) -> PlumeResult<bool> {
+        let cur_rows = self
+            .inner
+            .table(table_index)
+            .map(|t| t.row_count())
+            .unwrap_or(0);
+        if cur_rows <= 1 {
+            return Ok(false);
+        }
+        self.inner
+            .remove_table_row(table_index, row_index)
+            .map_err(|e| PlumeError::Document(format!("删除表格行失败: {e}")))
+    }
+
+    /// 向指定表格右侧追加一列。
+    pub fn add_table_column(&mut self, table_index: usize) -> PlumeResult<()> {
+        let cols = self
+            .inner
+            .table(table_index)
+            .map(|t| t.column_count())
+            .unwrap_or(0);
+        if cols == 0 {
+            return Err(PlumeError::Document("表格列数为 0".to_string()));
+        }
+        self.inner
+            .insert_table_column(table_index, cols - 1, false)
+            .map_err(|e| PlumeError::Document(format!("新增表格列失败: {e}")))
+    }
+
+    /// 删除指定表格的某一列（至少保留 1 列）。
+    pub fn delete_table_column(&mut self, table_index: usize, col_index: usize) -> PlumeResult<()> {
+        let cols = self
+            .inner
+            .table(table_index)
+            .map(|t| t.column_count())
+            .unwrap_or(0);
+        if cols <= 1 {
+            return Ok(());
+        }
+        self.inner
+            .delete_table_column(table_index, col_index)
+            .map_err(|e| PlumeError::Document(format!("删除表格列失败: {e}")))
+    }
+
+    /// 删除整个嵌入式表格。
+    pub fn remove_table(&mut self, table_index: usize) -> bool {
+        let Some(slot) = self.body_slot_for_table(table_index) else {
+            return false;
+        };
+        self.inner.remove_content(slot)
+    }
+
+    // ==================== 查找与替换 ====================
+
+    /// 在所有段落中检索目标关键字，返回全部命中位置。
+    pub fn find_matches(&self, needle: &str, case_sensitive: bool) -> Vec<FindMatch> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        let lower_needle = if case_sensitive {
+            String::new()
+        } else {
+            needle.to_lowercase()
+        };
+
+        for (para_index, p) in self.inner.paragraphs().into_iter().enumerate() {
+            let text = p.text();
+            if case_sensitive {
+                let mut offset = 0usize;
+                while let Some(rel) = text[offset..].find(needle) {
+                    let byte_start = offset + rel;
+                    let byte_end = byte_start + needle.len();
+                    let char_col = text[..byte_start].chars().count();
+                    results.push(FindMatch {
+                        para_index,
+                        byte_start,
+                        byte_end,
+                        char_col,
+                    });
+                    offset = byte_end;
+                }
+            } else {
+                // 逐字符窗口匹配，保证中英文大小写不敏感时 UTF-8 字节偏移始终精确有效
+                let needle_chars: Vec<char> = lower_needle.chars().collect();
+                let n_len = needle_chars.len();
+                if n_len == 0 {
+                    continue;
+                }
+                let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+                let mut i = 0usize;
+                while i + n_len <= text_chars.len() {
+                    let matched = (0..n_len).all(|k| {
+                        text_chars[i + k]
+                            .1
+                            .to_lowercase()
+                            .eq(needle_chars[k].to_lowercase())
+                    });
+                    if matched {
+                        let byte_start = text_chars[i].0;
+                        let byte_end = if i + n_len < text_chars.len() {
+                            text_chars[i + n_len].0
+                        } else {
+                            text.len()
+                        };
+                        results.push(FindMatch {
+                            para_index,
+                            byte_start,
+                            byte_end,
+                            char_col: i,
+                        });
+                        i += n_len;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// 计算全局查找替换将会修改的段落快照 `(para_index, old_text, new_text)` 与总替换次数（供原子撤销命令使用）。
+    pub fn compute_replace_all(
+        &self,
+        needle: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> (Vec<(usize, String, String)>, usize) {
+        if needle.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let matches = self.find_matches(needle, case_sensitive);
+        if matches.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        let mut per_para: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for m in &matches {
+            if let Some(last) = per_para.last_mut()
+                && last.0 == m.para_index
+            {
+                last.1.push((m.byte_start, m.byte_end));
+            } else {
+                per_para.push((m.para_index, vec![(m.byte_start, m.byte_end)]));
+            }
+        }
+
+        let mut diffs = Vec::with_capacity(per_para.len());
+        for (para_idx, spans) in per_para {
+            let old = self.paragraph_text(para_idx);
+            let mut next = String::with_capacity(old.len());
+            let mut cursor = 0usize;
+            for (s, e) in spans {
+                if s >= cursor && e <= old.len() {
+                    next.push_str(&old[cursor..s]);
+                    next.push_str(replacement);
+                    cursor = e;
+                }
+            }
+            next.push_str(&old[cursor..]);
+            if next != old {
+                diffs.push((para_idx, old, next));
+            }
+        }
+        (diffs, matches.len())
+    }
+
+    /// 直接调用底层 `rdocx` 执行全量文本替换（保留既有调用兼容）。
     pub fn replace_all(&mut self, needle: &str, replacement: &str) -> usize {
         if needle.is_empty() {
             return 0;
@@ -317,90 +855,67 @@ impl WordState {
         self.inner.replace_text(needle, replacement)
     }
 
-    /// 生成供 UI 渲染的段落视图快照列表。
-    pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
+    // ==================== 视图快照与统计 ====================
+
+    /// 读取单个段落的渲染视图快照。
+    pub fn paragraph_view(&self, para_index: usize) -> Option<ParagraphView> {
+        let slot = self.body_slot_for_paragraph(para_index).unwrap_or(para_index);
         self.inner
-            .paragraphs()
-            .into_iter()
-            .enumerate()
-            .map(|(index, p)| {
-                let style = ParagraphStyleKind::from_oxml_style_id(p.style_id());
-                let alignment = match p.alignment() {
-                    Some(RdocxAlign::Center) => TextAlignKind::Center,
-                    Some(RdocxAlign::Right) => TextAlignKind::Right,
-                    Some(RdocxAlign::Justify) => TextAlignKind::Justify,
-                    _ => TextAlignKind::Left,
-                };
-
-                let first_run = p.runs().next();
-                let default_size = match style {
-                    ParagraphStyleKind::Heading1 => 180,
-                    ParagraphStyleKind::Heading2 => 140,
-                    ParagraphStyleKind::Heading3 => 120,
-                    ParagraphStyleKind::Normal => 105,
-                };
-                let default_bold = !matches!(style, ParagraphStyleKind::Normal);
-
-                let font_family = first_run
-                    .as_ref()
-                    .and_then(|r| r.font_name())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "SimSun".to_string());
-                let font_size_tenth_pt = first_run
-                    .as_ref()
-                    .and_then(|r| r.size())
-                    .map(|pt| (pt * 10.0).round() as u16)
-                    .unwrap_or(default_size);
-                let bold = first_run
-                    .as_ref()
-                    .and_then(|r| r.bold_value())
-                    .unwrap_or(default_bold);
-                let italic = first_run
-                    .as_ref()
-                    .and_then(|r| r.italic_value())
-                    .unwrap_or(false);
-                let underline = first_run
-                    .as_ref()
-                    .and_then(|r| r.underline_code_value())
-                    .is_some_and(|v| v != 0);
-                let text_color = first_run
-                    .as_ref()
-                    .and_then(|r| r.color())
-                    .and_then(ColorRgb::from_hex);
-
-                ParagraphView {
-                    index,
-                    text: p.text(),
-                    style,
-                    alignment,
-                    font_family,
-                    font_size_tenth_pt,
-                    bold,
-                    italic,
-                    underline,
-                    text_color,
-                }
-            })
-            .collect()
+            .paragraph(para_index)
+            .map(|p| build_paragraph_view(para_index, slot, &p))
     }
 
-    /// 计算实时中英文字数、段落数与页数估算。
+    /// 生成全部段落的只读渲染视图快照列表。
+    pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
+        let mut out = Vec::new();
+        let mut p_idx = 0usize;
+        for (slot, item) in self.inner.body_items().enumerate() {
+            if let BodyItemRef::Paragraph(p) = item {
+                out.push(build_paragraph_view(p_idx, slot, &p));
+                p_idx += 1;
+            }
+        }
+        out
+    }
+
+    /// 按原始 `.docx` 正文出现顺序生成段落与表格混合渲染块序列。
+    pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
+        let mut out = Vec::new();
+        let mut p_idx = 0usize;
+        let mut t_idx = 0usize;
+        for (slot, item) in self.inner.body_items().enumerate() {
+            match item {
+                BodyItemRef::Paragraph(p) => {
+                    out.push(BodyBlockView::Paragraph(build_paragraph_view(
+                        p_idx, slot, &p,
+                    )));
+                    p_idx += 1;
+                }
+                BodyItemRef::Table(t) => {
+                    out.push(BodyBlockView::Table(build_table_view(t_idx, slot, &t)));
+                    t_idx += 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 计算实时中英文字数、段落数、表格数与页数估算。
     pub fn stats(&self) -> DocStats {
         let paras = self.inner.paragraphs();
+        let tables = self.inner.tables();
         let mut word_count = 0usize;
         let mut char_count = 0usize;
 
-        for p in &paras {
-            let text = p.text();
+        let mut count_str = |text: &str| {
             let mut in_ascii_word = false;
             for ch in text.chars() {
                 if !ch.is_whitespace() {
                     char_count += 1;
                 }
                 if is_cjk(ch) {
-                    if in_ascii_word {
-                        in_ascii_word = false;
-                    }
+                    in_ascii_word = false;
                     word_count += 1;
                 } else if ch.is_alphanumeric() {
                     if !in_ascii_word {
@@ -411,20 +926,147 @@ impl WordState {
                     in_ascii_word = false;
                 }
             }
+        };
+
+        for p in &paras {
+            count_str(&p.text());
+        }
+        for t in &tables {
+            for r in 0..t.row_count() {
+                if let Some(row) = t.row(r) {
+                    for c in 0..row.cell_count() {
+                        if let Some(cell) = row.cell(c) {
+                            count_str(&cell.text());
+                        }
+                    }
+                }
+            }
         }
 
         let estimated_lines: usize = paras
             .iter()
-            .map(|p| (p.text().chars().count() / 42).max(1))
-            .sum();
-        let page_count = (estimated_lines / 38 + 1).max(1);
+            .map(|p| (p.text().chars().count() / 36).max(1))
+            .sum::<usize>()
+            + tables.iter().map(|t| t.row_count() * 2).sum::<usize>();
+        let page_count = (estimated_lines / 34 + 1).max(1);
 
         DocStats {
             page_count,
             paragraph_count: paras.len(),
+            table_count: tables.len(),
             word_count,
             char_count,
         }
+    }
+}
+
+/// 将指定格式修改闭包应用到段落内所有现存 Run。
+fn apply_run_props(para: &mut rdocx::Paragraph<'_>, mut f: impl FnMut(&mut rdocx::Run<'_>)) {
+    let count = para.run_count();
+    for i in 0..count {
+        if let Some(mut run) = para.run_mut(i) {
+            f(&mut run);
+        }
+    }
+}
+
+/// 从 `rdocx::ParagraphRef` 提取内部隔离的 [`ParagraphView`] 快照。
+fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) -> ParagraphView {
+    let style = ParagraphStyleKind::from_oxml_style_id(p.style_id());
+    let alignment = match p.alignment() {
+        Some(RdocxAlign::Center) => TextAlignKind::Center,
+        Some(RdocxAlign::Right) => TextAlignKind::Right,
+        Some(RdocxAlign::Justify) => TextAlignKind::Justify,
+        _ => TextAlignKind::Left,
+    };
+
+    let first_run = p.runs().next();
+    let default_size = match style {
+        ParagraphStyleKind::Heading1 => 180,
+        ParagraphStyleKind::Heading2 => 140,
+        ParagraphStyleKind::Heading3 => 120,
+        ParagraphStyleKind::Normal => 105,
+    };
+    let default_bold = !matches!(style, ParagraphStyleKind::Normal);
+
+    let font_family = first_run
+        .as_ref()
+        .and_then(|r| r.font_name())
+        .map(str::to_string)
+        .unwrap_or_else(|| "SimSun".to_string());
+    let font_size_tenth_pt = first_run
+        .as_ref()
+        .and_then(|r| r.size())
+        .map(|pt| (pt * 10.0).round() as u16)
+        .unwrap_or(default_size);
+    let bold = first_run
+        .as_ref()
+        .and_then(|r| r.bold_value())
+        .unwrap_or(default_bold);
+    let italic = first_run
+        .as_ref()
+        .and_then(|r| r.italic_value())
+        .unwrap_or(false);
+    let underline = first_run
+        .as_ref()
+        .and_then(|r| r.underline_code_value())
+        .is_some_and(|v| v != 0);
+    let text_color = first_run
+        .as_ref()
+        .and_then(|r| r.color())
+        .and_then(ColorRgb::from_hex);
+
+    let line_spacing_multiple = p
+        .line_spacing_multiple()
+        .map(|m| m as f32)
+        .unwrap_or(1.5);
+    let indent_left_pt = p.indent_left().map(|l| l.to_pt() as f32).unwrap_or(0.0);
+    let first_line_indent_pt = p
+        .first_line_indent()
+        .map(|l| l.to_pt() as f32)
+        .unwrap_or(0.0);
+    let space_before_pt = p.space_before().map(|l| l.to_pt() as f32).unwrap_or(0.0);
+    let space_after_pt = p.space_after().map(|l| l.to_pt() as f32).unwrap_or(4.0);
+    let page_break_before = p.page_break_before_value().unwrap_or(false);
+
+    ParagraphView {
+        index,
+        body_slot,
+        text: p.text(),
+        style,
+        alignment,
+        font_family,
+        font_size_tenth_pt,
+        bold,
+        italic,
+        underline,
+        text_color,
+        line_spacing_multiple,
+        indent_left_pt,
+        first_line_indent_pt,
+        space_before_pt,
+        space_after_pt,
+        page_break_before,
+    }
+}
+
+/// 从 `rdocx::TableRef` 提取内部隔离的 [`TableView`] 快照。
+fn build_table_view(table_index: usize, body_slot: usize, t: &TableRef<'_>) -> TableView {
+    let mut rows = Vec::with_capacity(t.row_count());
+    for r in 0..t.row_count() {
+        let mut cols = Vec::new();
+        if let Some(row_ref) = t.row(r) {
+            for c in 0..row_ref.cell_count() {
+                let text = row_ref.cell(c).map(|cell| cell.text()).unwrap_or_default();
+                cols.push(text);
+            }
+        }
+        rows.push(cols);
+    }
+    TableView {
+        table_index,
+        body_slot,
+        rows,
     }
 }
 

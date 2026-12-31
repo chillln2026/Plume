@@ -1,47 +1,173 @@
-//! Plume Office 文字处理领域模型，基于 `rdocx` 封装段落编辑、样式控制与无损 `.docx` 读写。
+//! Plume Office 文字处理领域模型，基于 `rdocx` 封装段落编辑、表格编辑、中文避头尾断行、按需懒分页、查找替换与无损 `.docx` 读写。
 
 pub mod document;
+pub mod layout;
 pub mod model;
 
 pub use document::WordDocument;
-pub use model::{DocStats, ParagraphStyleKind, ParagraphView, TextAlignKind, WordState};
+pub use layout::{
+    A4_HEIGHT_PX, A4_WIDTH_PX, CursorLocation, DocPage, LazyPageLayout, PageBlock, WrappedLine,
+    is_kinsoku_no_end, is_kinsoku_no_start, locate_paragraph_cursor, paginate_lazy,
+    paragraph_metrics_px, wrap_cjk_mixed_lines,
+};
+pub use model::{
+    BodyBlockView, DocStats, FindMatch, PageMargins, ParagraphStyleKind, ParagraphView, TableView,
+    TextAlignKind, WordState,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plume_core::ColorRgb;
 
     #[test]
-    fn welcome_sample_stats_and_styles() {
+    fn welcome_sample_includes_styles_indents_and_embedded_table() {
         let doc = WordDocument::new_welcome_sample();
+        let blocks = doc.body_blocks_view();
+        assert!(blocks.iter().any(|b| matches!(b, BodyBlockView::Table(_))));
+
         let paras = doc.paragraphs_view();
-        assert_eq!(paras.len(), 6);
         assert_eq!(paras[0].style, ParagraphStyleKind::Heading1);
         assert_eq!(paras[0].alignment, TextAlignKind::Center);
+        assert!((paras[2].first_line_indent_pt - 21.0).abs() < 0.5);
+        assert!((paras[2].line_spacing_multiple - 1.5).abs() < 0.05);
+
         let stats = doc.stats();
-        assert!(stats.word_count > 80);
-        assert!(stats.page_count >= 1);
+        assert!(stats.word_count > 120);
+        assert_eq!(stats.table_count, 1);
     }
 
     #[test]
-    fn edit_undo_redo_and_docx_file_roundtrip() {
-        let mut doc = WordDocument::new_blank("测试文档.docx");
-        doc.commit_paragraph_text(0, "第一段正文内容").unwrap();
-        assert!(doc.is_dirty());
-        assert_eq!(doc.paragraphs_view()[0].text, "第一段正文内容");
+    fn cjk_kinsoku_line_breaking_forbids_leading_and_trailing_punctuation() {
+        // 构造恰好在标点附近换行的中英文混排文本
+        let text = "中文排版测试文本，紧跟逗号。还有书名号《测试》以及括号（内容）和 English words。";
+        let lines = wrap_cjk_mixed_lines(text, 140.0, 14.0, 28.0);
+        assert!(lines.len() >= 3);
 
+        for line in &lines {
+            let mut chars = line.text.chars();
+            if let Some(first) = chars.next() {
+                assert!(
+                    !is_kinsoku_no_start(first),
+                    "行首出现避头标点 `{first}`: {:?}",
+                    lines
+                );
+            }
+            if let Some(last) = line.text.chars().last() {
+                assert!(
+                    !is_kinsoku_no_end(last),
+                    "行尾出现避尾标点 `{last}`: {:?}",
+                    lines
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_pagination_splits_pages_and_respects_page_break_before() {
+        let mut doc = WordDocument::new_blank("懒分页测试.docx");
+        doc.commit_paragraph_text(0, "第一页开头段落").unwrap();
+        for i in 1..=60 {
+            doc.add_paragraph_after_active(&format!(
+                "第 {i} 段测试正文：这是一段用于验证 A4 按需懒分页引擎与多页滚动布局的中文示例文本，包含中英文混合排版 Rust GPUI。"
+            ));
+        }
+
+        // 首屏限制为 2 页时仅排版 2 页并标记仍有后续页
+        doc.rendered_page_limit = 2;
+        let lazy = doc.layout_pages();
+        assert_eq!(lazy.pages.len(), 2);
+        assert!(lazy.has_more_pages);
+        assert!(lazy.estimated_total_pages > 2);
+
+        // 展开全部页后无剩余未排页
+        doc.expand_all_pages();
+        let full = doc.layout_pages();
+        assert!(!full.has_more_pages);
+        assert!(full.pages.len() >= 3);
+
+        // 验证段前显式分页符
+        let mut pb_doc = WordDocument::new_blank("分页符.docx");
+        pb_doc.commit_paragraph_text(0, "第一页内容").unwrap();
+        pb_doc.add_paragraph_after_active("强制落到第二页");
+        assert!(pb_doc.toggle_active_page_break());
+        let pb_layout = pb_doc.layout_pages();
+        assert_eq!(pb_layout.pages.len(), 2);
+        assert_eq!(pb_doc.cursor_location(0).page, 2);
+    }
+
+    #[test]
+    fn paragraph_formatting_and_table_editing_roundtrip_docx() {
+        let mut doc = WordDocument::new_blank("格式与表格测试.docx");
+        doc.commit_paragraph_text(0, "标题与正文测试").unwrap();
+        doc.set_active_font_family("Microsoft YaHei");
+        doc.set_active_font_size(140);
+        doc.set_active_text_color(Some(ColorRgb::from_u32_rgb(0x2B579A)));
+        doc.set_active_line_spacing(2.0);
+        assert!(doc.toggle_active_first_line_indent());
+        doc.adjust_active_left_indent(true);
+
+        let t_idx = doc.insert_table_after_active(2, 3);
+        doc.commit_table_cell_text(t_idx, 1, 0, "项目A").unwrap();
+        doc.commit_table_cell_text(t_idx, 1, 1, "已完成").unwrap();
+        assert_eq!(doc.add_row_to_table(t_idx).unwrap(), 3);
+        doc.add_col_to_table(t_idx).unwrap();
+
+        // 验证单元格撤销重做
         doc.undo().unwrap();
-        assert_eq!(doc.paragraphs_view()[0].text, "");
-        assert!(!doc.is_dirty());
-
+        assert_eq!(doc.state.table_cell_text(t_idx, 1, 1), "");
         doc.redo().unwrap();
-        assert_eq!(doc.paragraphs_view()[0].text, "第一段正文内容");
+        assert_eq!(doc.state.table_cell_text(t_idx, 1, 1), "已完成");
 
-        let tmp = std::env::temp_dir().join(format!("plume_doc_test_{}.docx", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("plume_doc_p3_{}.docx", std::process::id()));
         doc.save_as(&tmp).unwrap();
         assert!(!doc.is_dirty());
 
         let loaded = WordDocument::open(&tmp).unwrap();
-        assert_eq!(loaded.paragraphs_view()[0].text, "第一段正文内容");
+        let p0 = &loaded.paragraphs_view()[0];
+        assert_eq!(p0.text, "标题与正文测试");
+        assert_eq!(p0.font_family, "Microsoft YaHei");
+        assert_eq!(p0.font_size_tenth_pt, 140);
+        assert_eq!(p0.text_color, Some(ColorRgb::from_u32_rgb(0x2B579A)));
+        assert!((p0.line_spacing_multiple - 2.0).abs() < 0.05);
+        assert!((p0.first_line_indent_pt - 21.0).abs() < 0.5);
+        assert!((p0.indent_left_pt - 18.0).abs() < 0.5);
+
+        let blocks = loaded.body_blocks_view();
+        let tbl = blocks
+            .iter()
+            .find_map(|b| match b {
+                BodyBlockView::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("保存后应完整保留嵌入式表格");
+        assert_eq!(tbl.rows.len(), 3);
+        assert_eq!(tbl.rows[0].len(), 4);
+        assert_eq!(tbl.rows[1][0], "项目A");
+        assert_eq!(tbl.rows[1][1], "已完成");
+
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn find_and_replace_supports_case_insensitivity_and_undo() {
+        let mut doc = WordDocument::new_blank("查找替换.docx");
+        doc.commit_paragraph_text(0, "Plume 引擎支持 plume 极速排版与 PLUME 文档。").unwrap();
+        doc.add_paragraph_after_active("第二段也包含 Plume 关键字。");
+
+        let ci_matches = doc.find_matches("plume", false);
+        assert_eq!(ci_matches.len(), 4);
+        let cs_matches = doc.find_matches("Plume", true);
+        assert_eq!(cs_matches.len(), 2);
+
+        let replaced = doc.replace_all_undoable("plume", "羽翼", false).unwrap();
+        assert_eq!(replaced, 4);
+        assert!(doc.paragraphs_view()[0].text.contains("羽翼 引擎"));
+        assert!(doc.paragraphs_view()[1].text.contains("羽翼 关键字"));
+
+        // 原子撤销一次即可恢复两段原文
+        doc.undo().unwrap();
+        assert!(doc.paragraphs_view()[0].text.contains("Plume 引擎"));
+        assert!(doc.paragraphs_view()[1].text.contains("Plume 关键字"));
     }
 }

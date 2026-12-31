@@ -3,11 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use plume_core::{Command, PlumeError, PlumeResult, UndoStack};
+use plume_core::{ColorRgb, Command, PlumeError, PlumeResult, UndoStack};
 
-use crate::model::{DocStats, ParagraphStyleKind, ParagraphView, TextAlignKind, WordState};
+use crate::layout::{CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy};
+use crate::model::{
+    BodyBlockView, DocStats, FindMatch, PageMargins, ParagraphStyleKind, ParagraphView,
+    TextAlignKind, WordState,
+};
 
-/// 段落文本修改命令。
+/// 单段文本修改命令。
 #[derive(Debug)]
 struct EditParagraphTextCmd {
     index: usize,
@@ -31,7 +35,106 @@ impl Command<WordState> for EditParagraphTextCmd {
     }
 }
 
-/// Word 文档控制器，封装 `rdocx` 状态、撤销重做栈、活动段落与缩放标尺状态。
+/// 插入新段落命令（支持原子撤销删除）。
+#[derive(Debug)]
+struct InsertParagraphCmd {
+    after_index: usize,
+    text: String,
+    inserted_index: usize,
+}
+
+impl Command<WordState> for InsertParagraphCmd {
+    fn label(&self) -> &str {
+        "插入段落"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        self.inserted_index = target.insert_paragraph_after(self.after_index, &self.text);
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        target.remove_paragraph(self.inserted_index);
+        Ok(())
+    }
+}
+
+/// 删除段落命令（支持撤销后精确恢复原段落内容）。
+#[derive(Debug)]
+struct DeleteParagraphCmd {
+    index: usize,
+    old_text: String,
+}
+
+impl Command<WordState> for DeleteParagraphCmd {
+    fn label(&self) -> &str {
+        "删除段落"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        target.remove_paragraph(self.index);
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        target.insert_paragraph_at(self.index, &self.old_text);
+        Ok(())
+    }
+}
+
+/// 批量查找替换命令（单次原子撤销可还原所有被替换的段落）。
+#[derive(Debug)]
+struct BatchReplaceTextCmd {
+    changes: Vec<(usize, String, String)>,
+}
+
+impl Command<WordState> for BatchReplaceTextCmd {
+    fn label(&self) -> &str {
+        "查找替换"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        for (idx, _, new_text) in &self.changes {
+            target.set_paragraph_text(*idx, new_text)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        for (idx, old_text, _) in &self.changes {
+            target.set_paragraph_text(*idx, old_text)?;
+        }
+        Ok(())
+    }
+}
+
+/// 嵌入式表格单元格修改命令。
+#[derive(Debug)]
+struct EditTableCellCmd {
+    table_index: usize,
+    row: usize,
+    col: usize,
+    old_text: String,
+    new_text: String,
+}
+
+impl Command<WordState> for EditTableCellCmd {
+    fn label(&self) -> &str {
+        "编辑表格单元格"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        target.set_table_cell_text(self.table_index, self.row, self.col, &self.new_text)?;
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        target.set_table_cell_text(self.table_index, self.row, self.col, &self.old_text)?;
+        Ok(())
+    }
+}
+
+/// Word 文档控制器，封装 `rdocx` 状态、撤销重做栈、活动段落、页边距与按需懒分页窗口。
 pub struct WordDocument {
     /// 底层 Word 文档状态。
     pub state: WordState,
@@ -39,6 +142,8 @@ pub struct WordDocument {
     undo_stack: UndoStack<WordState>,
     /// 当前选中段落索引。
     pub active_paragraph: usize,
+    /// 当前激活的嵌入式表格索引（供表格工具条高亮）。
+    pub active_table: Option<usize>,
     /// 磁盘关联路径。
     pub file_path: Option<PathBuf>,
     /// 文档标题。
@@ -47,6 +152,10 @@ pub struct WordDocument {
     pub zoom: f32,
     /// 是否显示顶部水平标尺。
     pub show_ruler: bool,
+    /// 页面页边距配置（常规 / 窄 / 宽）。
+    pub page_margins: PageMargins,
+    /// 懒分页当前已展开排版的页数上限（首屏优先排版前 4 页，滚动按需增量扩展）。
+    pub rendered_page_limit: usize,
 }
 
 impl WordDocument {
@@ -55,7 +164,7 @@ impl WordDocument {
         Self::from_state(WordState::new_blank(), title.into(), None)
     }
 
-    /// 创建内置中文排版示例文档。
+    /// 创建内置中文排版与嵌入式表格示例文档。
     pub fn new_welcome_sample() -> Self {
         Self::from_state(
             WordState::new_welcome_sample(),
@@ -81,10 +190,13 @@ impl WordDocument {
             state,
             undo_stack: UndoStack::new(500),
             active_paragraph: 0,
+            active_table: None,
             file_path,
             title,
             zoom: 1.0,
             show_ruler: true,
+            page_margins: PageMargins::NORMAL,
+            rendered_page_limit: 4,
         }
     }
 
@@ -96,7 +208,7 @@ impl WordDocument {
         self.save_as(path)
     }
 
-    /// 另存为指定 `.docx` 路径。
+    /// 另存为指定 `.docx` 路径并清除脏标记。
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> PlumeResult<()> {
         let path = path.as_ref();
         self.state.save_file(path)?;
@@ -123,14 +235,42 @@ impl WordDocument {
         self.undo_stack.execute(Box::new(cmd), &mut self.state)
     }
 
-    /// 在当前段落后追加新段落。
+    /// 在当前段落后插入新段落（可撤销）。
     pub fn add_paragraph_after_active(&mut self, text: &str) {
-        let insert_idx = (self.active_paragraph + 1).min(self.state.paragraph_count());
-        self.state.insert_paragraph(insert_idx, text);
-        self.active_paragraph = insert_idx;
+        let cmd = InsertParagraphCmd {
+            after_index: self.active_paragraph,
+            text: text.to_string(),
+            inserted_index: self.active_paragraph + 1,
+        };
+        if self
+            .undo_stack
+            .execute(Box::new(cmd), &mut self.state)
+            .is_ok()
+        {
+            self.active_paragraph =
+                (self.active_paragraph + 1).min(self.state.paragraph_count().saturating_sub(1));
+        }
     }
 
-    /// 设置当前活动段落样式。
+    /// 删除当前活动段落（至少保留 1 段，可撤销）。
+    pub fn delete_active_paragraph(&mut self) -> Result<bool> {
+        if self.state.paragraph_count() <= 1 {
+            return Ok(false);
+        }
+        let idx = self
+            .active_paragraph
+            .min(self.state.paragraph_count().saturating_sub(1));
+        let old_text = self.state.paragraph_text(idx);
+        let cmd = DeleteParagraphCmd {
+            index: idx,
+            old_text,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.active_paragraph = idx.min(self.state.paragraph_count().saturating_sub(1));
+        Ok(true)
+    }
+
+    /// 设置当前活动段落样式（正文 / 标题 1 / 标题 2 / 标题 3）。
     pub fn set_active_style(&mut self, style: ParagraphStyleKind) {
         self.state.set_paragraph_style(self.active_paragraph, style);
     }
@@ -145,6 +285,50 @@ impl WordDocument {
     pub fn set_active_font_size(&mut self, tenth_pt: u16) {
         self.state
             .set_paragraph_font_size(self.active_paragraph, tenth_pt);
+    }
+
+    /// 设置当前活动段落字体族。
+    pub fn set_active_font_family(&mut self, font_name: &str) {
+        self.state
+            .set_paragraph_font_family(self.active_paragraph, font_name);
+    }
+
+    /// 设置当前活动段落字体颜色。
+    pub fn set_active_text_color(&mut self, color: Option<ColorRgb>) {
+        self.state
+            .set_paragraph_text_color(self.active_paragraph, color);
+    }
+
+    /// 设置当前活动段落倍距行高（1.0 / 1.5 / 2.0）。
+    pub fn set_active_line_spacing(&mut self, multiple: f32) {
+        self.state
+            .set_paragraph_line_spacing(self.active_paragraph, multiple);
+    }
+
+    /// 切换当前活动段落中文两字符首行缩进（21pt）。
+    pub fn toggle_active_first_line_indent(&mut self) -> bool {
+        let cur = self
+            .state
+            .paragraph_view(self.active_paragraph)
+            .map(|p| p.first_line_indent_pt)
+            .unwrap_or(0.0);
+        let enable = cur <= 0.5;
+        self.state
+            .set_paragraph_first_line_indent(self.active_paragraph, if enable { 21.0 } else { 0.0 });
+        enable
+    }
+
+    /// 增加或减少当前活动段落左缩进（每次 ±18pt）。
+    pub fn adjust_active_left_indent(&mut self, increase: bool) {
+        let delta = if increase { 18.0 } else { -18.0 };
+        self.state
+            .adjust_paragraph_left_indent(self.active_paragraph, delta);
+    }
+
+    /// 切换当前活动段落前的分页符。
+    pub fn toggle_active_page_break(&mut self) -> bool {
+        self.state
+            .toggle_paragraph_page_break_before(self.active_paragraph)
     }
 
     /// 切换当前段落加粗。
@@ -162,14 +346,153 @@ impl WordDocument {
         self.state.toggle_paragraph_underline(self.active_paragraph);
     }
 
-    /// 撤销上一步文本修改。
-    pub fn undo(&mut self) -> Result<Option<String>> {
-        self.undo_stack.undo(&mut self.state)
+    // ==================== 嵌入式表格控制 ====================
+
+    /// 在当前段落后插入新表格，并设为激活表格。
+    pub fn insert_table_after_active(&mut self, rows: usize, cols: usize) -> usize {
+        let idx = self
+            .state
+            .insert_table_after_paragraph(self.active_paragraph, rows, cols);
+        self.active_table = Some(idx);
+        idx
     }
 
-    /// 重做上一步撤销的文本修改。
+    /// 提交表格单元格编辑（写入撤销栈）。
+    pub fn commit_table_cell_text(
+        &mut self,
+        table_index: usize,
+        row: usize,
+        col: usize,
+        new_text: impl Into<String>,
+    ) -> Result<()> {
+        let new_text = new_text.into();
+        let old_text = self.state.table_cell_text(table_index, row, col);
+        if old_text == new_text {
+            return Ok(());
+        }
+        let cmd = EditTableCellCmd {
+            table_index,
+            row,
+            col,
+            old_text,
+            new_text,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)
+    }
+
+    /// 为指定表格追加一行。
+    pub fn add_row_to_table(&mut self, table_index: usize) -> PlumeResult<usize> {
+        self.state.add_table_row(table_index)
+    }
+
+    /// 删除指定表格末行。
+    pub fn remove_last_row_from_table(&mut self, table_index: usize) -> PlumeResult<bool> {
+        let cur = self
+            .state
+            .body_blocks_view()
+            .into_iter()
+            .find_map(|b| match b {
+                BodyBlockView::Table(t) if t.table_index == table_index => Some(t.rows.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if cur <= 1 {
+            return Ok(false);
+        }
+        self.state.remove_table_row(table_index, cur - 1)
+    }
+
+    /// 为指定表格追加一列。
+    pub fn add_col_to_table(&mut self, table_index: usize) -> PlumeResult<()> {
+        self.state.add_table_column(table_index)
+    }
+
+    /// 删除指定表格。
+    pub fn delete_table(&mut self, table_index: usize) -> bool {
+        let ok = self.state.remove_table(table_index);
+        if ok && self.active_table == Some(table_index) {
+            self.active_table = None;
+        }
+        ok
+    }
+
+    // ==================== 查找与替换 ====================
+
+    /// 检索全篇文档中的匹配位置列表。
+    pub fn find_matches(&self, needle: &str, case_sensitive: bool) -> Vec<FindMatch> {
+        self.state.find_matches(needle, case_sensitive)
+    }
+
+    /// 替换单个命中项（写入撤销栈）。
+    pub fn replace_single_match(&mut self, m: &FindMatch, replacement: &str) -> Result<bool> {
+        let old = self.state.paragraph_text(m.para_index);
+        if m.byte_end > old.len() || m.byte_start > m.byte_end {
+            return Ok(false);
+        }
+        let next = format!("{}{}{}", &old[..m.byte_start], replacement, &old[m.byte_end..]);
+        self.commit_paragraph_text(m.para_index, next)?;
+        self.active_paragraph = m.para_index;
+        Ok(true)
+    }
+
+    /// 全文批量查找替换（写入撤销栈，单步 Ctrl+Z 可完整还原），返回替换次数。
+    pub fn replace_all_undoable(
+        &mut self,
+        needle: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> Result<usize> {
+        let (changes, count) = self
+            .state
+            .compute_replace_all(needle, replacement, case_sensitive);
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let cmd = BatchReplaceTextCmd { changes };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        Ok(count)
+    }
+
+    // ==================== 懒分页与状态查询 ====================
+
+    /// 按需懒分页计算（默认渲染至 `rendered_page_limit` 页，保障首屏极速响应）。
+    pub fn layout_pages(&self) -> LazyPageLayout {
+        let blocks = self.state.body_blocks_view();
+        paginate_lazy(&blocks, self.page_margins, self.rendered_page_limit)
+    }
+
+    /// 向后按需扩展懒分页窗口（每次增量排版 4 页）。
+    pub fn load_more_pages(&mut self) {
+        self.rendered_page_limit = self.rendered_page_limit.saturating_add(4);
+    }
+
+    /// 展开全部页面（用于“展开全部页”或全文跳转到末尾命中段落）。
+    pub fn expand_all_pages(&mut self) {
+        self.rendered_page_limit = usize::MAX / 2;
+    }
+
+    /// 计算活动段落与字符列对应的精确页码/行号/列号。
+    pub fn cursor_location(&self, char_col: usize) -> CursorLocation {
+        let layout = self.layout_pages();
+        locate_paragraph_cursor(&layout, self.active_paragraph, char_col)
+    }
+
+    /// 撤销上一步编辑。
+    pub fn undo(&mut self) -> Result<Option<String>> {
+        let res = self.undo_stack.undo(&mut self.state)?;
+        self.active_paragraph = self
+            .active_paragraph
+            .min(self.state.paragraph_count().saturating_sub(1));
+        Ok(res)
+    }
+
+    /// 重做上一步撤销的编辑。
     pub fn redo(&mut self) -> Result<Option<String>> {
-        self.undo_stack.redo(&mut self.state)
+        let res = self.undo_stack.redo(&mut self.state)?;
+        self.active_paragraph = self
+            .active_paragraph
+            .min(self.state.paragraph_count().saturating_sub(1));
+        Ok(res)
     }
 
     /// 是否可撤销。
@@ -190,6 +513,11 @@ impl WordDocument {
     /// 获取全部段落渲染视图。
     pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
         self.state.paragraphs_view()
+    }
+
+    /// 获取有序正文块（段落 + 表格）渲染视图。
+    pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
+        self.state.body_blocks_view()
     }
 
     /// 获取实时文档统计。

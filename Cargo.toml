@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plume-core",
+    "crates/plume-ooxml",
+    "crates/plume-sheet",
+    "crates/plume-doc",
+    "crates/plume-ui",
+    "crates/plume-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Plume Office Contributors"]
+
+[workspace.dependencies]
+plume-core = { path = "crates/plume-core" }
+plume-ooxml = { path = "crates/plume-ooxml" }
+plume-sheet = { path = "crates/plume-sheet" }
+plume-doc = { path = "crates/plume-doc" }
+plume-ui = { path = "crates/plume-ui" }
+
+# UI & GPU rendering
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+unicode-segmentation = "1.12"
+
+# Excel formula engine
+ironcalc_base = "0.10.0"
+
+# OOXML streaming read/write
+quick-xml = "0.43.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Word text buffer & layout
+ropey = "1.6.1"
+
+# Performance & infrastructure
+mimalloc = "3.7.3"
+lasso = { version = "0.7.3", features = ["multi-threaded"] }
+roaring = "0.12.0"
+rustc-hash = "2.1.5"
+rayon = "1.12.0"
+smallvec = "1.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+log = "0.4"
+chrono = "0.4"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_Ime",
+    "Win32_Graphics_Dwm",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

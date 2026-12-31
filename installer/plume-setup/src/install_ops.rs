@@ -5,6 +5,7 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -77,6 +78,82 @@ fn start_menu_programs_dir() -> Option<PathBuf> {
 /// 将 Rust `&str` 编码为以 `\0` 结尾的 UTF-16 宽字符向量。
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 查询目标安装目录所在磁盘分区的可用字节数（自动向上回溯至已存在的祖先目录或盘符根目录）。
+pub fn query_disk_free_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let check_path = if probe.as_os_str().is_empty() {
+        path.components()
+            .next()
+            .map(|c| PathBuf::from(c.as_os_str()).join(r"\"))?
+    } else {
+        probe
+    };
+    let w_dir = to_wide(&check_path.display().to_string());
+    let mut free_avail = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(w_dir.as_ptr()),
+            Some(&mut free_avail),
+            None,
+            None,
+        )
+        .ok()?;
+    }
+    Some(free_avail)
+}
+
+/// 估算压缩载荷解压后的所需磁盘空间字节数（用于安装向导实时显示）。
+pub fn estimate_required_bytes(payload_zip: &[u8]) -> u64 {
+    let cursor = Cursor::new(payload_zip);
+    if let Ok(mut archive) = ZipArchive::new(cursor) {
+        let mut total = 0u64;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                total = total.saturating_add(entry.size());
+            }
+        }
+        if total > 0 {
+            return total;
+        }
+    }
+    // 兜底估值：纯 Rust 主程序 + 图标资源约 18 MB
+    18 * 1024 * 1024
+}
+
+/// 将字节数格式化为简洁中文可读容量字符串（如 `18.5 MB` / `30.2 GB`）。
+pub fn format_size_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 检测当前系统已注册的 Plume Office 安装目录（供图形卸载向导预先展示）。
+pub fn detect_installed_dir() -> PathBuf {
+    query_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "InstallLocation")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+        })
+        .unwrap_or_else(default_install_dir)
 }
 
 /// 弹出 Win32 原生文件夹选择对话框，供用户自定义安装目录。

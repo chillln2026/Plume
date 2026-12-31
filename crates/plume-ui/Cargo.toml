@@ -12,9 +12,7 @@ plume-sheet.workspace = true
 plume-doc.workspace = true
 gpui.workspace = true
 unicode-segmentation.workspace = true
-rustc-hash.workspace = true
-anyhow.workspace = true
-log.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

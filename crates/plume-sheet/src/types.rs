@@ -1,7 +1,8 @@
-//! 电子表格核心坐标、选区、渲染视图与统计数据结构（不暴露任何第三方计算库类型）。
+//! 电子表格核心坐标、选区、合并区域、筛选排序与渲染视图数据结构（不暴露任何第三方计算库类型）。
 
 use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign};
 use plume_io::{format_cell_ref, format_range_ref};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// Excel 标准最大行数（1,048,576 行）。
@@ -107,6 +108,62 @@ impl CellRange {
     }
 }
 
+/// 合并单元格区域（0 起始闭区间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MergedRegion {
+    pub start_row: u32,
+    pub start_col: u32,
+    pub end_row: u32,
+    pub end_col: u32,
+}
+
+impl MergedRegion {
+    /// 判断指定单元格是否处于该合并区域内部。
+    #[inline]
+    pub fn contains(self, row: u32, col: u32) -> bool {
+        row >= self.start_row && row <= self.end_row && col >= self.start_col && col <= self.end_col
+    }
+
+    /// 判断指定单元格是否为该合并区域的左上主格。
+    #[inline]
+    pub fn is_anchor(self, row: u32, col: u32) -> bool {
+        row == self.start_row && col == self.start_col
+    }
+
+    /// 转换为 [`CellRange`]。
+    #[inline]
+    pub fn to_range(self) -> CellRange {
+        CellRange::new(
+            CellCoord::new(self.start_row, self.start_col),
+            CellCoord::new(self.end_row, self.end_col),
+        )
+    }
+}
+
+/// 工作表自动筛选状态。
+#[derive(Debug, Clone, Default)]
+pub struct AutoFilterState {
+    /// 筛选表头所在行索引（0 起始）。
+    pub header_row: u32,
+    /// 筛选覆盖的起始列（含）。
+    pub start_col: u32,
+    /// 筛选覆盖的结束列（含）。
+    pub end_col: u32,
+    /// 筛选数据区末行索引（含）。
+    pub end_row: u32,
+    /// 各列激活的文本匹配条件（列索引 -> 关键字或精确值）。
+    pub column_filters: FxHashMap<u32, String>,
+}
+
+/// 多列排序关键字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortKey {
+    /// 参与排序的列索引（0 起始）。
+    pub col: u32,
+    /// 是否升序（`true` 升序，`false` 降序）。
+    pub ascending: bool,
+}
+
 /// 面向 GPU 画布渲染的轻量单元格视图快照。
 #[derive(Debug, Clone)]
 pub struct CellRenderData {
@@ -132,8 +189,10 @@ pub struct CellRenderData {
     pub strikethrough: bool,
     /// 文本前景色（为空则采用主题默认正文色）。
     pub text_color: Option<ColorRgb>,
-    /// 单元格填充背景色。
+    /// 单元格填充背景色（已综合条件格式色阶/高亮覆盖）。
     pub fill_color: Option<ColorRgb>,
+    /// 条件格式数据条（比例 `0.0..=1.0`, 颜色）。
+    pub data_bar: Option<(f32, ColorRgb)>,
     /// 水平对齐方式。
     pub h_align: HorizontalAlign,
     /// 垂直对齐方式。
@@ -157,6 +216,7 @@ impl Default for CellRenderData {
             strikethrough: false,
             text_color: None,
             fill_color: None,
+            data_bar: None,
             h_align: HorizontalAlign::General,
             v_align: VerticalAlign::Middle,
             wrap_text: false,

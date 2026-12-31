@@ -1,9 +1,11 @@
-//! 基于 `ironcalc` 引擎的工作簿核心状态与稀疏视图缓存（列宽、行高、`RoaringBitmap` 隐藏位图）。
+//! 基于 `ironcalc` 引擎的工作簿核心状态、合并单元格、自动筛选、条件格式与智能填充算法。
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::path::Path;
 
 use ironcalc::base::cell::CellValue as IcCellValue;
+use ironcalc::base::expressions::types::Area as IcArea;
 use ironcalc::base::types::{
     Alignment as IcAlignment, CellType as IcCellType, Color as IcColor,
     HorizontalAlignment as IcHAlign, Style as IcStyle, VerticalAlignment as IcVAlign,
@@ -17,12 +19,14 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 
+use crate::cf::{CellCfDecoration, ConditionalFormatRule, eval_three_color_scale};
 use crate::types::{
-    CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, MAX_COLS,
-    MAX_ROWS, SelectionStats, SheetMetaInfo,
+    AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
+    DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, SelectionStats, SheetMetaInfo,
+    SortKey,
 };
 
-/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存 + `RoaringBitmap` 隐藏/筛选行位图）。
+/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存、`RoaringBitmap` 隐藏/筛选位图、条件格式与筛选配置）。
 #[derive(Debug, Clone, Default)]
 pub struct SheetViewExt {
     /// 稀疏自定义列宽覆盖（像素）。
@@ -35,6 +39,10 @@ pub struct SheetViewExt {
     pub filtered_rows: RoaringBitmap,
     /// 手动隐藏列位图。
     pub hidden_cols: RoaringBitmap,
+    /// 自动筛选配置（启用时为 `Some`）。
+    pub auto_filter: Option<AutoFilterState>,
+    /// 条件格式规则列表。
+    pub cf_rules: Vec<ConditionalFormatRule>,
 }
 
 impl SheetViewExt {
@@ -53,7 +61,7 @@ impl SheetViewExt {
 
 /// 电子表格核心工作簿状态，底层直接复用 `ironcalc::base::Model` 完成稀疏存储与公式求值。
 pub struct WorkbookState {
-    /// IronCalc 计算模型（内部采用稀疏行列存储，不分配全量二维数组）。
+    /// IronCalc 计算模型（内部采用稀疏分块存储，不分配全量二维数组）。
     model: Model<'static>,
     /// 与各工作表一一对应的轻量 UI 视图扩展状态。
     sheet_exts: Vec<SheetViewExt>,
@@ -76,25 +84,24 @@ impl WorkbookState {
         Ok(state)
     }
 
-    /// 创建内置演示工作簿（包含双工作表、中文财务数据、样式及实时 IronCalc 公式）。
+    /// 创建内置演示工作簿（包含合并标题、冻结表头、数据条条件格式、双工作表及实时 IronCalc 公式）。
     pub fn new_welcome_sample() -> PlumeResult<Self> {
         let mut state = Self::new_blank("2026季度销售汇总")?;
         let _ = state.rename_sheet(0, "销售汇总");
 
-        // 设置列宽以优雅展示中文表头与金额
         let widths = [
             (0, 118.0),
             (1, 128.0),
             (2, 92.0),
             (3, 98.0),
-            (4, 118.0),
+            (4, 126.0),
             (5, 96.0),
             (6, 108.0),
         ];
         for (c, w) in widths {
             state.set_col_width_px(0, c, w);
         }
-        state.set_row_height_px(0, 0, 30.0);
+        state.set_row_height_px(0, 0, 32.0);
         state.set_row_height_px(0, 1, 26.0);
 
         // 标题与表头
@@ -136,15 +143,18 @@ impl WorkbookState {
         state.set_cell_input_no_eval(0, 10, 0, "平均区域销售额")?;
         state.set_cell_input_no_eval(0, 10, 1, "=AVERAGE(E3:E7)")?;
 
-        // 样式美化
+        // 样式美化与合并居中标题
         let title_style = CellStyle {
             font_family: "Microsoft YaHei".to_string(),
             font_size_tenth_pt: 130,
             bold: true,
             text_color: Some(ColorRgb::EXCEL_GREEN),
+            fill_color: Some(ColorRgb::from_u32_rgb(0xF5FAF7)),
+            h_align: HorizontalAlign::Center,
             ..CellStyle::default()
         };
         state.set_cell_style(0, 0, 0, &title_style)?;
+        let _ = state.merge_cells_center(0, CellRange::new(CellCoord::new(0, 0), CellCoord::new(0, 6)));
 
         let header_style = CellStyle {
             font_family: "Microsoft YaHei".to_string(),
@@ -207,7 +217,18 @@ impl WorkbookState {
         state.set_cell_style(0, 9, 1, &currency_style)?;
         state.set_cell_style(0, 10, 1, &currency_style)?;
 
-        // 添加第二个工作表，方便验证多工作表切换
+        // 销售额列默认开启雅致的数据条条件格式，直观呈现区域业绩对比
+        state.add_cf_rule(
+            0,
+            ConditionalFormatRule::DataBar {
+                range: CellRange::new(CellCoord::new(2, 4), CellCoord::new(6, 4)),
+                color: ColorRgb::from_u32_rgb(0x34A867),
+            },
+        );
+        // 冻结前两行（标题 + 表头）
+        state.set_frozen_panes(0, 2, 0);
+
+        // 添加第二个工作表
         let s2 = state.add_sheet_named("预算指标");
         state.set_cell_input_no_eval(s2, 0, 0, "费用类别")?;
         state.set_cell_input_no_eval(s2, 0, 1, "年度预算")?;
@@ -288,12 +309,12 @@ impl WorkbookState {
         IronCalcCodec::new().save_bytes(&self.model)
     }
 
-    /// 触发 IronCalc 依赖图全量/增量求值。
+    /// 触发 IronCalc 依赖图重算。
     pub fn evaluate(&mut self) {
         self.model.evaluate();
     }
 
-    /// 写入单元格用户输入（文本、数字或以 `=` 开头的公式）但不立即求值，用于批量装载。
+    /// 写入单元格用户输入但不立即求值，用于批量装载。
     pub fn set_cell_input_no_eval(
         &mut self,
         sheet: usize,
@@ -322,7 +343,7 @@ impl WorkbookState {
         Ok(())
     }
 
-    /// 获取单元格原始编辑内容（供公式栏与双击编辑框使用；公式单元格带前导 `=`）。
+    /// 获取单元格原始编辑内容（公式单元格带前导 `=`）。
     pub fn get_cell_input(&self, sheet: usize, row: u32, col: u32) -> String {
         let r1 = (row + 1) as i32;
         let c1 = (col + 1) as i32;
@@ -334,13 +355,156 @@ impl WorkbookState {
             .unwrap_or_default()
     }
 
+    /// 获取单元格求值后的原始数值（非数值返回 `None`）。
+    pub fn get_cell_number(&self, sheet: usize, row: u32, col: u32) -> Option<f64> {
+        match self
+            .model
+            .get_cell_value_by_index(sheet as u32, (row + 1) as i32, (col + 1) as i32)
+        {
+            Ok(IcCellValue::Number(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// 评估指定单元格上的条件格式修饰结果（数据条、三色阶、高亮规则）。
+    pub fn eval_cf_for_cell(&self, sheet: usize, row: u32, col: u32, display_text: &str) -> CellCfDecoration {
+        let Some(ext) = self.sheet_exts.get(sheet) else {
+            return CellCfDecoration::default();
+        };
+        if ext.cf_rules.is_empty() {
+            return CellCfDecoration::default();
+        }
+
+        let mut deco = CellCfDecoration::default();
+        let num_val = self.get_cell_number(sheet, row, col);
+
+        for rule in &ext.cf_rules {
+            if !rule.range().contains(row, col) {
+                continue;
+            }
+            match rule {
+                ConditionalFormatRule::DataBar { range, color } => {
+                    if let Some(v) = num_val {
+                        let (min_v, max_v) = self.range_numeric_bounds(sheet, *range);
+                        let span = (max_v - min_v.min(0.0)).max(1e-9);
+                        let ratio = ((v - min_v.min(0.0)) / span).clamp(0.04, 1.0) as f32;
+                        deco.data_bar = Some((ratio, *color));
+                    }
+                }
+                ConditionalFormatRule::ColorScale {
+                    range,
+                    min_color,
+                    mid_color,
+                    max_color,
+                } => {
+                    if let Some(v) = num_val {
+                        let (min_v, max_v) = self.range_numeric_bounds(sheet, *range);
+                        let ratio = if (max_v - min_v).abs() < 1e-9 {
+                            0.5
+                        } else {
+                            ((v - min_v) / (max_v - min_v)) as f32
+                        };
+                        deco.fill_color = Some(eval_three_color_scale(
+                            *min_color, *mid_color, *max_color, ratio,
+                        ));
+                    }
+                }
+                ConditionalFormatRule::HighlightGreaterThan {
+                    threshold,
+                    fill,
+                    text,
+                    ..
+                } => {
+                    if let Some(v) = num_val
+                        && v > *threshold
+                    {
+                        deco.fill_color = Some(*fill);
+                        deco.text_color = Some(*text);
+                    }
+                }
+                ConditionalFormatRule::HighlightLessThan {
+                    threshold,
+                    fill,
+                    text,
+                    ..
+                } => {
+                    if let Some(v) = num_val
+                        && v < *threshold
+                    {
+                        deco.fill_color = Some(*fill);
+                        deco.text_color = Some(*text);
+                    }
+                }
+                ConditionalFormatRule::HighlightTextContains {
+                    keyword,
+                    fill,
+                    text,
+                    ..
+                } => {
+                    if !keyword.is_empty()
+                        && display_text
+                            .to_lowercase()
+                            .contains(&keyword.to_lowercase())
+                    {
+                        deco.fill_color = Some(*fill);
+                        deco.text_color = Some(*text);
+                    }
+                }
+            }
+        }
+        deco
+    }
+
+    /// 统计区域内数值的最小与最大值（供条件格式数据条与色阶归一化）。
+    fn range_numeric_bounds(&self, sheet: usize, range: CellRange) -> (f64, f64) {
+        let (tl, br) = range.normalized();
+        let max_r = br.row.min(tl.row.saturating_add(2000));
+        let max_c = br.col.min(tl.col.saturating_add(64));
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for r in tl.row..=max_r {
+            for c in tl.col..=max_c {
+                if let Some(v) = self.get_cell_number(sheet, r, c) {
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+            }
+        }
+        if !min_v.is_finite() || !max_v.is_finite() {
+            (0.0, 1.0)
+        } else {
+            (min_v, max_v)
+        }
+    }
+
+    /// 添加条件格式规则。
+    pub fn add_cf_rule(&mut self, sheet: usize, rule: ConditionalFormatRule) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.cf_rules.push(rule);
+        }
+    }
+
+    /// 清除与指定区域相交的条件格式规则。
+    pub fn clear_cf_rules_in_range(&mut self, sheet: usize, range: CellRange) {
+        let (tl, br) = range.normalized();
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.cf_rules.retain(|rule| {
+                let (rtl, rbr) = rule.range().normalized();
+                rbr.row < tl.row || rtl.row > br.row || rbr.col < tl.col || rtl.col > br.col
+            });
+        }
+    }
+
     /// 获取用于 GPU 网格画布绘制的单元格完整渲染信息（按可见视口按需查询）。
     pub fn get_cell_render_data(&self, sheet: usize, row: u32, col: u32) -> CellRenderData {
         let r1 = (row + 1) as i32;
         let c1 = (col + 1) as i32;
         let s_idx = sheet as u32;
 
-        // 快速路径：检查单元格是否存在，绝大多数空单元格直接返回默认轻量视图
         let cell_opt = self
             .model
             .workbook
@@ -369,11 +533,13 @@ impl WorkbookState {
             .get_style_for_cell(s_idx, r1, c1)
             .unwrap_or_default();
         let style = ic_style_to_plume(&ic_style, &self.model.workbook.theme);
-        let text_color = formatted
-            .color
-            .as_deref()
-            .and_then(ColorRgb::from_hex)
+        let cf = self.eval_cf_for_cell(sheet, row, col, &formatted.text);
+
+        let text_color = cf
+            .text_color
+            .or_else(|| formatted.color.as_deref().and_then(ColorRgb::from_hex))
             .or(style.text_color);
+        let fill_color = cf.fill_color.or(style.fill_color);
 
         let font_size_pt = style.font_size_pt();
         CellRenderData {
@@ -388,7 +554,8 @@ impl WorkbookState {
             underline: style.underline,
             strikethrough: style.strikethrough,
             text_color,
-            fill_color: style.fill_color,
+            fill_color,
+            data_bar: cf.data_bar,
             h_align: style.h_align,
             v_align: style.v_align,
             wrap_text: style.wrap_text,
@@ -428,6 +595,460 @@ impl WorkbookState {
             .set_cell_style(sheet as u32, (row + 1) as i32, (col + 1) as i32, &ic_style)
             .map_err(PlumeError::Formula)
     }
+
+    // ==================== 合并单元格 ====================
+
+    /// 获取工作表全部合并单元格区域（转换为 0 起始闭区间）。
+    pub fn merged_regions(&self, sheet: usize) -> Vec<MergedRegion> {
+        self.model
+            .get_merged_cells(sheet as u32)
+            .map(|list| {
+                list.iter()
+                    .map(|m| MergedRegion {
+                        start_row: (m.row - 1).max(0) as u32,
+                        start_col: (m.column - 1).max(0) as u32,
+                        end_row: (m.row + m.height - 2).max(0) as u32,
+                        end_col: (m.column + m.width - 2).max(0) as u32,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 查找覆盖指定单元格的合并区域（若未合并则返回 `None`）。
+    pub fn find_merge_containing(&self, sheet: usize, row: u32, col: u32) -> Option<MergedRegion> {
+        self.merged_regions(sheet)
+            .into_iter()
+            .find(|m| m.contains(row, col))
+    }
+
+    /// 对选区执行合并居中（若选区内存在多个非空单元格，自动保留左上角首个非空内容以兼容 Excel/WPS 行为）。
+    pub fn merge_cells_center(&mut self, sheet: usize, range: CellRange) -> PlumeResult<()> {
+        let (tl, br) = range.normalized();
+        if tl == br {
+            return Ok(());
+        }
+        // IronCalc 的 merge_cells 要求区域内至多一个非空格：保留首个非空格，清空其余格
+        let mut kept: Option<(u32, u32)> = None;
+        for r in tl.row..=br.row {
+            for c in tl.col..=br.col {
+                if !self.get_cell_input(sheet, r, c).is_empty() {
+                    if kept.is_none() {
+                        kept = Some((r, c));
+                    } else {
+                        let _ = self.set_cell_input_no_eval(sheet, r, c, "");
+                    }
+                }
+            }
+        }
+        let area = IcArea {
+            sheet: sheet as u32,
+            row: (tl.row + 1) as i32,
+            column: (tl.col + 1) as i32,
+            width: (br.col - tl.col + 1) as i32,
+            height: (br.row - tl.row + 1) as i32,
+        };
+        self.model
+            .merge_cells_center(&area)
+            .map_err(PlumeError::Document)?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 取消与选区相交的全部合并单元格。
+    pub fn unmerge_cells(&mut self, sheet: usize, range: CellRange) -> PlumeResult<()> {
+        let (tl, br) = range.normalized();
+        let area = IcArea {
+            sheet: sheet as u32,
+            row: (tl.row + 1) as i32,
+            column: (tl.col + 1) as i32,
+            width: (br.col - tl.col + 1) as i32,
+            height: (br.row - tl.row + 1) as i32,
+        };
+        self.model
+            .unmerge_cells(&area)
+            .map_err(PlumeError::Document)
+    }
+
+    // ==================== 自动筛选（RoaringBitmap） ====================
+
+    /// 查询工作表当前的自动筛选配置。
+    pub fn auto_filter(&self, sheet: usize) -> Option<&AutoFilterState> {
+        self.sheet_exts.get(sheet).and_then(|e| e.auto_filter.as_ref())
+    }
+
+    /// 在指定表头行与列范围启用或关闭自动筛选。
+    pub fn toggle_auto_filter(
+        &mut self,
+        sheet: usize,
+        header_row: u32,
+        start_col: u32,
+        end_col: u32,
+    ) -> bool {
+        let already_on = self
+            .sheet_exts
+            .get(sheet)
+            .and_then(|e| e.auto_filter.as_ref())
+            .is_some();
+        if already_on {
+            if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+                ext.auto_filter = None;
+                ext.filtered_rows.clear();
+            }
+            return false;
+        }
+
+        // 自动探测连续数据区末行
+        let end_row = self.detect_data_end_row(sheet, header_row, start_col, end_col);
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.auto_filter = Some(AutoFilterState {
+                header_row,
+                start_col,
+                end_col,
+                end_row,
+                column_filters: FxHashMap::default(),
+            });
+            ext.filtered_rows.clear();
+        }
+        true
+    }
+
+    /// 为自动筛选的某一列设置包含关键字过滤条件（`None` 或空串表示清除该列筛选），即时刷新 `RoaringBitmap`。
+    pub fn set_column_filter(&mut self, sheet: usize, col: u32, keyword: Option<String>) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet)
+            && let Some(af) = ext.auto_filter.as_mut()
+        {
+            match keyword.filter(|s| !s.trim().is_empty()) {
+                Some(k) => {
+                    af.column_filters.insert(col, k);
+                }
+                None => {
+                    af.column_filters.remove(&col);
+                }
+            }
+        }
+        self.recompute_filtered_rows(sheet);
+    }
+
+    /// 清除所有列的自动筛选条件（保留表头筛选箭头）。
+    pub fn clear_all_filters(&mut self, sheet: usize) {
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            if let Some(af) = ext.auto_filter.as_mut() {
+                af.column_filters.clear();
+            }
+            ext.filtered_rows.clear();
+        }
+    }
+
+    /// 收集自动筛选区域内某列的去重显示值（用于筛选下拉列表）。
+    pub fn distinct_column_values(&self, sheet: usize, col: u32) -> Vec<String> {
+        let Some(af) = self.auto_filter(sheet) else {
+            return Vec::new();
+        };
+        let mut seen = Vec::new();
+        for r in (af.header_row + 1)..=af.end_row {
+            let txt = self.get_display_text(sheet, r, col);
+            if !txt.is_empty() && !seen.contains(&txt) {
+                seen.push(txt);
+            }
+        }
+        seen
+    }
+
+    /// 重新计算 `filtered_rows` `RoaringBitmap` 位图。
+    fn recompute_filtered_rows(&mut self, sheet: usize) {
+        let Some(af) = self.auto_filter(sheet).cloned() else {
+            return;
+        };
+        let mut hidden = RoaringBitmap::new();
+        if !af.column_filters.is_empty() {
+            for r in (af.header_row + 1)..=af.end_row {
+                let mut matched = true;
+                for (&col, kw) in &af.column_filters {
+                    let cell_txt = self.get_display_text(sheet, r, col);
+                    if !cell_txt.to_lowercase().contains(&kw.to_lowercase()) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if !matched {
+                    hidden.insert(r);
+                }
+            }
+        }
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.filtered_rows = hidden;
+        }
+    }
+
+    /// 探测指定表头下方连续非空数据区域的末行索引。
+    pub fn detect_data_end_row(
+        &self,
+        sheet: usize,
+        header_row: u32,
+        start_col: u32,
+        end_col: u32,
+    ) -> u32 {
+        let mut last = header_row;
+        let max_scan = (header_row + 5000).min(MAX_ROWS - 1);
+        for r in (header_row + 1)..=max_scan {
+            let has_any = (start_col..=end_col)
+                .any(|c| !self.get_cell_input(sheet, r, c).is_empty());
+            if has_any {
+                last = r;
+            } else if r > last + 1 {
+                break;
+            }
+        }
+        last
+    }
+
+    // ==================== 多列排序与智能填充 ====================
+
+    /// 对指定区域按多列关键字进行排序，返回排序前后单元格快照用于原子撤销。
+    pub fn compute_sorted_rows(
+        &self,
+        sheet: usize,
+        range: CellRange,
+        keys: &[SortKey],
+    ) -> Vec<(u32, u32, String, CellStyle, String, CellStyle)> {
+        let (tl, br) = range.normalized();
+        if tl.row >= br.row || keys.is_empty() {
+            return Vec::new();
+        }
+        let max_r = br.row.min(tl.row.saturating_add(5000));
+        let max_c = br.col.min(tl.col.saturating_add(128));
+
+        // 读取每行原始输入、样式与用于比较的求值键
+        let mut row_entries: Vec<(u32, Vec<(u32, String, CellStyle)>)> = Vec::new();
+        for r in tl.row..=max_r {
+            let mut cols = Vec::with_capacity((max_c - tl.col + 1) as usize);
+            for c in tl.col..=max_c {
+                let input = self.get_cell_input(sheet, r, c);
+                let style = self.get_cell_style(sheet, r, c);
+                cols.push((c, input, style));
+            }
+            row_entries.push((r, cols));
+        }
+
+        // 预先提取每行在各排序列上的比较值
+        let mut sort_keys_cache: FxHashMap<(u32, u32), (Option<f64>, String)> = FxHashMap::default();
+        for r in tl.row..=max_r {
+            for k in keys {
+                let num = self.get_cell_number(sheet, r, k.col);
+                let txt = self.get_display_text(sheet, r, k.col);
+                sort_keys_cache.insert((r, k.col), (num, txt));
+            }
+        }
+
+        let mut sorted_order: Vec<usize> = (0..row_entries.len()).collect();
+        sorted_order.sort_by(|&ai, &bi| {
+            let ra = row_entries[ai].0;
+            let rb = row_entries[bi].0;
+            for key in keys {
+                let (na, ta) = sort_keys_cache
+                    .get(&(ra, key.col))
+                    .cloned()
+                    .unwrap_or((None, String::new()));
+                let (nb, tb) = sort_keys_cache
+                    .get(&(rb, key.col))
+                    .cloned()
+                    .unwrap_or((None, String::new()));
+
+                let a_empty = na.is_none() && ta.is_empty();
+                let b_empty = nb.is_none() && tb.is_empty();
+                let ord = match (a_empty, b_empty) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater, // 空白单元格始终排末尾
+                    (false, true) => Ordering::Less,
+                    (false, false) => {
+                        let base = match (na, nb) {
+                            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => ta.cmp(&tb),
+                        };
+                        if key.ascending { base } else { base.reverse() }
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+
+        let mut diff = Vec::new();
+        for (dst_offset, &src_idx) in sorted_order.iter().enumerate() {
+            let dst_row = tl.row + dst_offset as u32;
+            let old_cols = &row_entries[dst_offset].1;
+            let new_cols = &row_entries[src_idx].1;
+            for ((col, old_in, old_st), (_, new_in, new_st)) in old_cols.iter().zip(new_cols.iter())
+            {
+                if old_in != new_in || old_st != new_st {
+                    diff.push((
+                        dst_row,
+                        *col,
+                        old_in.clone(),
+                        old_st.clone(),
+                        new_in.clone(),
+                        new_st.clone(),
+                    ));
+                }
+            }
+        }
+        diff
+    }
+
+    /// 计算智能填充柄从源区域 `source` 拖拽扩展到目标区域 `target` 产生的新单元格列表。
+    /// 支持：
+    /// 1. IronCalc 公式相对/绝对引用自动改写（`extend_to`，如 `=E3/$E$8` -> `=E4/$E$8`）；
+    /// 2. 等差数值序列外推（如 `1, 2 -> 3, 4, 5`）；
+    /// 3. 中文星期与字母数字后缀智能递增（如 `周一 -> 周二`、`Q1 -> Q2`、`第1周 -> 第2周`）。
+    pub fn compute_smart_fill(
+        &self,
+        sheet: usize,
+        source: CellRange,
+        target: CellRange,
+    ) -> Vec<(u32, u32, String, CellStyle, String, CellStyle)> {
+        let (stl, sbr) = source.normalized();
+        let (ttl, tbr) = target.normalized();
+        let mut changes = Vec::new();
+
+        let src_rows = sbr.row - stl.row + 1;
+        let src_cols = sbr.col - stl.col + 1;
+
+        // 优先判断纵向填充（向下扩展）
+        if tbr.row > sbr.row {
+            for col in stl.col..=sbr.col {
+                let series_inputs: Vec<String> = (stl.row..=sbr.row)
+                    .map(|r| self.get_cell_input(sheet, r, col))
+                    .collect();
+                let series_nums: Vec<Option<f64>> = (stl.row..=sbr.row)
+                    .map(|r| self.get_cell_number(sheet, r, col))
+                    .collect();
+
+                for dst_row in (sbr.row + 1)..=tbr.row {
+                    let step_idx = (dst_row - stl.row) as usize;
+                    let src_offset = step_idx % (src_rows as usize);
+                    let src_row = stl.row + src_offset as u32;
+                    let src_input = &series_inputs[src_offset];
+                    let src_style = self.get_cell_style(sheet, src_row, col);
+
+                    let new_input = self.extrapolate_cell(
+                        sheet,
+                        src_row,
+                        col,
+                        dst_row,
+                        col,
+                        src_input,
+                        &series_inputs,
+                        &series_nums,
+                        step_idx,
+                    );
+                    let old_input = self.get_cell_input(sheet, dst_row, col);
+                    let old_style = self.get_cell_style(sheet, dst_row, col);
+                    if old_input != new_input || old_style != src_style {
+                        changes.push((dst_row, col, old_input, old_style, new_input, src_style));
+                    }
+                }
+            }
+        } else if tbr.col > sbr.col {
+            // 横向填充（向右扩展）
+            for row in stl.row..=sbr.row {
+                let series_inputs: Vec<String> = (stl.col..=sbr.col)
+                    .map(|c| self.get_cell_input(sheet, row, c))
+                    .collect();
+                let series_nums: Vec<Option<f64>> = (stl.col..=sbr.col)
+                    .map(|c| self.get_cell_number(sheet, row, c))
+                    .collect();
+
+                for dst_col in (sbr.col + 1)..=tbr.col {
+                    let step_idx = (dst_col - stl.col) as usize;
+                    let src_offset = step_idx % (src_cols as usize);
+                    let src_col = stl.col + src_offset as u32;
+                    let src_input = &series_inputs[src_offset];
+                    let src_style = self.get_cell_style(sheet, row, src_col);
+
+                    let new_input = self.extrapolate_cell(
+                        sheet,
+                        row,
+                        src_col,
+                        row,
+                        dst_col,
+                        src_input,
+                        &series_inputs,
+                        &series_nums,
+                        step_idx,
+                    );
+                    let old_input = self.get_cell_input(sheet, row, dst_col);
+                    let old_style = self.get_cell_style(sheet, row, dst_col);
+                    if old_input != new_input || old_style != src_style {
+                        changes.push((row, dst_col, old_input, old_style, new_input, src_style));
+                    }
+                }
+            }
+        } else {
+            let _ = ttl;
+        }
+
+        changes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrapolate_cell(
+        &self,
+        sheet: usize,
+        src_row: u32,
+        src_col: u32,
+        dst_row: u32,
+        dst_col: u32,
+        src_input: &str,
+        series_inputs: &[String],
+        series_nums: &[Option<f64>],
+        step_idx: usize,
+    ) -> String {
+        // 1. 公式单元格：调用 IronCalc extend_to 自动改写相对/绝对引用
+        if src_input.trim_start().starts_with('=') {
+            if let Ok(rewritten) = self.model.extend_to(
+                sheet as u32,
+                (src_row + 1) as i32,
+                (src_col + 1) as i32,
+                (dst_row + 1) as i32,
+                (dst_col + 1) as i32,
+            ) {
+                if !rewritten.is_empty() {
+                    return rewritten;
+                }
+            }
+            return src_input.to_string();
+        }
+
+        // 2. 多格纯数值等差序列外推（例如 [10, 20] -> 30, 40）
+        if series_nums.len() >= 2 && series_nums.iter().all(|v| v.is_some()) {
+            let first = series_nums[0].unwrap();
+            let step = series_nums[1].unwrap() - first;
+            let val = first + step * (step_idx as f64);
+            if (val - val.round()).abs() < 1e-9 {
+                return format!("{}", val.round() as i64);
+            }
+            return format!("{val}");
+        }
+
+        // 3. 单格中文星期循环或文本数字后缀递增（如 "周一" -> "周二"、"Q1" -> "Q2"、"第1周" -> "第2周"）
+        if series_inputs.len() == 1 {
+            if let Some(next_wk) = advance_chinese_weekday(src_input, step_idx) {
+                return next_wk;
+            }
+            if let Some(next_pat) = advance_text_number_pattern(src_input, step_idx as i64) {
+                return next_pat;
+            }
+        }
+
+        src_input.to_string()
+    }
+
+    // ==================== 工作表管理 ====================
 
     /// 返回工作表总数。
     pub fn sheet_count(&self) -> usize {
@@ -470,6 +1091,20 @@ impl WorkbookState {
             .map_err(PlumeError::Document)
     }
 
+    /// 删除指定工作表（至少保留 1 个工作表）。
+    pub fn delete_sheet(&mut self, sheet: usize) -> PlumeResult<()> {
+        if self.sheet_count() <= 1 {
+            return Err(PlumeError::Document("工作簿至少需要保留一个工作表".to_string()));
+        }
+        self.model
+            .delete_sheet(sheet as u32)
+            .map_err(PlumeError::Document)?;
+        if sheet < self.sheet_exts.len() {
+            self.sheet_exts.remove(sheet);
+        }
+        Ok(())
+    }
+
     /// 查询列宽（像素），隐藏列返回 `0.0`。
     #[inline]
     pub fn col_width_px(&self, sheet: usize, col: u32) -> f32 {
@@ -484,7 +1119,7 @@ impl WorkbookState {
         DEFAULT_COL_WIDTH_PX
     }
 
-    /// 设置自定义列宽（像素），同步至稀疏缓存与 IronCalc 工作表。
+    /// 设置自定义列宽（像素）。
     pub fn set_col_width_px(&mut self, sheet: usize, col: u32, width_px: f32) {
         let clamped = width_px.clamp(24.0, 600.0);
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
@@ -510,7 +1145,7 @@ impl WorkbookState {
         DEFAULT_ROW_HEIGHT_PX
     }
 
-    /// 设置自定义行高（像素），同步至稀疏缓存与 IronCalc 工作表。
+    /// 设置自定义行高（像素）。
     pub fn set_row_height_px(&mut self, sheet: usize, row: u32, height_px: f32) {
         let clamped = height_px.clamp(16.0, 400.0);
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
@@ -522,7 +1157,7 @@ impl WorkbookState {
             .set_row_height(sheet as u32, (row + 1) as i32, excel_h);
     }
 
-    /// 设置指定行的隐藏状态（`RoaringBitmap` + IronCalc 双写同步）。
+    /// 设置指定行的手动隐藏状态（`RoaringBitmap` + IronCalc 双写同步）。
     pub fn set_row_hidden(&mut self, sheet: usize, row: u32, hidden: bool) {
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
             if hidden {
@@ -567,7 +1202,7 @@ impl WorkbookState {
         let _ = self.model.set_frozen_columns(sheet as u32, cols as i32);
     }
 
-    /// 实时统计选中区域的计数、求和与平均值（针对大选区采用稀疏迭代，避免 O(N^2) 扫描）。
+    /// 实时统计选中区域的计数、求和与平均值（大选区自动采用 Rayon 并行规约）。
     pub fn selection_stats(&self, sheet: usize, range: CellRange) -> SelectionStats {
         let (tl, br) = range.normalized();
         let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
@@ -593,7 +1228,6 @@ impl WorkbookState {
             })
             .collect();
 
-        // 选区单元格超过 4096 个时自动启用 Rayon 并行规约统计
         let (count, numeric_count, sum) = if coords.len() >= 4096 {
             coords
                 .par_iter()
@@ -643,24 +1277,17 @@ impl WorkbookState {
 
     /// 智能推导当前活动单元格上方或左侧连续数值区域，生成 `=SUM(...)` 公式。
     pub fn suggest_auto_sum_formula(&self, sheet: usize, target: CellCoord) -> String {
-        // 优先向上探测连续数值区域
         if target.row > 0 {
             let mut r = target.row - 1;
             let mut end_row = None;
             let mut start_row = None;
             loop {
-                let is_num = matches!(
-                    self.model
-                        .get_cell_value_by_index(sheet as u32, (r + 1) as i32, (target.col + 1) as i32),
-                    Ok(IcCellValue::Number(_))
-                );
+                let is_num = self.get_cell_number(sheet, r, target.col).is_some();
                 if is_num {
                     if end_row.is_none() {
                         end_row = Some(r);
                     }
                     start_row = Some(r);
-                } else if end_row.is_some() {
-                    break;
                 } else {
                     break;
                 }
@@ -677,17 +1304,12 @@ impl WorkbookState {
             }
         }
 
-        // 其次向左探测连续数值区域
         if target.col > 0 {
             let mut c = target.col - 1;
             let mut end_col = None;
             let mut start_col = None;
             loop {
-                let is_num = matches!(
-                    self.model
-                        .get_cell_value_by_index(sheet as u32, (target.row + 1) as i32, (c + 1) as i32),
-                    Ok(IcCellValue::Number(_))
-                );
+                let is_num = self.get_cell_number(sheet, target.row, c).is_some();
                 if is_num {
                     if end_col.is_none() {
                         end_col = Some(c);
@@ -712,13 +1334,16 @@ impl WorkbookState {
         "=SUM()".to_string()
     }
 
-    /// 将选区内容导出为制表符分隔（TSV）纯文本，便于与 Windows 系统剪贴板互通。
+    /// 将选区内容导出为制表符分隔（TSV）纯文本。
     pub fn export_range_tsv(&self, sheet: usize, range: CellRange) -> String {
         let (tl, br) = range.normalized();
         let max_rows = (br.row - tl.row + 1).min(10_000);
         let max_cols = (br.col - tl.col + 1).min(256);
         let mut lines = Vec::with_capacity(max_rows as usize);
         for r in tl.row..(tl.row + max_rows) {
+            if !self.is_row_visible(sheet, r) {
+                continue;
+            }
             let mut cols = Vec::with_capacity(max_cols as usize);
             for c in tl.col..(tl.col + max_cols) {
                 cols.push(self.get_display_text(sheet, r, c));
@@ -727,6 +1352,105 @@ impl WorkbookState {
         }
         lines.join("\r\n")
     }
+
+    /// 将选区内容导出为带基础样式的 HTML 表格片段（用于 Windows `CF_HTML` 系统剪贴板互通）。
+    pub fn export_range_html(&self, sheet: usize, range: CellRange) -> String {
+        let (tl, br) = range.normalized();
+        let max_rows = (br.row - tl.row + 1).min(2000);
+        let max_cols = (br.col - tl.col + 1).min(128);
+        let mut html = String::from("<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse;font-family:SimSun;font-size:11pt;\">");
+        for r in tl.row..(tl.row + max_rows) {
+            if !self.is_row_visible(sheet, r) {
+                continue;
+            }
+            html.push_str("<tr>");
+            for c in tl.col..(tl.col + max_cols) {
+                let data = self.get_cell_render_data(sheet, r, c);
+                let mut css = String::new();
+                if data.bold {
+                    css.push_str("font-weight:bold;");
+                }
+                if data.italic {
+                    css.push_str("font-style:italic;");
+                }
+                if let Some(bg) = data.fill_color {
+                    css.push_str(&format!("background:{};", bg.to_hex_rgb()));
+                }
+                if let Some(fg) = data.text_color {
+                    css.push_str(&format!("color:{};", fg.to_hex_rgb()));
+                }
+                let escaped = escape_html(&data.text);
+                if css.is_empty() {
+                    html.push_str(&format!("<td>{escaped}</td>"));
+                } else {
+                    html.push_str(&format!("<td style=\"{css}\">{escaped}</td>"));
+                }
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</table>");
+        html
+    }
+}
+
+/// HTML 文本转义。
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 中文星期循环递增（支持 `周一..周日` 与 `星期一..星期日`）。
+fn advance_chinese_weekday(text: &str, delta: usize) -> Option<String> {
+    const ZHOU: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    const XINGQI: [&str; 7] = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+    let trimmed = text.trim();
+    if let Some(pos) = ZHOU.iter().position(|&w| w == trimmed) {
+        return Some(ZHOU[(pos + delta) % 7].to_string());
+    }
+    if let Some(pos) = XINGQI.iter().position(|&w| w == trimmed) {
+        return Some(XINGQI[(pos + delta) % 7].to_string());
+    }
+    None
+}
+
+/// 文本中嵌入的数字递增（如 `Q1 -> Q2`、`第1季度 -> 第2季度`、`项目01 -> 项目02`）。
+fn advance_text_number_pattern(text: &str, delta: i64) -> Option<String> {
+    let bytes = text.as_bytes();
+    // 从末尾向前查找最后一段连续 ASCII 数字
+    let mut end = bytes.len();
+    while end > 0 && !bytes[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    // 纯数字不走文本模式递增，保留默认单格复制行为
+    if start == 0 && end == bytes.len() {
+        return None;
+    }
+    let digits = &text[start..end];
+    let width = digits.len();
+    let base: i64 = digits.parse().ok()?;
+    let next = (base + delta).max(0);
+    let formatted = if digits.starts_with('0') && width > 1 {
+        format!("{next:0width$}")
+    } else {
+        next.to_string()
+    };
+    Some(format!("{}{}{}", &text[..start], formatted, &text[end..]))
 }
 
 /// 将 IronCalc 单元格样式转换为内部 [`CellStyle`]。
@@ -770,7 +1494,7 @@ fn ic_style_to_plume(ic: &IcStyle, theme: &ironcalc::base::types::Theme) -> Cell
     } else {
         ic.font.name.clone()
     };
-    let font_size_tenth_pt = if ic.font.sz <= 0 || ic.font.sz == 12 && ic.font.name == "Inter" {
+    let font_size_tenth_pt = if ic.font.sz <= 0 || (ic.font.sz == 12 && ic.font.name == "Inter") {
         110
     } else {
         (ic.font.sz as u16) * 10

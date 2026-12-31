@@ -6,16 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-plume-core.workspace = true
-plume-io.workspace = true
-plume-sheet.workspace = true
-plume-doc.workspace = true
 plume-ui.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 mimalloc.workspace = true
-anyhow.workspace = true
-log.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows.workspace = true

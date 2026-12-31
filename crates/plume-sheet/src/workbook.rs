@@ -10,7 +10,7 @@ use ironcalc::base::types::{
     Alignment as IcAlignment, CellType as IcCellType, Color as IcColor,
     HorizontalAlignment as IcHAlign, Style as IcStyle, VerticalAlignment as IcVAlign,
 };
-use ironcalc::base::{DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, Model};
+use ironcalc::base::Model;
 use plume_core::{
     CellStyle, ColorRgb, HorizontalAlign, PlumeError, PlumeResult, VerticalAlign,
 };
@@ -1119,16 +1119,86 @@ impl WorkbookState {
         DEFAULT_COL_WIDTH_PX
     }
 
-    /// 设置自定义列宽（像素）。
+    /// 设置自定义列宽（像素），直接与 IronCalc 像素接口同步（底层按 `COLUMN_WIDTH_FACTOR = 9.0` 折算为 OOXML 字符宽）。
     pub fn set_col_width_px(&mut self, sheet: usize, col: u32, width_px: f32) {
         let clamped = width_px.clamp(24.0, 600.0);
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
             ext.col_widths_px.insert(col, clamped);
         }
-        let excel_w = px_to_excel_col_width(clamped);
         let _ = self
             .model
-            .set_column_width(sheet as u32, (col + 1) as i32, excel_w);
+            .set_column_width(sheet as u32, (col + 1) as i32, clamped as f64);
+    }
+
+    /// 双击列分隔线时按列内全部非空单元格内容自动适配最佳列宽（跳过跨多列合并标题，返回调整后像素宽）。
+    pub fn auto_fit_col_width(&mut self, sheet: usize, col: u32) -> f32 {
+        let merges = self.merged_regions(sheet);
+        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
+            return self.col_width_px(sheet, col);
+        };
+        let target_c1 = (col + 1) as i32;
+        let rows: Vec<u32> = ws
+            .sheet_data
+            .cells()
+            .filter_map(|(r1, c1, _)| {
+                if c1 == target_c1 && r1 > 0 {
+                    Some((r1 - 1) as u32)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut max_w = 56.0f32;
+        for r in rows {
+            if merges
+                .iter()
+                .any(|m| m.contains(r, col) && m.end_col > m.start_col)
+            {
+                continue;
+            }
+            let data = self.get_cell_render_data(sheet, r, col);
+            if data.text.is_empty() {
+                continue;
+            }
+            let font_px = (data.font_size_pt * 1.18).clamp(9.0, 36.0);
+            let bold_mult = if data.bold { 1.07 } else { 1.0 };
+            let mut text_w = 0.0f32;
+            for ch in data.text.chars() {
+                text_w += if ch.is_ascii() {
+                    font_px * 0.62
+                } else {
+                    font_px * 1.06
+                };
+            }
+            max_w = max_w.max(text_w * bold_mult + 20.0);
+        }
+
+        let fitted = max_w.clamp(48.0, 520.0).round();
+        self.set_col_width_px(sheet, col, fitted);
+        fitted
+    }
+
+    /// 返回当前工作表是否存在自定义列宽配置。
+    #[inline]
+    pub fn has_custom_col_widths(&self, sheet: usize) -> bool {
+        self.sheet_exts
+            .get(sheet)
+            .is_some_and(|ext| !ext.col_widths_px.is_empty() || !ext.hidden_cols.is_empty())
+    }
+
+    /// 返回当前工作表自定义行高所覆盖的最大行号（无自定义行高时返回 `0`）。
+    #[inline]
+    pub fn max_custom_row(&self, sheet: usize) -> u32 {
+        self.sheet_exts
+            .get(sheet)
+            .map(|ext| {
+                let m1 = ext.row_heights_px.keys().copied().max().unwrap_or(0);
+                let m2 = ext.hidden_rows.max().unwrap_or(0);
+                let m3 = ext.filtered_rows.max().unwrap_or(0);
+                m1.max(m2).max(m3)
+            })
+            .unwrap_or(0)
     }
 
     /// 查询行高（像素），隐藏/被筛选行返回 `0.0`。
@@ -1145,16 +1215,60 @@ impl WorkbookState {
         DEFAULT_ROW_HEIGHT_PX
     }
 
-    /// 设置自定义行高（像素）。
+    /// 设置自定义行高（像素），直接与 IronCalc 像素接口同步（底层按 `ROW_HEIGHT_FACTOR = 1.5625` 折算为 OOXML 磅值）。
     pub fn set_row_height_px(&mut self, sheet: usize, row: u32, height_px: f32) {
         let clamped = height_px.clamp(16.0, 400.0);
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
             ext.row_heights_px.insert(row, clamped);
         }
-        let excel_h = px_to_excel_row_height(clamped);
         let _ = self
             .model
-            .set_row_height(sheet as u32, (row + 1) as i32, excel_h);
+            .set_row_height(sheet as u32, (row + 1) as i32, clamped as f64);
+    }
+
+    /// 双击行分隔线时按该行最大字号与自动换行行数自动适配最佳行高。
+    pub fn auto_fit_row_height(&mut self, sheet: usize, row: u32) -> f32 {
+        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
+            return self.row_height_px(sheet, row);
+        };
+        let target_r1 = (row + 1) as i32;
+        let cols: Vec<u32> = ws
+            .sheet_data
+            .cells()
+            .filter_map(|(r1, c1, _)| {
+                if r1 == target_r1 && c1 > 0 {
+                    Some((c1 - 1) as u32)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut max_h = DEFAULT_ROW_HEIGHT_PX;
+        for c in cols {
+            let data = self.get_cell_render_data(sheet, row, c);
+            if data.text.is_empty() {
+                continue;
+            }
+            let font_px = (data.font_size_pt * 1.18).clamp(9.0, 48.0);
+            let single_h = (font_px * 1.55 + 6.0).max(DEFAULT_ROW_HEIGHT_PX);
+            let lines = if data.wrap_text {
+                let col_w = (self.col_width_px(sheet, c) - 12.0).max(24.0);
+                let text_w: f32 = data
+                    .text
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { font_px * 0.62 } else { font_px * 1.06 })
+                    .sum();
+                (text_w / col_w).ceil().max(1.0)
+            } else {
+                data.text.lines().count().max(1) as f32
+            };
+            max_h = max_h.max(single_h * lines);
+        }
+
+        let fitted = max_h.clamp(22.0, 320.0).round();
+        self.set_row_height_px(sheet, row, fitted);
+        fitted
     }
 
     /// 设置指定行的手动隐藏状态（`RoaringBitmap` + IronCalc 双写同步）。
@@ -1559,30 +1673,28 @@ fn apply_plume_style_to_ic(style: &CellStyle, ic: &mut IcStyle) {
         .unwrap_or_else(|| "general".to_string());
 }
 
+/// Excel OOXML 字符列宽到逻辑像素的换算系数（与 `ironcalc_base::constants::COLUMN_WIDTH_FACTOR` 一致）。
+const EXCEL_COL_WIDTH_PX_FACTOR: f64 = 9.0;
+
+/// Excel OOXML 磅值行高到逻辑像素的换算系数（与 `ironcalc_base::constants::ROW_HEIGHT_FACTOR` 一致）。
+const EXCEL_ROW_HEIGHT_PX_FACTOR: f64 = 1.5625;
+
+/// 将 OOXML `<col width="..."/>`（Excel 字符宽）精确换算为画布逻辑像素宽度。
 #[inline]
 fn excel_col_width_to_px(width: f64) -> f32 {
     if width <= 0.0 {
         DEFAULT_COL_WIDTH_PX
     } else {
-        ((width / DEFAULT_COLUMN_WIDTH) * DEFAULT_COL_WIDTH_PX as f64) as f32
+        (width * EXCEL_COL_WIDTH_PX_FACTOR).clamp(18.0, 1200.0) as f32
     }
 }
 
-#[inline]
-fn px_to_excel_col_width(px: f32) -> f64 {
-    (px as f64 / DEFAULT_COL_WIDTH_PX as f64) * DEFAULT_COLUMN_WIDTH
-}
-
+/// 将 OOXML `<row ht="..."/>`（Excel 磅值）精确换算为画布逻辑像素高度。
 #[inline]
 fn excel_row_height_to_px(height: f64) -> f32 {
     if height <= 0.0 {
         DEFAULT_ROW_HEIGHT_PX
     } else {
-        ((height / DEFAULT_ROW_HEIGHT) * DEFAULT_ROW_HEIGHT_PX as f64) as f32
+        (height * EXCEL_ROW_HEIGHT_PX_FACTOR).clamp(16.0, 600.0) as f32
     }
-}
-
-#[inline]
-fn px_to_excel_row_height(px: f32) -> f64 {
-    (px as f64 / DEFAULT_ROW_HEIGHT_PX as f64) * DEFAULT_ROW_HEIGHT
 }

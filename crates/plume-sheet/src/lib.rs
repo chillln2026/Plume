@@ -218,4 +218,32 @@ mod tests {
         state.set_row_hidden(0, 50_000, false);
         assert!(state.is_row_visible(0, 50_000));
     }
+
+    #[test]
+    fn xlsx_col_width_row_height_roundtrip_and_autofit() {
+        let mut state = WorkbookState::new_blank("列宽测试").unwrap();
+        state.set_col_width_px(0, 1, 279.0);
+        state.set_row_height_px(0, 2, 40.0);
+        state
+            .set_cell_input(0, 0, 2, "示例长中文文本用于验证自适应列宽测算")
+            .unwrap();
+
+        let bytes = state.save_bytes().unwrap();
+        let loaded = WorkbookState::open_bytes(&bytes, "列宽测试.xlsx").unwrap();
+        assert!(
+            (loaded.col_width_px(0, 1) - 279.0).abs() < 2.0,
+            "回读列宽应精确保持 279px，实际: {}",
+            loaded.col_width_px(0, 1)
+        );
+        assert!(
+            (loaded.row_height_px(0, 2) - 40.0).abs() < 2.0,
+            "回读行高应精确保持 40px，实际: {}",
+            loaded.row_height_px(0, 2)
+        );
+
+        let fitted_w = state.auto_fit_col_width(0, 2);
+        assert!(fitted_w > 180.0, "长中文自适应列宽应大于 180px，实际: {fitted_w}");
+        let fitted_h = state.auto_fit_row_height(0, 0);
+        assert!(fitted_h >= DEFAULT_ROW_HEIGHT_PX);
+    }
 }

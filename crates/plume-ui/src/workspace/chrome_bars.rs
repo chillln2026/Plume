@@ -1,0 +1,809 @@
+//! 区域 3 / 4 / 7：快捷工具栏、下置文档标签栏、上下文栏（公式栏 / 水平标尺）、工作表切换栏与底部状态栏。
+
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb,
+};
+
+use crate::doc_canvas::render_horizontal_ruler;
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::theme::{OfficeMode, OfficeTheme};
+
+use super::{DocumentTab, PlumeWorkspace};
+
+impl PlumeWorkspace {
+    pub(super) fn render_quick_and_doc_tabs(
+        &self,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let can_undo = self.current_tab().can_undo();
+        let can_redo = self.current_tab().can_redo();
+
+        let mut tabs_row = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(3.0))
+            .overflow_hidden()
+            .pl_2();
+
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let active = idx == self.active_tab;
+            let tab_mode = tab.mode();
+            let badge_color = match tab_mode {
+                OfficeMode::Sheet => rgb(0x1D6F42),
+                OfficeMode::Doc => rgb(0x2B579A),
+            };
+            let badge_icon = match tab_mode {
+                OfficeMode::Sheet => LucideIcon::FileSpreadsheet,
+                OfficeMode::Doc => LucideIcon::FileText,
+            };
+            let label = if tab.is_dirty() {
+                format!("{} *", tab.title())
+            } else {
+                tab.title().to_string()
+            };
+
+            let tab_el = div()
+                .id(("doc-tab", idx))
+                .h(px(24.0))
+                .max_w(px(210.0))
+                .px(px(8.0))
+                .rounded_t(px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(theme.surface_white)
+                        .border_t_2()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(badge_color)
+                        .text_color(theme.text_primary)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.bg(rgb(0xE6EBF1))
+                        .text_color(theme.text_secondary)
+                        .hover(|s| s.bg(rgb(0xECEFF4)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| this.switch_tab(idx, w, cx)),
+                )
+                .child(lucide_icon(badge_icon, 13.0, badge_color))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .overflow_hidden()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(("doc-tab-close", idx))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(0xD8DEE8)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(idx, w, cx);
+                            }),
+                        )
+                        .child(lucide_icon(LucideIcon::X, 11.0, theme.text_muted)),
+                );
+            tabs_row = tabs_row.child(tab_el);
+        }
+
+        // `+` 快捷新建表格 / 新建文字按钮
+        tabs_row = tabs_row
+            .child(
+                div()
+                    .id("new-sheet-tab-btn")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .mb(px(2.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x1D6F42))
+                    .hover(|s| s.bg(rgb(0xDFECE4)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| this.create_new_sheet(false, w, cx)),
+                    )
+                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x1D6F42)))
+                    .child("表格"),
+            )
+            .child(
+                div()
+                    .id("new-doc-tab-btn")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .mb(px(2.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x2B579A))
+                    .hover(|s| s.bg(rgb(0xDEE8F7)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| this.create_new_doc(false, w, cx)),
+                    )
+                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x2B579A)))
+                    .child("文档"),
+            );
+
+        div()
+            .h(px(28.0))
+            .w_full()
+            .bg(theme.app_bg)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            // 左侧固定快捷工具栏：保存 / 撤销 / 重做（Lucide 矢量图标）
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .pr_2()
+                    .border_r_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .id("qat-save")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.save_action(false, cx)),
+                            )
+                            .child(lucide_icon(LucideIcon::Save, 13.0, theme.accent))
+                            .child("保存"),
+                    )
+                    .child(
+                        div()
+                            .id("qat-undo")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .when(can_undo, |d| {
+                                d.cursor_pointer()
+                                    .text_color(theme.text_primary)
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| this.undo_action(w, cx)),
+                                    )
+                            })
+                            .when(!can_undo, |d| d.text_color(theme.text_muted))
+                            .child(lucide_icon(
+                                LucideIcon::Undo2,
+                                13.0,
+                                if can_undo {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
+                            .child("撤销"),
+                    )
+                    .child(
+                        div()
+                            .id("qat-redo")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .when(can_redo, |d| {
+                                d.cursor_pointer()
+                                    .text_color(theme.text_primary)
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| this.redo_action(w, cx)),
+                                    )
+                            })
+                            .when(!can_redo, |d| d.text_color(theme.text_muted))
+                            .child(lucide_icon(
+                                LucideIcon::Redo2,
+                                13.0,
+                                if can_redo {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
+                            .child("重做"),
+                    ),
+            )
+            .child(tabs_row)
+    }
+
+    // ==================== 区域 4：上下文栏（公式栏 / 水平标尺） ====================
+
+    pub(super) fn render_context_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
+        match self.current_tab() {
+            DocumentTab::Sheet(sheet) => {
+                let name_box = if sheet.selection.is_single() {
+                    sheet.active_cell.to_a1()
+                } else {
+                    sheet.selection.to_a1()
+                };
+                let live_preview = self.formula_input.read(cx).text().to_string();
+
+                div()
+                    .h(px(28.0))
+                    .w_full()
+                    .bg(theme.surface_white)
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    // 名称框
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(px(3.0))
+                            .bg(theme.header_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(name_box),
+                    )
+                    // 取消 / 确认 / fx 函数按钮
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .border_r_1()
+                            .border_color(theme.border_subtle)
+                            .pr_2()
+                            .child(
+                                div()
+                                    .id("fb-cancel")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xC62828))
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.cell_editing = false;
+                                            this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                            w.focus(&this.workspace_focus, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lucide_icon(LucideIcon::X, 13.0, rgb(0xC62828))),
+                            )
+                            .child(
+                                div()
+                                    .id("fb-commit")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            let val =
+                                                this.formula_input.read(cx).text().to_string();
+                                            this.commit_active_cell_input(val, 0, 0, w, cx);
+                                        }),
+                                    )
+                                    .child(lucide_icon(LucideIcon::Check, 13.5, theme.accent)),
+                            )
+                            .child(
+                                div()
+                                    .id("fb-fx")
+                                    .w(px(26.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.begin_cell_edit(Some("=SUM(".into()), w, cx);
+                                        }),
+                                    )
+                                    .child(lucide_icon(LucideIcon::SquareFunction, 15.0, theme.accent)),
+                            ),
+                    )
+                    // 公式输入区（原位编辑时同步回显实时文本，非原位编辑时直接承载可编辑输入框）
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(22.0))
+                            .px_1()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child(if self.cell_editing {
+                                div().size_full().flex().items_center().child(live_preview).into_any_element()
+                            } else {
+                                self.formula_input.clone().into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            }
+            DocumentTab::Doc(doc) => {
+                if doc.show_ruler {
+                    let active_p = doc.state.paragraph_view(doc.active_paragraph);
+                    let left_ind = active_p.as_ref().map(|p| p.indent_left_pt).unwrap_or(0.0);
+                    let first_ind = active_p
+                        .as_ref()
+                        .map(|p| p.first_line_indent_pt)
+                        .unwrap_or(0.0);
+                    render_horizontal_ruler(theme, doc.zoom, doc.page_margins, left_ind, first_ind)
+                } else {
+                    div().into_any_element()
+                }
+            }
+        }
+    }
+
+    pub(super) fn render_sheet_tab_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
+        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+            return div().into_any_element();
+        };
+        let active_idx = sheet.active_sheet;
+        let metas = sheet.sheets_meta();
+        let can_delete_sheet = metas.len() > 1;
+        let active_filter_count = sheet
+            .auto_filter()
+            .map(|af| af.column_filters.len())
+            .unwrap_or(0);
+
+        let mut tabs = div().flex().flex_row().items_end().h_full().gap(px(2.0));
+        for meta in metas {
+            let idx = meta.index;
+            let active = idx == active_idx;
+            if self.renaming_sheet_idx == Some(idx) {
+                tabs = tabs.child(
+                    div()
+                        .id(("sheet-tab-renaming", idx))
+                        .h(px(22.0))
+                        .w(px(96.0))
+                        .px(px(6.0))
+                        .rounded_t(px(3.0))
+                        .bg(theme.surface_white)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .flex()
+                        .items_center()
+                        .child(self.sheet_rename_input.clone()),
+                );
+                continue;
+            }
+            tabs = tabs.child(
+                div()
+                    .id(("sheet-tab", idx))
+                    .h(px(22.0))
+                    .px(px(12.0))
+                    .rounded_t(px(3.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(active, |d| {
+                        d.bg(theme.surface_white)
+                            .border_b_2()
+                            .border_color(theme.accent)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(theme.text_secondary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                            if active && event.click_count >= 2 {
+                                this.begin_sheet_rename(w, cx);
+                                return;
+                            }
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.select_sheet(idx);
+                            }
+                            this.cell_editing = false;
+                            this.filter_popup_col = None;
+                            this.renaming_sheet_idx = None;
+                            this.sync_formula_bar_from_active_cell(Some(w), cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(meta.name),
+            );
+        }
+
+        // 水平滚动快捷控制与指示轨
+        let scroll_pct = (sheet.scroll_x / 2000.0).clamp(0.0, 0.8);
+
+        div()
+            .h(px(26.0))
+            .w_full()
+            .bg(theme.header_bg)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("sheet-scroll-left")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_x = (s.scroll_x - 180.0).max(0.0);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::ChevronLeft, 13.0, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("sheet-scroll-right")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.scroll_x += 180.0;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::ChevronRight, 13.0, theme.text_secondary)),
+                    )
+                    .child(tabs)
+                    .child(
+                        div()
+                            .id("sheet-add-btn")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        s.add_sheet();
+                                        this.status_hint = "已新建工作表".to_string();
+                                    }
+                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::Plus, 13.0, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("sheet-rename-btn")
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.begin_sheet_rename(w, cx);
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::Pencil, 11.0, theme.text_secondary))
+                            .child("重命名"),
+                    )
+                    .when(can_delete_sheet, |d| {
+                        d.child(
+                            div()
+                                .id("sheet-delete-btn")
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xC62828))
+                                .hover(|s| s.bg(rgb(0xFDECEA)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            match s.delete_active_sheet() {
+                                                Ok(()) => {
+                                                    this.status_hint =
+                                                        "已删除当前工作表".to_string();
+                                                }
+                                                Err(e) => {
+                                                    this.status_hint = format!("删除失败: {e}");
+                                                }
+                                            }
+                                        }
+                                        this.filter_popup_col = None;
+                                        this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(lucide_icon(LucideIcon::Trash2, 11.0, rgb(0xC62828)))
+                                .child("删表"),
+                        )
+                    })
+                    .when(active_filter_count > 0, |d| {
+                        d.child(
+                            div()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded(px(9.0))
+                                .bg(theme.accent_tint)
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .flex()
+                                .items_center()
+                                .child(format!("已筛选 {active_filter_count} 列")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(220.0))
+                    .h(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0xE1E6EE))
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(scroll_pct * 220.0))
+                            .top_0()
+                            .w(px(48.0))
+                            .h_full()
+                            .rounded(px(4.0))
+                            .bg(rgb(0xB3BDC9)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_status_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoom_pct = (self.current_tab().zoom() * 100.0).round() as i32;
+
+        let left_info = match self.current_tab() {
+            DocumentTab::Sheet(sheet) => {
+                let stats = sheet.selection_stats();
+                let mut text = self.status_hint.clone();
+                if stats.numeric_count > 0 {
+                    text.push_str(&format!(
+                        "   |   平均值: {:.2}   计数: {}   求和: {:.2}",
+                        stats.average.unwrap_or(0.0),
+                        stats.count,
+                        stats.sum
+                    ));
+                } else if stats.count > 1 {
+                    text.push_str(&format!("   |   计数: {}", stats.count));
+                }
+                text
+            }
+            DocumentTab::Doc(doc) => {
+                let st = doc.stats();
+                let char_col = if self.doc_editing_para.is_some() {
+                    self.doc_input.read(cx).text().chars().count()
+                } else {
+                    0
+                };
+                let loc = doc.cursor_location(char_col);
+                format!(
+                    "第 {}/{} 页   第 {} 节   第 {} 行 第 {} 列   共 {} 字（{} 段 / {} 表）   |   {}",
+                    loc.page,
+                    loc.total_pages,
+                    loc.section,
+                    loc.line,
+                    loc.col,
+                    st.word_count,
+                    st.paragraph_count,
+                    st.table_count,
+                    self.status_hint
+                )
+            }
+        };
+
+        div()
+            .h(px(24.0))
+            .w_full()
+            .bg(theme.app_bg)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.0))
+            .text_color(theme.text_secondary)
+            .child(left_info)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(match self.current_tab() {
+                                DocumentTab::Sheet(_) => "普通视图",
+                                DocumentTab::Doc(_) => "页面视图",
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-out-btn")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let z = this.current_tab().zoom();
+                                    this.current_tab_mut().set_zoom(z - 0.1);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::Minus, 12.0, theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-reset-btn")
+                            .w(px(40.0))
+                            .text_center()
+                            .cursor_pointer()
+                            .rounded(px(3.0))
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.current_tab_mut().set_zoom(1.0);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{zoom_pct}%")),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-in-btn")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let z = this.current_tab().zoom();
+                                    this.current_tab_mut().set_zoom(z + 0.1);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::Plus, 12.0, theme.text_secondary)),
+                    ),
+            )
+    }
+}

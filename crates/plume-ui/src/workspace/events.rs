@@ -1,0 +1,417 @@
+//! 全局键盘快捷键分发以及电子表格画布的鼠标选区、智能填充柄拖拽、格式刷与滚轮缩放处理。
+
+use gpui::{
+    Context, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    Window,
+};
+use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
+
+use super::{DocumentTab, PlumeWorkspace};
+
+impl PlumeWorkspace {
+    /// 计算智能填充柄从源选区向右下拖拽时的单轴扩展预览矩形。
+    pub(super) fn compute_fill_preview(src: CellRange, hovered: CellCoord) -> CellRange {
+        let (tl, br) = src.normalized();
+        let dr = hovered.row.saturating_sub(br.row);
+        let dc = hovered.col.saturating_sub(br.col);
+        if dr == 0 && dc == 0 {
+            return src;
+        }
+        if dr >= dc {
+            CellRange::new(tl, CellCoord::new(hovered.row, br.col))
+        } else {
+            CellRange::new(tl, CellCoord::new(br.row, hovered.col))
+        }
+    }
+
+    /// 表格键盘导航、快捷键与直接键入编辑处理。
+    pub(super) fn on_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+
+        if ctrl {
+            match ks.key.as_str() {
+                "s" => {
+                    self.save_action(shift, cx);
+                    return;
+                }
+                "o" => {
+                    self.open_file_action(window, cx);
+                    return;
+                }
+                "z" => {
+                    if shift {
+                        self.redo_action(window, cx);
+                    } else {
+                        self.undo_action(window, cx);
+                    }
+                    return;
+                }
+                "y" => {
+                    self.redo_action(window, cx);
+                    return;
+                }
+                "c" => {
+                    self.copy_action(cx);
+                    return;
+                }
+                "x" => {
+                    self.cut_action(window, cx);
+                    return;
+                }
+                "v" => {
+                    self.paste_action(window, cx);
+                    return;
+                }
+                "b" => {
+                    match self.current_tab_mut() {
+                        DocumentTab::Sheet(s) => {
+                            let _ = s.toggle_bold();
+                        }
+                        DocumentTab::Doc(d) => d.toggle_bold(),
+                    }
+                    cx.notify();
+                    return;
+                }
+                "i" => {
+                    match self.current_tab_mut() {
+                        DocumentTab::Sheet(s) => {
+                            let _ = s.toggle_italic();
+                        }
+                        DocumentTab::Doc(d) => d.toggle_italic(),
+                    }
+                    cx.notify();
+                    return;
+                }
+                "u" => {
+                    match self.current_tab_mut() {
+                        DocumentTab::Sheet(s) => {
+                            let _ = s.toggle_underline();
+                        }
+                        DocumentTab::Doc(d) => d.toggle_underline(),
+                    }
+                    cx.notify();
+                    return;
+                }
+                "f" => {
+                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
+                        self.open_doc_find_bar(false, window, cx);
+                        return;
+                    }
+                }
+                "h" => {
+                    if matches!(self.current_tab(), DocumentTab::Doc(_)) {
+                        self.open_doc_find_bar(true, window, cx);
+                        return;
+                    }
+                }
+                "enter" => {
+                    if let DocumentTab::Doc(d) = self.current_tab_mut() {
+                        d.add_paragraph_after_active("");
+                        let idx = d.active_paragraph;
+                        self.begin_doc_paragraph_edit(idx, window, cx);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if ks.key == "escape" {
+            self.file_menu_open = false;
+            self.filter_popup_col = None;
+            self.format_painter = None;
+            self.format_painter_locked = false;
+            self.fill_dragging = false;
+            self.fill_preview = None;
+            self.renaming_sheet_idx = None;
+            self.doc_find_open = false;
+            self.doc_editing_para = None;
+            self.doc_editing_table_cell = None;
+            cx.notify();
+            return;
+        }
+
+        // 以下按键仅在表格非编辑态下处理
+        if !matches!(self.current_tab(), DocumentTab::Sheet(_)) || self.cell_editing {
+            return;
+        }
+
+        match ks.key.as_str() {
+            "up" => self.move_sheet_selection(-1, 0, shift, window, cx),
+            "down" => self.move_sheet_selection(1, 0, shift, window, cx),
+            "left" => self.move_sheet_selection(0, -1, shift, window, cx),
+            "right" => self.move_sheet_selection(0, 1, shift, window, cx),
+            "tab" => self.move_sheet_selection(0, if shift { -1 } else { 1 }, false, window, cx),
+            "enter" => self.move_sheet_selection(if shift { -1 } else { 1 }, 0, false, window, cx),
+            "f2" => self.begin_cell_edit(None, window, cx),
+            "delete" | "backspace" => {
+                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                    let _ = s.clear_selection();
+                }
+                self.sync_formula_bar_from_active_cell(Some(window), cx);
+                self.status_hint = "已清除选区内容".to_string();
+                cx.notify();
+            }
+            _ => {
+                // 直接键入任意可打印字符即进入原位编辑（与 Excel / WPS 体验一致）
+                if !ctrl
+                    && !ks.modifiers.alt
+                    && let Some(ch) = ks.key_char.as_ref()
+                    && !ch.is_empty()
+                    && ch.chars().all(|c| !c.is_control())
+                {
+                    self.begin_cell_edit(Some(ch.clone()), window, cx);
+                }
+            }
+        }
+    }
+
+    /// 移动表格活动单元格并自动滚动视口以保持可见。
+    pub(super) fn move_sheet_selection(
+        &mut self,
+        dr: i32,
+        dc: i32,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            sheet.move_active_cell(dr, dc, extend);
+            let target = if extend {
+                sheet.selection.end
+            } else {
+                sheet.active_cell
+            };
+            let cell_top = target.row as f32 * DEFAULT_ROW_HEIGHT_PX * sheet.zoom;
+            let cell_left = target.col as f32 * DEFAULT_COL_WIDTH_PX * sheet.zoom;
+            if cell_top < sheet.scroll_y {
+                sheet.scroll_y = cell_top;
+            } else if cell_top > sheet.scroll_y + 480.0 {
+                sheet.scroll_y = (cell_top - 420.0).max(0.0);
+            }
+            if cell_left < sheet.scroll_x {
+                sheet.scroll_x = cell_left;
+            } else if cell_left > sheet.scroll_x + 920.0 {
+                sheet.scroll_x = (cell_left - 800.0).max(0.0);
+            }
+        }
+        self.sync_formula_bar_from_active_cell(Some(window), cx);
+        cx.notify();
+    }
+
+    /// 表格画布鼠标按下事件（筛选下拉按钮、填充柄拖拽、单击选格/格式刷、双击编辑、行列头选中）。
+    pub(super) fn on_grid_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_menu_open = false;
+        self.renaming_sheet_idx = None;
+
+        let snap = self.grid_layout.borrow().clone();
+
+        // 1. 优先命中自动筛选表头下拉按钮
+        if let Some(col) = snap.hit_test_filter_button(event.position) {
+            self.filter_popup_col = if self.filter_popup_col == Some(col) {
+                None
+            } else {
+                Some(col)
+            };
+            cx.notify();
+            return;
+        }
+        self.filter_popup_col = None;
+
+        // 若正在原位编辑，先提交当前编辑内容
+        if self.cell_editing {
+            let text = self.formula_input.read(cx).text().to_string();
+            self.commit_active_cell_input(text, 0, 0, window, cx);
+        }
+
+        // 2. 命中活动选区右下角智能填充柄
+        if self.format_painter.is_none() && snap.hit_test_fill_handle(event.position) {
+            let initial_sel = match self.current_tab() {
+                DocumentTab::Sheet(sheet) => Some(sheet.selection),
+                DocumentTab::Doc(_) => None,
+            };
+            if let Some(sel) = initial_sel {
+                self.fill_dragging = true;
+                self.fill_preview = Some(sel);
+                self.status_hint = "拖动填充柄以自动扩展序列或改写公式引用".to_string();
+            }
+            window.focus(&self.workspace_focus, cx);
+            cx.notify();
+            return;
+        }
+
+        // 3. 普通单元格点击（支持合并单元格锚点解析）
+        if let Some(coord) = snap.hit_test_cell(event.position) {
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                let anchor = sheet.resolve_merge_anchor(coord);
+                let merged = sheet
+                    .state
+                    .find_merge_containing(sheet.active_sheet, coord.row, coord.col);
+                if event.modifiers.shift {
+                    sheet.selection.end = coord;
+                } else {
+                    sheet.active_cell = anchor;
+                    sheet.selection = merged
+                        .map(|m| m.to_range())
+                        .unwrap_or_else(|| CellRange::single(anchor));
+                    self.grid_dragging = true;
+                }
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            if event.click_count >= 2 && self.format_painter.is_none() {
+                self.grid_dragging = false;
+                self.begin_cell_edit(None, window, cx);
+            } else {
+                window.focus(&self.workspace_focus, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(col) = snap.hit_test_col_header(event.position) {
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.active_cell = CellCoord::new(0, col);
+                sheet.selection = CellRange::new(CellCoord::new(0, col), CellCoord::new(999, col));
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            window.focus(&self.workspace_focus, cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some(row) = snap.hit_test_row_header(event.position) {
+            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                sheet.active_cell = CellCoord::new(row, 0);
+                sheet.selection = CellRange::new(CellCoord::new(row, 0), CellCoord::new(row, 63));
+            }
+            self.sync_formula_bar_from_active_cell(Some(window), cx);
+            window.focus(&self.workspace_focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// 表格画布鼠标拖动（区分智能填充柄预览与常规框选）。
+    pub(super) fn on_grid_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.dragging() {
+            return;
+        }
+        let snap = self.grid_layout.borrow().clone();
+        if self.fill_dragging {
+            if let Some(coord) = snap.hit_test_cell(event.position)
+                && let DocumentTab::Sheet(sheet) = self.current_tab()
+            {
+                let next_preview = Self::compute_fill_preview(sheet.selection, coord);
+                if self.fill_preview != Some(next_preview) {
+                    self.fill_preview = Some(next_preview);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if !self.grid_dragging {
+            return;
+        }
+        if let Some(coord) = snap.hit_test_cell(event.position)
+            && let DocumentTab::Sheet(sheet) = self.current_tab_mut()
+            && sheet.selection.end != coord
+        {
+            sheet.selection.end = coord;
+            cx.notify();
+        }
+    }
+
+    /// 结束鼠标框选、提交智能填充柄扩展或落地格式刷样式。
+    pub(super) fn on_grid_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fill_dragging {
+            self.fill_dragging = false;
+            if let Some(preview) = self.fill_preview.take() {
+                let mut filled_count = 0usize;
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut()
+                    && preview != sheet.selection
+                {
+                    match sheet.apply_smart_fill(preview) {
+                        Ok(n) => {
+                            filled_count = n;
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("智能填充失败: {e}");
+                        }
+                    }
+                }
+                if filled_count > 0 {
+                    self.record_wal(
+                        "smart_fill",
+                        serde_json::json!({ "target": preview.to_a1(), "cells": filled_count }),
+                    );
+                    self.status_hint = format!("已完成智能填充（更新 {filled_count} 个单元格）");
+                    self.sync_formula_bar_from_active_cell(Some(window), cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.grid_dragging {
+            self.grid_dragging = false;
+            if let Some(copied_style) = self.format_painter.clone() {
+                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                    if sheet.apply_format_painter_style(&copied_style).is_ok() {
+                        self.status_hint = "已应用格式刷样式".to_string();
+                    }
+                }
+                self.record_wal("format_painter", serde_json::json!({ "applied": true }));
+                if !self.format_painter_locked {
+                    self.format_painter = None;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放。
+    pub(super) fn on_grid_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+            ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),
+        };
+        if event.modifiers.control {
+            let z = self.current_tab().zoom();
+            let step = if dy > 0.0 { 0.1 } else { -0.1 };
+            self.current_tab_mut().set_zoom(z + step);
+            cx.notify();
+            return;
+        }
+        if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if event.modifiers.shift {
+                sheet.scroll_x = (sheet.scroll_x - dy).max(0.0);
+            } else {
+                sheet.scroll_x = (sheet.scroll_x - dx).max(0.0);
+                sheet.scroll_y = (sheet.scroll_y - dy).max(0.0);
+            }
+            cx.notify();
+        }
+    }
+}

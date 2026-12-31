@@ -1,0 +1,721 @@
+//! 经典 WPS 7 区单窗口多标签主工作台模块入口（支持 `.xlsx` 表格与 `.docx` 文字无缝切换）。
+//!
+//! 按功能职责拆分为以下子模块：
+//! - `actions`：文件/标签/剪贴板/编辑/查找替换/公式补全动作
+//! - `events`：全局键盘快捷键与表格画布鼠标/滚轮交互
+//! - `titlebar`：区域 1 顶部融合标题栏与品牌文件菜单
+//! - `ribbon_sheet`：区域 2 电子表格功能区与通用 Ribbon 控件
+//! - `ribbon_doc`：区域 2 文字处理功能区与样式缩略卡
+//! - `chrome_bars`：区域 3/4/7 快捷工具栏、文档标签栏、上下文栏、工作表栏与状态栏
+//! - `overlays`：区域 5 核心 GPU 画布挂载与查找/筛选/补全浮层
+//! - `task_pane`：区域 6 右侧 32px 垂直图标轨与 5 大任务窗格
+
+mod actions;
+mod chrome_bars;
+mod events;
+mod overlays;
+mod ribbon_doc;
+mod ribbon_sheet;
+mod task_pane;
+mod titlebar;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px, rgb,
+};
+use plume_core::{CellStyle, WalJournal, WalRecord};
+use plume_doc::WordDocument;
+use plume_io::{DocumentFormat, parse_cell_ref};
+use plume_sheet::{CellCoord, CellRange, SheetDocument};
+
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::native_dialog::default_wal_journal_path;
+use crate::sheet_canvas::GridLayoutSnapshot;
+use crate::text_input::{PlumeTextInput, TextInputEvent};
+use crate::theme::{OfficeMode, OfficeTheme};
+
+/// 单个已打开的文档标签页。
+pub enum DocumentTab {
+    /// 电子表格文档。
+    Sheet(SheetDocument),
+    /// Word 文字文档。
+    Doc(WordDocument),
+}
+
+impl DocumentTab {
+    /// 返回文档所属模式（决定顶部强调色与功能区）。
+    pub fn mode(&self) -> OfficeMode {
+        match self {
+            Self::Sheet(_) => OfficeMode::Sheet,
+            Self::Doc(_) => OfficeMode::Doc,
+        }
+    }
+
+    /// 返回文档显示标题。
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Sheet(s) => &s.title,
+            Self::Doc(d) => &d.title,
+        }
+    }
+
+    /// 返回是否存在未保存变更。
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            Self::Sheet(s) => s.is_dirty(),
+            Self::Doc(d) => d.is_dirty(),
+        }
+    }
+
+    /// 返回本地磁盘路径。
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Sheet(s) => s.file_path.as_ref(),
+            Self::Doc(d) => d.file_path.as_ref(),
+        }
+    }
+
+    /// 返回是否可撤销。
+    pub fn can_undo(&self) -> bool {
+        match self {
+            Self::Sheet(s) => s.can_undo(),
+            Self::Doc(d) => d.can_undo(),
+        }
+    }
+
+    /// 返回是否可重做。
+    pub fn can_redo(&self) -> bool {
+        match self {
+            Self::Sheet(s) => s.can_redo(),
+            Self::Doc(d) => d.can_redo(),
+        }
+    }
+
+    /// 返回当前视图缩放比例。
+    pub fn zoom(&self) -> f32 {
+        match self {
+            Self::Sheet(s) => s.zoom,
+            Self::Doc(d) => d.zoom,
+        }
+    }
+
+    /// 设置视图缩放比例。
+    pub fn set_zoom(&mut self, z: f32) {
+        let clamped = z.clamp(0.5, 2.0);
+        match self {
+            Self::Sheet(s) => s.zoom = clamped,
+            Self::Doc(d) => d.zoom = clamped,
+        }
+    }
+}
+
+/// 顶部 Ribbon 一级导航标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    Home,
+    Insert,
+    PageLayout,
+    FormulasOrRefs,
+    Data,
+    Review,
+    View,
+}
+
+impl RibbonTab {
+    /// 返回指定文档模式下的一级导航标签序列（严格对齐经典 WPS 规范）。
+    pub fn tabs_for_mode(mode: OfficeMode) -> &'static [(RibbonTab, &'static str)] {
+        match mode {
+            OfficeMode::Sheet => &[
+                (RibbonTab::Home, "开始"),
+                (RibbonTab::Insert, "插入"),
+                (RibbonTab::PageLayout, "页面布局"),
+                (RibbonTab::FormulasOrRefs, "公式"),
+                (RibbonTab::Data, "数据"),
+                (RibbonTab::Review, "审阅"),
+                (RibbonTab::View, "视图"),
+            ],
+            OfficeMode::Doc => &[
+                (RibbonTab::Home, "开始"),
+                (RibbonTab::Insert, "插入"),
+                (RibbonTab::PageLayout, "页面布局"),
+                (RibbonTab::FormulasOrRefs, "引用"),
+                (RibbonTab::Review, "审阅"),
+                (RibbonTab::View, "视图"),
+            ],
+        }
+    }
+}
+
+/// 右侧可折叠 260px 任务窗格类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPaneKind {
+    NewDoc,
+    Styles,
+    Selection,
+    Properties,
+    Backup,
+}
+
+impl TaskPaneKind {
+    /// 返回垂直图标轨按钮定义 `(类型, Lucide 图标, 中文名称)`。
+    pub fn all() -> &'static [(TaskPaneKind, LucideIcon, &'static str)] {
+        &[
+            (TaskPaneKind::NewDoc, LucideIcon::FilePlus, "新建"),
+            (TaskPaneKind::Styles, LucideIcon::Palette, "样式"),
+            (TaskPaneKind::Selection, LucideIcon::ListTree, "选区"),
+            (TaskPaneKind::Properties, LucideIcon::Info, "属性"),
+            (TaskPaneKind::Backup, LucideIcon::HardDrive, "备份"),
+        ]
+    }
+}
+
+/// Plume Office 主窗口根视图，统一调度 7 区布局、双模式画布与键盘/鼠标交互。
+pub struct PlumeWorkspace {
+    /// 主工作区焦点句柄（接收表格导航、快捷键与直接键入事件）。
+    workspace_focus: FocusHandle,
+    /// 已打开的多文档标签页列表。
+    tabs: Vec<DocumentTab>,
+    /// 当前激活标签页索引。
+    active_tab: usize,
+    /// 新建文档递增编号。
+    next_untitled_seq: usize,
+    /// 当前 Ribbon 一级标签。
+    ribbon_tab: RibbonTab,
+    /// Ribbon 是否处于折叠状态。
+    ribbon_collapsed: bool,
+    /// 左上角品牌下拉菜单是否展开。
+    file_menu_open: bool,
+    /// 右侧任务窗格当前展开的面板（默认 `None` 收起，仅露 32px 垂直图标轨）。
+    task_pane: Option<TaskPaneKind>,
+    /// 表格公式栏与单元格原位编辑共用的单行输入框实体。
+    formula_input: Entity<PlumeTextInput>,
+    /// Word 段落原位编辑输入框实体。
+    doc_input: Entity<PlumeTextInput>,
+    /// 当前是否正处于表格单元格原位编辑状态。
+    cell_editing: bool,
+    /// 当前正在编辑的单元格坐标。
+    editing_coord: CellCoord,
+    /// 表格鼠标拖选状态标志。
+    grid_dragging: bool,
+    /// 智能填充柄是否正在拖拽。
+    fill_dragging: bool,
+    /// 智能填充柄拖拽过程中的虚线预览目标区域。
+    fill_preview: Option<CellRange>,
+    /// 格式刷采集的单元格样式（`Some` 表示格式刷处于激活态）。
+    format_painter: Option<CellStyle>,
+    /// 是否锁定连续格式刷（双击格式刷进入，Esc 或再次点击退出）。
+    format_painter_locked: bool,
+    /// 当前展开的自动筛选列下拉面板对应的列索引。
+    filter_popup_col: Option<u32>,
+    /// 工作表底部标签重命名输入框实体。
+    sheet_rename_input: Entity<PlumeTextInput>,
+    /// 当前处于内联重命名态的工作表索引。
+    renaming_sheet_idx: Option<usize>,
+    /// 最近一帧表格画布可见行列布局快照（用于精确命中测试）。
+    grid_layout: Rc<RefCell<GridLayoutSnapshot>>,
+    /// 当前正在编辑的 Word 段落索引。
+    doc_editing_para: Option<usize>,
+    /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
+    doc_editing_table_cell: Option<(usize, usize, usize)>,
+    /// Word 查找与替换浮动工具栏是否展开。
+    doc_find_open: bool,
+    /// Word 查找关键字输入框实体。
+    doc_find_input: Entity<PlumeTextInput>,
+    /// Word 替换文本输入框实体。
+    doc_replace_input: Entity<PlumeTextInput>,
+    /// Word 查找是否区分大小写。
+    doc_find_case_sensitive: bool,
+    /// 当前定位到的查找命中序号。
+    doc_find_active_match: usize,
+    /// 状态栏即时提示消息（如保存成功、已撤销、公式插入等）。
+    status_hint: String,
+    /// 本地 WAL 预写日志器。
+    wal: Option<WalJournal>,
+    /// 最近记录的 WAL 条数。
+    wal_entry_count: usize,
+    /// 启动时检测到的上次未归档 WAL 崩溃恢复队列。
+    pending_wal_recovery: Vec<WalRecord>,
+    /// 本次窗口冷启动耗时（毫秒）。
+    startup_ms: u128,
+    /// GPUI 事件订阅句柄集合。
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for PlumeWorkspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.workspace_focus.clone()
+    }
+}
+
+impl PlumeWorkspace {
+    /// 初始化主工作台（默认加载内置示例表格与示例文字文档）。
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_startup(Vec::new(), 0, window, cx)
+    }
+
+    /// 带命令行关联文件与冷启动耗时统计的工作台初始化入口。
+    pub fn new_with_startup(
+        initial_files: Vec<PathBuf>,
+        startup_ms: u128,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let workspace_focus = cx.focus_handle();
+        let formula_input = cx.new(|cx| PlumeTextInput::new("输入数值、文本或 =公式...", cx));
+        let doc_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("在此输入段落内容，Enter 确认，Esc 取消...", cx);
+            input.font_size_px = 14.0;
+            input
+        });
+        let sheet_rename_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("工作表名称", cx);
+            input.font_size_px = 11.5;
+            input
+        });
+        let doc_find_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("查找内容...", cx);
+            input.font_size_px = 12.0;
+            input
+        });
+        let doc_replace_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("替换为...", cx);
+            input.font_size_px = 12.0;
+            input
+        });
+
+        let mut tabs: Vec<DocumentTab> = Vec::new();
+        let mut initial_status = "就绪".to_string();
+        for path in initial_files {
+            match DocumentFormat::from_path(&path) {
+                Some(fmt) if fmt.is_spreadsheet() => {
+                    if let Ok(doc) = SheetDocument::open(&path) {
+                        initial_status = format!("已打开 {}", path.display());
+                        tabs.push(DocumentTab::Sheet(doc));
+                    }
+                }
+                Some(fmt) if fmt.is_word() => {
+                    if let Ok(doc) = WordDocument::open(&path) {
+                        initial_status = format!("已打开 {}", path.display());
+                        tabs.push(DocumentTab::Doc(doc));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if tabs.is_empty() {
+            let sheet_doc = SheetDocument::new_welcome_sample().unwrap_or_else(|_| {
+                SheetDocument::new_blank("工作簿1.xlsx").expect("创建空白工作簿")
+            });
+            let word_doc = WordDocument::new_welcome_sample();
+            tabs.push(DocumentTab::Sheet(sheet_doc));
+            tabs.push(DocumentTab::Doc(word_doc));
+        }
+
+        let initial_formula = match &tabs[0] {
+            DocumentTab::Sheet(s) => s.active_formula_bar_text(),
+            DocumentTab::Doc(_) => String::new(),
+        };
+
+        formula_input.update(cx, |input, cx| {
+            input.set_text(initial_formula, Some(window), cx);
+        });
+
+        // 订阅公式栏 / 单元格原位输入框事件
+        let sub_formula = cx.subscribe_in(
+            &formula_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.commit_active_cell_input(val.clone(), 1, 0, window, cx);
+                }
+                TextInputEvent::TabSubmitted { value, shift } => {
+                    let dc = if *shift { -1 } else { 1 };
+                    this.commit_active_cell_input(value.clone(), 0, dc, window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.cell_editing = false;
+                    this.sync_formula_bar_from_active_cell(Some(window), cx);
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        // 订阅 Word 段落与表格单元格原位编辑器事件
+        let sub_doc = cx.subscribe_in(
+            &doc_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.commit_active_doc_editor(val.clone(), window, cx);
+                }
+                TextInputEvent::TabSubmitted { value, .. } => {
+                    this.commit_active_doc_editor(value.clone(), window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.doc_editing_para = None;
+                    this.doc_editing_table_cell = None;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        // 订阅工作表标签重命名输入框事件
+        let sub_sheet_rename = cx.subscribe_in(
+            &sheet_rename_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(name) => {
+                    this.commit_sheet_rename(name.clone(), window, cx);
+                }
+                TextInputEvent::TabSubmitted { value, .. } => {
+                    this.commit_sheet_rename(value.clone(), window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.renaming_sheet_idx = None;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        // 订阅 Word 查找框与替换框事件
+        let sub_doc_find = cx.subscribe_in(
+            &doc_find_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    this.doc_find_active_match = 0;
+                    this.sync_doc_find_focus_paragraph(cx);
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.doc_find_step(1, cx);
+                }
+                TextInputEvent::TabSubmitted { .. } => {
+                    let h = this.doc_replace_input.focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.doc_find_open = false;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let sub_doc_replace = cx.subscribe_in(
+            &doc_replace_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.doc_replace_current(cx);
+                }
+                TextInputEvent::TabSubmitted { .. } => {
+                    let h = this.doc_find_input.focus_handle(cx);
+                    window.focus(&h, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.doc_find_open = false;
+                    window.focus(&this.workspace_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        let wal_path = default_wal_journal_path();
+        let wal = WalJournal::open(&wal_path).ok();
+        let pending_wal_recovery = wal
+            .as_ref()
+            .and_then(|w| w.read_all().ok())
+            .unwrap_or_default();
+        let wal_entry_count = pending_wal_recovery.len();
+
+        window.focus(&workspace_focus, cx);
+
+        Self {
+            workspace_focus,
+            tabs,
+            active_tab: 0,
+            next_untitled_seq: 1,
+            ribbon_tab: RibbonTab::Home,
+            ribbon_collapsed: false,
+            file_menu_open: false,
+            task_pane: None,
+            formula_input,
+            doc_input,
+            cell_editing: false,
+            editing_coord: CellCoord::new(2, 4),
+            grid_dragging: false,
+            fill_dragging: false,
+            fill_preview: None,
+            format_painter: None,
+            format_painter_locked: false,
+            filter_popup_col: None,
+            sheet_rename_input,
+            renaming_sheet_idx: None,
+            grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
+            doc_editing_para: None,
+            doc_editing_table_cell: None,
+            doc_find_open: false,
+            doc_find_input,
+            doc_replace_input,
+            doc_find_case_sensitive: false,
+            doc_find_active_match: 0,
+            status_hint: initial_status,
+            wal,
+            wal_entry_count,
+            pending_wal_recovery,
+            startup_ms,
+            _subscriptions: vec![
+                sub_formula,
+                sub_doc,
+                sub_sheet_rename,
+                sub_doc_find,
+                sub_doc_replace,
+            ],
+        }
+    }
+
+    /// 重放本地 WAL 未归档日志记录以恢复异常退出前的未保存变更。
+    fn replay_wal_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let records = if !self.pending_wal_recovery.is_empty() {
+            std::mem::take(&mut self.pending_wal_recovery)
+        } else {
+            self.wal
+                .as_ref()
+                .and_then(|w| w.read_all().ok())
+                .unwrap_or_default()
+        };
+        if records.is_empty() {
+            self.status_hint = "当前没有可恢复的 WAL 日志记录".to_string();
+            cx.notify();
+            return;
+        }
+
+        let mut replayed = 0usize;
+        for rec in &records {
+            match rec.op.as_str() {
+                "set_cell" => {
+                    if let (Some(cell_ref), Some(val)) = (
+                        rec.payload.get("cell").and_then(|v| v.as_str()),
+                        rec.payload.get("value").and_then(|v| v.as_str()),
+                    ) && let Some((r, c)) = parse_cell_ref(cell_ref)
+                    {
+                        let target_idx = self
+                            .tabs
+                            .iter()
+                            .position(|t| matches!(t, DocumentTab::Sheet(s) if s.title == rec.doc_id))
+                            .or_else(|| {
+                                self.tabs
+                                    .iter()
+                                    .position(|t| matches!(t, DocumentTab::Sheet(_)))
+                            });
+                        if let Some(idx) = target_idx
+                            && let Some(DocumentTab::Sheet(sheet)) = self.tabs.get_mut(idx)
+                            && sheet.commit_cell_edit(CellCoord::new(r, c), val).is_ok()
+                        {
+                            replayed += 1;
+                        }
+                    }
+                }
+                "doc_replace_all" => {
+                    if let (Some(needle), Some(rep)) = (
+                        rec.payload.get("needle").and_then(|v| v.as_str()),
+                        rec.payload.get("replacement").and_then(|v| v.as_str()),
+                    ) {
+                        let target_doc = self.tabs.iter_mut().find_map(|t| match t {
+                            DocumentTab::Doc(d) => Some(d),
+                            _ => None,
+                        });
+                        if let Some(doc) = target_doc
+                            && doc.replace_all_undoable(needle, rep, false).is_ok()
+                        {
+                            replayed += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.sync_formula_bar_from_active_cell(Some(window), cx);
+        self.status_hint = format!(
+            "已完成 WAL 自动恢复（共扫描 {} 条日志，重放 {} 项变更）",
+            records.len(),
+            replayed
+        );
+        cx.notify();
+    }
+
+    /// 忽略并清空当前本地 WAL 检查点日志。
+    fn clear_wal_journal(&mut self, cx: &mut Context<Self>) {
+        self.pending_wal_recovery.clear();
+        if let Some(wal) = self.wal.as_mut() {
+            let _ = wal.checkpoint_clear();
+        }
+        self.wal_entry_count = 0;
+        self.status_hint = "已清空本地 WAL 备份检查点".to_string();
+        cx.notify();
+    }
+
+    /// 返回当前激活文档引用。
+    fn current_tab(&self) -> &DocumentTab {
+        &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
+    }
+
+    /// 返回当前激活文档可变引用。
+    fn current_tab_mut(&mut self) -> &mut DocumentTab {
+        let idx = self.active_tab.min(self.tabs.len() - 1);
+        &mut self.tabs[idx]
+    }
+
+    /// 返回当前模式与对应色板。
+    fn current_theme(&self) -> (OfficeMode, OfficeTheme) {
+        let mode = self.current_tab().mode();
+        (mode, OfficeTheme::for_mode(mode))
+    }
+
+    /// 记录一条本地 WAL 变更日志。
+    fn record_wal(&mut self, op: &str, payload: serde_json::Value) {
+        let doc_id = self.current_tab().title().to_string();
+        if let Some(wal) = self.wal.as_mut()
+            && wal.append(doc_id, op, payload).is_ok()
+        {
+            self.wal_entry_count += 1;
+        }
+    }
+
+}
+
+impl Render for PlumeWorkspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (mode, theme) = self.current_theme();
+
+        let mut root = div()
+            .id("plume-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.app_bg)
+            .font_family("Microsoft YaHei")
+            .text_color(theme.text_primary)
+            .track_focus(&self.workspace_focus)
+            .on_key_down(cx.listener(Self::on_workspace_key_down))
+            // 1. 顶部融合标题栏（32px）
+            .child(self.render_titlebar(mode, theme, window, cx))
+            // 2. 紧凑功能区 Ribbon（~78px，可折叠）
+            .child(self.render_ribbon(mode, theme, cx))
+            // 3. 快捷工具栏 + 下置文档标签栏（28px）
+            .child(self.render_quick_and_doc_tabs(theme, cx))
+            // 4. 上下文栏（表格公式栏 / 文字水平标尺）
+            .child(self.render_context_bar(theme, cx))
+            // 4b. 可选 WAL 崩溃恢复提示条（仅在启动检测到上次未归档备份记录时展示）
+            .when(!self.pending_wal_recovery.is_empty(), |d| {
+                let count = self.pending_wal_recovery.len();
+                d.child(
+                    div()
+                        .h(px(30.0))
+                        .w_full()
+                        .bg(rgb(0xFFFBEB))
+                        .border_b_1()
+                        .border_color(rgb(0xFCD34D))
+                        .px_3()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(rgb(0x92400E))
+                                .child(lucide_icon(LucideIcon::RotateCcw, 13.5, rgb(0xD97706)))
+                                .child(format!(
+                                    "检测到上次异常退出前的 {count} 条本地 WAL 自动备份记录，是否立即恢复？"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(Self::ribbon_icon_btn(
+                                    "wal-banner-recover",
+                                    LucideIcon::RotateCcw,
+                                    "一键恢复",
+                                    true,
+                                    theme,
+                                    |this, w, cx| this.replay_wal_recovery(w, cx),
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "wal-banner-detail",
+                                    "查看备份",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.task_pane = Some(TaskPaneKind::Backup);
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_small_btn(
+                                    "wal-banner-clear",
+                                    "清空忽略",
+                                    false,
+                                    theme,
+                                    |this, _, cx| this.clear_wal_journal(cx),
+                                    cx,
+                                )),
+                        ),
+                )
+            })
+            // 5 & 6. 核心画布 + 右侧可折叠任务窗格/垂直图标轨
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_main_canvas(theme, window, cx))
+                    .child(self.render_right_dock(theme, cx)),
+            )
+            // 7a. 表格工作表切换栏
+            .child(self.render_sheet_tab_bar(theme, cx))
+            // 7b. 底部状态栏（24px）
+            .child(self.render_status_bar(theme, cx));
+
+        if self.file_menu_open {
+            root = root.child(self.render_file_menu_overlay(theme, cx));
+        }
+
+        if let Some(ac_popup) = self.render_formula_autocomplete_overlay(theme, window, cx) {
+            root = root.child(ac_popup);
+        }
+
+        root
+    }
+}

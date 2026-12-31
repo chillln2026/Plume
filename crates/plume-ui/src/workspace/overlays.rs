@@ -1,0 +1,672 @@
+//! 区域 5：核心 GPU 画布容器以及 Word 查找替换、表格自动筛选与公式函数自动补全浮层。
+
+use gpui::{
+    AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
+    Window, div, prelude::*, px,
+};
+use plume_io::col_to_name;
+use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions};
+
+use crate::doc_canvas::{DocCanvasOptions, render_doc_canvas};
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::sheet_canvas::{SheetPaintPayload, build_sheet_canvas};
+use crate::theme::OfficeTheme;
+
+use super::{DocumentTab, PlumeWorkspace};
+
+impl PlumeWorkspace {
+    pub(super) fn render_main_canvas(
+        &self,
+        theme: OfficeTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.current_tab() {
+            DocumentTab::Sheet(sheet) => {
+                let vp = window.viewport_size();
+                let editing_formula = self.cell_editing
+                    || self.formula_input.focus_handle(cx).is_focused(window);
+                let formula_refs = if editing_formula {
+                    extract_formula_references(self.formula_input.read(cx).text())
+                } else {
+                    Vec::new()
+                };
+
+                let payload = SheetPaintPayload::capture_with_overlays(
+                    sheet,
+                    theme,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    formula_refs,
+                    self.fill_preview,
+                );
+                let grid_canvas = build_sheet_canvas(payload, self.grid_layout.clone());
+                let grid_cursor = if self.format_painter.is_some() {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::Crosshair
+                };
+
+                let mut container = div()
+                    .id("sheet-gpu-canvas-host")
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .cursor(grid_cursor)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_grid_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_grid_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
+                    .on_scroll(cx.listener(Self::on_grid_scroll))
+                    .child(grid_canvas);
+
+                // 单元格原位浮层编辑器（精确覆盖活动单元格，支持中文 IME 组合框跟随）
+                if self.cell_editing
+                    && let Some((ax, ay, aw, ah)) = self.grid_layout.borrow().active_cell_rect
+                {
+                    container = container.child(
+                        div()
+                            .absolute()
+                            .left(px(ax))
+                            .top(px(ay))
+                            .w(px(aw.max(120.0)))
+                            .h(px(ah.max(24.0)))
+                            .bg(theme.surface_white)
+                            .border_2()
+                            .border_color(theme.accent)
+                            .px(px(4.0))
+                            .flex()
+                            .items_center()
+                            .shadow_sm()
+                            .child(self.formula_input.clone()),
+                    );
+                }
+
+                // 自动筛选列下拉浮层（精确定位于表头 ▾ 下方）
+                if let Some(filter_col) = self.filter_popup_col {
+                    container =
+                        container.child(self.render_filter_popup_overlay(filter_col, theme, cx));
+                }
+
+                container.into_any_element()
+            }
+            DocumentTab::Doc(doc) => {
+                let ws_entity = cx.entity().downgrade();
+                let find_query = if self.doc_find_open {
+                    self.doc_find_input.read(cx).text().to_string()
+                } else {
+                    String::new()
+                };
+                let find_matches = if !find_query.is_empty() {
+                    doc.find_matches(&find_query, self.doc_find_case_sensitive)
+                } else {
+                    Vec::new()
+                };
+                let match_total = find_matches.len();
+                let opts = DocCanvasOptions {
+                    editing_para: self.doc_editing_para,
+                    editing_table_cell: self.doc_editing_table_cell,
+                    editor: &self.doc_input,
+                    find_query: &find_query,
+                    find_matches: &find_matches,
+                    active_match_index: self.doc_find_active_match,
+                };
+                let doc_body = render_doc_canvas(doc, theme, opts, move |action, window, cx| {
+                    let _ = ws_entity.update(cx, |this, cx| {
+                        this.handle_doc_canvas_action(action, window, cx);
+                    });
+                });
+
+                let mut host = div()
+                    .id("doc-canvas-host")
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        if event.modifiers.control {
+                            let dy = match event.delta {
+                                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                ScrollDelta::Lines(pt) => pt.y * 48.0,
+                            };
+                            let z = this.current_tab().zoom();
+                            let step = if dy > 0.0 { 0.1 } else { -0.1 };
+                            this.current_tab_mut().set_zoom(z + step);
+                            cx.notify();
+                        }
+                    }))
+                    .child(doc_body);
+
+                if self.doc_find_open {
+                    host = host.child(self.render_doc_find_overlay(match_total, theme, cx));
+                }
+
+                host.into_any_element()
+            }
+        }
+    }
+
+    /// 渲染 Word 右上角浮动查找与替换工具面板（支持上下跳转、单处替换、全部替换与区分大小写）。
+    pub(super) fn render_doc_find_overlay(
+        &self,
+        match_total: usize,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let counter_label = if match_total == 0 {
+            "0 / 0".to_string()
+        } else {
+            format!(
+                "{} / {}",
+                self.doc_find_active_match.min(match_total - 1) + 1,
+                match_total
+            )
+        };
+        let cs_active = self.doc_find_case_sensitive;
+
+        div()
+            .id("doc-find-replace-bar")
+            .absolute()
+            .top(px(12.0))
+            .right(px(20.0))
+            .w(px(360.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.accent)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            // 标题行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child(lucide_icon(LucideIcon::Search, 13.0, theme.accent))
+                            .child("查找与替换（Ctrl+F / Ctrl+H）"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(counter_label),
+                            )
+                            .child(
+                                div()
+                                    .id("doc-find-close")
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| s.bg(theme.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.doc_find_open = false;
+                                            w.focus(&this.workspace_focus, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
+                            ),
+                    ),
+            )
+            // 查找行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(self.doc_find_input.clone()),
+                    )
+                    .child(Self::ribbon_icon_btn(
+                        "doc-find-prev",
+                        LucideIcon::ArrowUp,
+                        "",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_find_step(-1, cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_icon_btn(
+                        "doc-find-next",
+                        LucideIcon::ArrowDown,
+                        "",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_find_step(1, cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "doc-find-cs",
+                        "Aa",
+                        cs_active,
+                        theme,
+                        |this, _, cx| {
+                            this.doc_find_case_sensitive = !this.doc_find_case_sensitive;
+                            this.doc_find_active_match = 0;
+                            this.sync_doc_find_focus_paragraph(cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            // 替换行
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(self.doc_replace_input.clone()),
+                    )
+                    .child(Self::ribbon_small_btn(
+                        "doc-replace-one",
+                        "替换",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_replace_current(cx),
+                        cx,
+                    ))
+                    .child(Self::ribbon_small_btn(
+                        "doc-replace-all",
+                        "全替换",
+                        false,
+                        theme,
+                        |this, _, cx| this.doc_replace_all(cx),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 渲染自动筛选列的下拉过滤与快捷排序浮层面板。
+    pub(super) fn render_filter_popup_overlay(
+        &self,
+        col: u32,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+            return div().into_any_element();
+        };
+        let active_kw = sheet
+            .auto_filter()
+            .and_then(|af| af.column_filters.get(&col))
+            .cloned();
+        let values = sheet.state.distinct_column_values(sheet.active_sheet, col);
+        let col_label = col_to_name(col);
+
+        let (px_left, px_top) = self
+            .grid_layout
+            .borrow()
+            .filter_buttons
+            .iter()
+            .find(|(c, _, _, _, _)| *c == col)
+            .map(|(_, bx, by, _, bh)| ((bx - 160.0).max(52.0), by + bh + 4.0))
+            .unwrap_or((80.0, 52.0));
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("filter-opt-all")
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(active_kw.is_none(), |d| {
+                        d.bg(theme.accent_tint)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(active_kw.is_some(), |d| {
+                        d.text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.state.set_column_filter(s.active_sheet, col, None);
+                                this.status_hint =
+                                    format!("已清除 {} 列筛选条件", col_to_name(col));
+                            }
+                            this.filter_popup_col = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child("✓ 全部显示（清除本列筛选）"),
+            );
+
+        for (i, val) in values.into_iter().take(12).enumerate() {
+            let selected = active_kw.as_deref() == Some(val.as_str());
+            let val_for_click = val.clone();
+            list = list.child(
+                div()
+                    .id(("filter-opt-val", i))
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(selected, |d| {
+                        d.bg(theme.accent_tint)
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                s.state.set_column_filter(
+                                    s.active_sheet,
+                                    col,
+                                    Some(val_for_click.clone()),
+                                );
+                                this.status_hint = format!(
+                                    "已按 {} 列筛选「{}」",
+                                    col_to_name(col),
+                                    val_for_click
+                                );
+                            }
+                            this.filter_popup_col = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if selected {
+                        format!("● {val}")
+                    } else {
+                        format!("○ {val}")
+                    }),
+            );
+        }
+
+        div()
+            .id("auto-filter-popover")
+            .absolute()
+            .left(px(px_left))
+            .top(px(px_top))
+            .w(px(220.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(format!("筛选与排序：{col_label} 列")),
+                    )
+                    .child(
+                        div()
+                            .id("filter-popover-close")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.filter_popup_col = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("filter-sort-asc")
+                            .flex_1()
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        let _ = s.sort_by_columns(&[SortKey {
+                                            col,
+                                            ascending: true,
+                                        }]);
+                                        this.status_hint =
+                                            format!("已按 {} 列升序排序", col_to_name(col));
+                                    }
+                                    this.filter_popup_col = None;
+                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↑ 升序 A-Z"),
+                    )
+                    .child(
+                        div()
+                            .id("filter-sort-desc")
+                            .flex_1()
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(theme.ribbon_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        let _ = s.sort_by_columns(&[SortKey {
+                                            col,
+                                            ascending: false,
+                                        }]);
+                                        this.status_hint =
+                                            format!("已按 {} 列降序排序", col_to_name(col));
+                                    }
+                                    this.filter_popup_col = None;
+                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↓ 降序 Z-A"),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// 渲染公式函数名自动补全提示浮层（输入 `=SUM...`、`=VL...` 等即时联想）。
+    pub(super) fn render_formula_autocomplete_overlay(
+        &self,
+        theme: OfficeTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(self.current_tab(), DocumentTab::Sheet(_)) {
+            return None;
+        }
+        let editing = self.cell_editing || self.formula_input.focus_handle(cx).is_focused(window);
+        if !editing {
+            return None;
+        }
+        let text = self.formula_input.read(cx).text();
+        let (prefix_start, suggestions) = suggest_formula_functions(text)?;
+
+        let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 28.0;
+        let mut panel = div()
+            .id("formula-autocomplete-popup")
+            .absolute()
+            .top(px(top_offset))
+            .left(px(164.0))
+            .w(px(410.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.accent)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px_2()
+                    .pb(px(3.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(px(10.5))
+                    .text_color(theme.text_muted)
+                    .child("函数自动补全（点击插入函数与左括号）"),
+            );
+
+        for (i, item) in suggestions.into_iter().enumerate() {
+            let fn_name = item.name;
+            panel = panel.child(
+                div()
+                    .id(("fx-sug", i))
+                    .px_2()
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .hover(move |s| s.bg(theme.accent_tint))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.apply_formula_suggestion(prefix_start, fn_name, w, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent)
+                                    .child(item.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(item.signature),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(item.description),
+                    ),
+            );
+        }
+
+        Some(panel.into_any_element())
+    }
+}

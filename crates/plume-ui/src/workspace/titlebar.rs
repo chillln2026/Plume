@@ -1,0 +1,352 @@
+//! 区域 1：顶部 32px 融合标题栏（品牌文件下拉菜单、Ribbon 一级导航、DWM 窗口拖拽与原生控制按钮）。
+
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, Window, WindowControlArea, div, prelude::*, px,
+    rgba, rgb,
+};
+
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::theme::{OfficeMode, OfficeTheme};
+
+use super::{PlumeWorkspace, RibbonTab};
+
+impl PlumeWorkspace {
+    pub(super) fn render_titlebar(
+        &self,
+        mode: OfficeMode,
+        theme: OfficeTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let doc_title = self.current_tab().title().to_string();
+        let dirty_mark = if self.current_tab().is_dirty() { " *" } else { "" };
+        let is_max = window.is_maximized();
+        let menu_open = self.file_menu_open;
+
+        let mut ribbon_nav = div().flex().flex_row().items_end().h_full().gap(px(2.0)).pl_2();
+        for &(tab, label) in RibbonTab::tabs_for_mode(mode) {
+            let active = self.ribbon_tab == tab && !self.ribbon_collapsed;
+            let btn = div()
+                .id(("ribbon-nav", tab as usize))
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded_t(px(4.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .when(active, |d| {
+                    d.bg(theme.ribbon_bg)
+                        .text_color(theme.accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.text_color(rgba(0xFFFFFFE8))
+                        .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.ribbon_tab == tab && !this.ribbon_collapsed {
+                            // 保持当前展开
+                        } else {
+                            this.ribbon_tab = tab;
+                            this.ribbon_collapsed = false;
+                        }
+                        this.file_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(label);
+            ribbon_nav = ribbon_nav.child(btn);
+        }
+
+        div()
+            .h(px(32.0))
+            .w_full()
+            .bg(theme.accent)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            // 左侧：品牌下拉菜单 + Ribbon 一级导航
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("brand-file-menu-btn")
+                            .h_full()
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .bg(if menu_open {
+                                theme.accent_hover
+                            } else {
+                                theme.accent
+                            })
+                            .hover(|s| s.bg(theme.accent_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.file_menu_open = !this.file_menu_open;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xFFFFFF28))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide_icon(LucideIcon::Feather, 13.0, gpui::white())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .child("文件")
+                                    .child(lucide_icon(
+                                        LucideIcon::ChevronDown,
+                                        12.0,
+                                        rgba(0xFFFFFFD8),
+                                    )),
+                            ),
+                    )
+                    .child(ribbon_nav),
+            )
+            // 居中：可拖拽窗口标题区（原生 Win11 DWM Drag）
+            .child(
+                div()
+                    .id("window-drag-title")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .px_3()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .child(format!("{doc_title}{dirty_mark}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xFFFFFFA8))
+                            .child("— Plume Office"),
+                    ),
+            )
+            // 右侧：Ribbon 折叠按钮 + 原生窗口控制按钮
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("ribbon-collapse-btn")
+                            .w(px(34.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.ribbon_collapsed = !this.ribbon_collapsed;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lucide_icon(
+                                if self.ribbon_collapsed {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronUp
+                                },
+                                14.0,
+                                rgba(0xFFFFFFE0),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("win-min-btn")
+                            .w(px(42.0))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Min)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.minimize_window();
+                            })
+                            .child(lucide_icon(LucideIcon::Minus, 14.0, gpui::white())),
+                    )
+                    .child(
+                        div()
+                            .id("win-max-btn")
+                            .w(px(42.0))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Max)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.zoom_window();
+                            })
+                            .child(lucide_icon(
+                                if is_max {
+                                    LucideIcon::Copy
+                                } else {
+                                    LucideIcon::Square
+                                },
+                                12.0,
+                                gpui::white(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("win-close-btn")
+                            .w(px(44.0))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Close)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.close_red))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.remove_window();
+                            })
+                            .child(lucide_icon(LucideIcon::X, 14.0, gpui::white())),
+                    ),
+            )
+    }
+
+    /// 品牌“文件”下拉浮层菜单（配备 Lucide Icons 矢量图标）。
+    pub(super) fn render_file_menu_overlay(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
+        let menu_item = |id: &'static str,
+                         icon: LucideIcon,
+                         icon_color: gpui::Rgba,
+                         title: &'static str,
+                         shortcut: &'static str,
+                         handler: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px_3()
+                .rounded(px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(theme.text_primary)
+                .hover(move |s| s.bg(theme.hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        handler(this, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(icon, 14.0, icon_color))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(shortcut),
+                )
+        };
+
+        div()
+            .absolute()
+            .top(px(32.0))
+            .left(px(4.0))
+            .w(px(236.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(menu_item(
+                "menu-new-sheet",
+                LucideIcon::FileSpreadsheet,
+                rgb(0x1D6F42),
+                "新建空白表格 (.xlsx)",
+                "",
+                Box::new(|this, w, cx| this.create_new_sheet(false, w, cx)),
+            ))
+            .child(menu_item(
+                "menu-new-doc",
+                LucideIcon::FileText,
+                rgb(0x2B579A),
+                "新建空白文档 (.docx)",
+                "",
+                Box::new(|this, w, cx| this.create_new_doc(false, w, cx)),
+            ))
+            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
+            .child(menu_item(
+                "menu-open",
+                LucideIcon::FolderOpen,
+                theme.text_secondary,
+                "打开本地文件...",
+                "Ctrl+O",
+                Box::new(|this, w, cx| this.open_file_action(w, cx)),
+            ))
+            .child(menu_item(
+                "menu-save",
+                LucideIcon::Save,
+                theme.text_secondary,
+                "保存",
+                "Ctrl+S",
+                Box::new(|this, _, cx| this.save_action(false, cx)),
+            ))
+            .child(menu_item(
+                "menu-save-as",
+                LucideIcon::SaveAll,
+                theme.text_secondary,
+                "另存为...",
+                "Ctrl+Shift+S",
+                Box::new(|this, _, cx| this.save_action(true, cx)),
+            ))
+            .into_any_element()
+    }
+}

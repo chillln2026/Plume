@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EDF2F7"/>
+    </linearGradient>
+    <linearGradient id="greenRibbon" x1="74" y1="184" x2="184" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#145A32"/>
+      <stop offset="55%" stop-color="#1D6F42"/>
+      <stop offset="100%" stop-color="#34A867"/>
+    </linearGradient>
+    <linearGradient id="blueRibbon" x1="68" y1="196" x2="196" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D3F73"/>
+      <stop offset="55%" stop-color="#2B579A"/>
+      <stop offset="100%" stop-color="#4A89E8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)" stroke="#CBD5E1" stroke-width="3"/>
+  <path d="M84 176C80 142 98 106 130 82C150 68 171 60 189 61C176 80 162 96 142 114C122 132 108 151 98 174Z" fill="url(#greenRibbon)"/>
+  <path d="M68 196C90 168 110 146 132 128C154 110 176 88 189 61C194 84 184 114 164 138C144 162 116 176 88 184L68 196Z" fill="url(#blueRibbon)"/>
+  <path d="M74 190L178 72" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

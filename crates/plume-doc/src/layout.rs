@@ -140,18 +140,18 @@ pub fn estimate_char_width_px(ch: char, font_px: f32) -> f32 {
         return font_px * 0.30;
     }
     if is_fullwidth_or_cjk(ch) {
-        return font_px * 1.0;
+        return font_px * 1.05;
     }
     if ch.is_ascii_uppercase() {
-        return font_px * 0.62;
+        return font_px * 0.66;
     }
     if matches!(ch, 'i' | 'l' | 'I' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | '|') {
-        return font_px * 0.32;
+        return font_px * 0.34;
     }
     if matches!(ch, 'm' | 'w' | 'M' | 'W') {
-        return font_px * 0.78;
+        return font_px * 0.82;
     }
-    font_px * 0.54
+    font_px * 0.58
 }
 
 /// 判断字符是否为 CJK 汉字或全角中文标点。
@@ -338,7 +338,8 @@ pub fn paginate_lazy(
     margins: PageMargins,
     max_pages: usize,
 ) -> LazyPageLayout {
-    let content_w = (A4_WIDTH_PX - margins.left_px - margins.right_px).max(240.0);
+    // 扣除段落渲染容器的左右内边距与微安全余量，避免 DirectWrite 实测宽略超触发孤字二次折行
+    let content_w = (A4_WIDTH_PX - margins.left_px - margins.right_px - 18.0).max(220.0);
     let content_h = (A4_HEIGHT_PX - margins.top_px - margins.bottom_px).max(320.0);
     let limit = max_pages.max(1);
 

@@ -1,6 +1,6 @@
 //! Word 中文排版断行与按需懒分页引擎（支持中西文混排、中文标点避头尾与 A4 多页排版）。
 
-use crate::model::{BodyBlockView, PageMargins, ParagraphStyleKind, ParagraphView, TableView};
+use crate::model::{BodyBlockView, PageMargins, PageSetup, ParagraphView, TableView};
 
 /// 标准 A4 逻辑像素宽度（96 DPI：210mm ≈ 794px）。
 pub const A4_WIDTH_PX: f32 = 794.0;
@@ -140,7 +140,7 @@ pub fn estimate_char_width_px(ch: char, font_px: f32) -> f32 {
         return font_px * 0.30;
     }
     if is_fullwidth_or_cjk(ch) {
-        return font_px * 1.05;
+        return font_px;
     }
     if ch.is_ascii_uppercase() {
         return font_px * 0.66;
@@ -299,9 +299,55 @@ pub fn wrap_cjk_mixed_lines(
     lines
 }
 
-/// 计算单段文本的字体像素高度与单行行高（逻辑像素，支持倍距与固定值行距）。
+/// 按 Word / WPS 中文排版规则计算单行视觉高度（逻辑像素，96 DPI）：
+/// - `exact` 固定值行距严格按指定磅值渲染（不贴齐网格）；
+/// - `atLeast` 最小值行距取自然行高与最小值之较大者；
+/// - `auto` 倍距行距按字体自然行高（约 `1.24 × 字号`）乘倍距；若段落启用 `snap_to_grid` 且文档定义了
+///   `w:docGrid w:linePitch`（如中文 Word/WPS A4 默认 `15.6pt`），向上取整贴齐文档网格行距整数倍。
 #[inline]
-pub fn paragraph_metrics_px(para: &ParagraphView) -> (f32, f32) {
+pub fn compute_word_line_height_px(
+    font_pt: f32,
+    line_spacing_multiple: f32,
+    line_spacing_exact_pt: Option<f32>,
+    line_spacing_at_least: bool,
+    snap_to_grid: bool,
+    doc_grid_line_pitch_pt: Option<f32>,
+) -> f32 {
+    let safe_font_pt = font_pt.clamp(5.0, 72.0);
+    let natural_single_pt = safe_font_pt * 1.24;
+
+    if let Some(val_pt) = line_spacing_exact_pt {
+        let pt = if line_spacing_at_least {
+            val_pt.max(natural_single_pt)
+        } else {
+            val_pt.max(safe_font_pt * 0.9)
+        };
+        return (pt * 96.0 / 72.0).clamp(12.0, 200.0);
+    }
+
+    let mult = if line_spacing_multiple > 0.4 {
+        line_spacing_multiple
+    } else {
+        1.0
+    };
+    let raw_pt = natural_single_pt * mult;
+    let final_pt = if snap_to_grid
+        && let Some(pitch) = doc_grid_line_pitch_pt
+        && pitch >= 8.0
+    {
+        (raw_pt / pitch).ceil().max(1.0) * pitch
+    } else {
+        raw_pt
+    };
+    (final_pt * 96.0 / 72.0).max(safe_font_pt * 96.0 / 72.0 + 3.0)
+}
+
+/// 计算单段文本的字体像素高度与单行行高（逻辑像素，支持倍距、固定值/最小值与中文文档网格对齐）。
+#[inline]
+pub fn paragraph_metrics_px_with_grid(
+    para: &ParagraphView,
+    doc_grid_line_pitch_pt: Option<f32>,
+) -> (f32, f32) {
     let max_run_tenth = para
         .runs
         .iter()
@@ -309,21 +355,22 @@ pub fn paragraph_metrics_px(para: &ParagraphView) -> (f32, f32) {
         .max()
         .unwrap_or(para.font_size_tenth_pt);
     let pt = para.font_size_tenth_pt.max(max_run_tenth) as f32 / 10.0;
-    let font_px = (pt * 1.333).clamp(10.0, 96.0);
-    if let Some(exact_pt) = para.line_spacing_exact_pt {
-        let exact_px = (exact_pt * 1.333).clamp(font_px + 2.0, 140.0);
-        return (font_px, exact_px);
-    }
-    let mult = if para.line_spacing_multiple > 0.5 {
-        para.line_spacing_multiple
-    } else {
-        match para.style {
-            ParagraphStyleKind::Heading1 => 1.45,
-            ParagraphStyleKind::Heading2 | ParagraphStyleKind::Heading3 => 1.4,
-            ParagraphStyleKind::Normal => 1.5,
-        }
-    };
-    (font_px, (font_px * mult).max(font_px + 4.0))
+    let font_px = (pt * 96.0 / 72.0).clamp(10.0, 96.0);
+    let line_h = compute_word_line_height_px(
+        pt,
+        para.line_spacing_multiple,
+        para.line_spacing_exact_pt,
+        para.line_spacing_at_least,
+        para.snap_to_grid,
+        doc_grid_line_pitch_pt,
+    );
+    (font_px, line_h)
+}
+
+/// 计算单段文本的字体像素高度与单行行高（无文档网格快捷封装）。
+#[inline]
+pub fn paragraph_metrics_px(para: &ParagraphView) -> (f32, f32) {
+    paragraph_metrics_px_with_grid(para, None)
 }
 
 /// 估算嵌入式表格在页面中的逻辑像素高度。
@@ -342,15 +389,15 @@ pub fn estimate_table_height_px(table: &TableView) -> f32 {
     total
 }
 
-/// 对有序文档正文块执行按需懒分页（首屏仅排版至 `max_pages` 页，超长文档秒开不卡顿）。
-pub fn paginate_lazy(
+/// 按完整页面配置（真实 `.docx` 纸张尺寸、页边距与 `w:docGrid` 文档网格）执行按需懒分页。
+pub fn paginate_lazy_with_setup(
     blocks: &[BodyBlockView],
-    margins: PageMargins,
+    setup: PageSetup,
     max_pages: usize,
 ) -> LazyPageLayout {
-    // 扣除段落渲染容器的左右内边距与微安全余量，避免 DirectWrite 实测宽略超触发孤字二次折行
-    let content_w = (A4_WIDTH_PX - margins.left_px - margins.right_px - 18.0).max(220.0);
-    let content_h = (A4_HEIGHT_PX - margins.top_px - margins.bottom_px).max(320.0);
+    let margins = setup.margins;
+    let content_w = (setup.width_px - margins.left_px - margins.right_px).max(220.0);
+    let content_h = (setup.height_px - margins.top_px - margins.bottom_px).max(320.0);
     let limit = max_pages.max(1);
 
     let mut pages = vec![DocPage {
@@ -365,12 +412,14 @@ pub fn paginate_lazy(
     for block in blocks {
         match block {
             BodyBlockView::Paragraph(para) => {
-                let (font_px, line_h) = paragraph_metrics_px(para);
-                let left_indent_px = para.indent_left_pt * 1.333;
-                let first_indent_px = para.first_line_indent_pt * 1.333;
-                let space_before_px = para.space_before_pt * 1.333;
-                let space_after_px = (para.space_after_pt * 1.333).max(6.0);
-                let avail_w = (content_w - left_indent_px).max(120.0);
+                let (font_px, line_h) =
+                    paragraph_metrics_px_with_grid(para, setup.doc_grid_line_pitch_pt);
+                let left_indent_px = (para.indent_left_pt + para.hanging_indent_pt) * (96.0 / 72.0);
+                let right_indent_px = para.indent_right_pt * (96.0 / 72.0);
+                let first_indent_px = para.first_line_indent_pt * (96.0 / 72.0);
+                let space_before_px = para.space_before_pt * (96.0 / 72.0);
+                let space_after_px = para.space_after_pt * (96.0 / 72.0);
+                let avail_w = (content_w - left_indent_px - right_indent_px).max(120.0);
 
                 let lines = wrap_cjk_mixed_lines(&para.text, avail_w, font_px, first_indent_px);
                 let block_h = space_before_px + lines.len() as f32 * line_h + space_after_px;
@@ -443,6 +492,24 @@ pub fn paginate_lazy(
         estimated_total_pages,
         total_lines: total_lines.max(1),
     }
+}
+
+/// 对有序文档正文块执行按需懒分页（默认 A4 尺寸快捷入口，兼容既有调用）。
+pub fn paginate_lazy(
+    blocks: &[BodyBlockView],
+    margins: PageMargins,
+    max_pages: usize,
+) -> LazyPageLayout {
+    paginate_lazy_with_setup(
+        blocks,
+        PageSetup {
+            width_px: A4_WIDTH_PX,
+            height_px: A4_HEIGHT_PX,
+            margins,
+            doc_grid_line_pitch_pt: None,
+        },
+        max_pages,
+    )
 }
 
 /// 根据已排版结果反查指定活动段落与列偏移对应的精确页码、行号与列号。

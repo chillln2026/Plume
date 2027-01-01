@@ -6,9 +6,9 @@ use std::path::Path;
 use plume_core::{ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
 use rdocx::{
-    Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, Document as RdocxDoc,
-    Length as RdocxLength, ParagraphRef, RunFontSlot as RdocxFontSlot, TableRef,
-    UnderlineStyle as RdocxUnderlineStyle,
+    Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, CT_RPr,
+    Document as RdocxDoc, Length as RdocxLength, ParagraphRef, RunFontSlot as RdocxFontSlot,
+    ST_DocGrid, TableRef, UnderlineStyle as RdocxUnderlineStyle,
 };
 
 /// Word 段落内置样式类型。
@@ -133,14 +133,15 @@ impl DocUnderlineKind {
         }
     }
 
-    fn from_code(code: i32) -> Self {
-        match code {
-            0 => Self::None,
-            3 => Self::Double,
-            4 | 20 => Self::Dotted,
-            6 => Self::Thick,
-            7 | 9 | 10 | 23 | 25 | 26 | 39 | 55 => Self::Dash,
-            11 | 27 | 43 => Self::Wave,
+    fn from_oxml_str(s: &str) -> Self {
+        match s {
+            "none" | "" => Self::None,
+            "double" => Self::Double,
+            "thick" => Self::Thick,
+            "dotted" | "dottedHeavy" => Self::Dotted,
+            "dash" | "dashedHeavy" | "dashLong" | "dashLongHeavy" | "dotDash"
+            | "dashDotHeavy" | "dotDotDash" | "dashDotDotHeavy" => Self::Dash,
+            "wave" | "wavyHeavy" | "wavyDouble" => Self::Wave,
             _ => Self::Single,
         }
     }
@@ -418,9 +419,9 @@ impl Default for DocParagraphSettings {
             special_indent_pt: 0.0,
             adjust_right_indent: true,
             space_before_pt: 0.0,
-            space_after_pt: 4.0,
-            line_spacing_kind: DocLineSpacingKind::OneAndHalf,
-            line_spacing_value: 1.5,
+            space_after_pt: 0.0,
+            line_spacing_kind: DocLineSpacingKind::Single,
+            line_spacing_value: 1.0,
             snap_to_grid: true,
             widow_control: false,
             keep_with_next: false,
@@ -436,7 +437,7 @@ impl Default for DocParagraphSettings {
     }
 }
 
-/// 页面页边距预设配置（96 DPI 逻辑像素）。
+/// 页面页边距预设配置（96 DPI 逻辑像素，严格对齐 Word / WPS A4 物理厘米换算）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageMargins {
     /// 预设显示名称。
@@ -452,16 +453,16 @@ pub struct PageMargins {
 }
 
 impl PageMargins {
-    /// 常规页边距（上下 2.54cm / 左右 2.0cm 风格，兼顾 WPS 视觉比例）。
+    /// 标准 Word / WPS A4 常规页边距（上下 2.54cm = 72pt = 96px，左右 3.18cm = 90pt = 120px）。
     pub const NORMAL: Self = Self {
         label: "常规",
-        top_px: 72.0,
-        bottom_px: 72.0,
-        left_px: 76.0,
-        right_px: 76.0,
+        top_px: 96.0,
+        bottom_px: 96.0,
+        left_px: 120.0,
+        right_px: 120.0,
     };
 
-    /// 窄页边距（更大正文版心，适合宽表格与密集文档）。
+    /// 标准 Word / WPS 窄页边距（四边 1.27cm = 36pt = 48px）。
     pub const NARROW: Self = Self {
         label: "窄边距",
         top_px: 48.0,
@@ -470,14 +471,71 @@ impl PageMargins {
         right_px: 48.0,
     };
 
-    /// 宽页边距（适合公文与阅读排版）。
+    /// 宽页边距（上下 2.54cm = 96px，左右 3.81cm = 144px，适合公文与阅读排版）。
     pub const WIDE: Self = Self {
         label: "宽边距",
-        top_px: 88.0,
-        bottom_px: 88.0,
-        left_px: 108.0,
-        right_px: 108.0,
+        top_px: 96.0,
+        bottom_px: 96.0,
+        left_px: 144.0,
+        right_px: 144.0,
     };
+
+    /// 根据四边像素值构造页边距并自动识别是否匹配标准预设名。
+    pub fn from_px(top_px: f32, bottom_px: f32, left_px: f32, right_px: f32) -> Self {
+        let near = |a: f32, b: f32| (a - b).abs() < 4.5;
+        let label = if near(top_px, Self::NORMAL.top_px)
+            && near(bottom_px, Self::NORMAL.bottom_px)
+            && near(left_px, Self::NORMAL.left_px)
+            && near(right_px, Self::NORMAL.right_px)
+        {
+            Self::NORMAL.label
+        } else if near(top_px, Self::NARROW.top_px)
+            && near(bottom_px, Self::NARROW.bottom_px)
+            && near(left_px, Self::NARROW.left_px)
+            && near(right_px, Self::NARROW.right_px)
+        {
+            Self::NARROW.label
+        } else if near(top_px, Self::WIDE.top_px)
+            && near(bottom_px, Self::WIDE.bottom_px)
+            && near(left_px, Self::WIDE.left_px)
+            && near(right_px, Self::WIDE.right_px)
+        {
+            Self::WIDE.label
+        } else {
+            "自定义"
+        };
+        Self {
+            label,
+            top_px: top_px.clamp(18.0, 260.0),
+            bottom_px: bottom_px.clamp(18.0, 260.0),
+            left_px: left_px.clamp(18.0, 260.0),
+            right_px: right_px.clamp(18.0, 260.0),
+        }
+    }
+}
+
+/// 从 `.docx` 节属性（`<w:sectPr>`）提取的完整页面纸张、页边距与中文文档网格配置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSetup {
+    /// 纸张逻辑像素宽度（96 DPI，标准 A4 = `794px`）。
+    pub width_px: f32,
+    /// 纸张逻辑像素高度（96 DPI，标准 A4 = `1123px`）。
+    pub height_px: f32,
+    /// 页面四边页边距（96 DPI 逻辑像素）。
+    pub margins: PageMargins,
+    /// 文档网格行跨度（磅，`w:docGrid w:linePitch`，中文 Word/WPS A4 默认 `15.6pt`）。
+    pub doc_grid_line_pitch_pt: Option<f32>,
+}
+
+impl Default for PageSetup {
+    fn default() -> Self {
+        Self {
+            width_px: 794.0,
+            height_px: 1123.0,
+            margins: PageMargins::NORMAL,
+            doc_grid_line_pitch_pt: None,
+        }
+    }
 }
 
 impl Default for PageMargins {
@@ -560,8 +618,10 @@ pub struct ParagraphView {
     pub char_kerning_pt: Option<f32>,
     /// 行距倍数（如 `1.0` / `1.5` / `2.0`）。
     pub line_spacing_multiple: f32,
-    /// 固定行距（磅，`Some` 时优先于倍距）。
+    /// 固定行距或最小行距（磅，`Some` 时优先于倍距）。
     pub line_spacing_exact_pt: Option<f32>,
+    /// 当 `line_spacing_exact_pt` 为 `Some` 时，标记规则是否为 `atLeast`（最小值）而非 `exact`（固定值）。
+    pub line_spacing_at_least: bool,
     /// 左缩进（磅）。
     pub indent_left_pt: f32,
     /// 右缩进（磅）。
@@ -870,10 +930,20 @@ impl fmt::Debug for WordState {
 }
 
 impl WordState {
-    /// 创建包含单个空段落的空白文档。
+    /// 创建包含单个空段落的中文标准空白文档（宋体五号 10.5pt、标准 Word/WPS A4 常规页边距）。
     pub fn new_blank() -> Self {
         let mut inner = RdocxDoc::new();
-        inner.add_paragraph("");
+        inner.set_margins(
+            RdocxLength::pt(72.0),
+            RdocxLength::pt(90.0),
+            RdocxLength::pt(72.0),
+            RdocxLength::pt(90.0),
+        );
+        {
+            let mut p = inner.add_paragraph("");
+            p.mark().set_font("SimSun");
+            p.mark().set_size(10.5);
+        }
         Self { inner }
     }
 
@@ -1018,6 +1088,66 @@ impl WordState {
     /// 返回表格总数。
     pub fn table_count(&self) -> usize {
         self.inner.table_count()
+    }
+
+    /// 读取 `.docx` 节属性中的纸张尺寸、页边距（`<w:pgMar>`）与中文文档网格（`<w:docGrid>`）。
+    pub fn page_setup(&self) -> PageSetup {
+        let Some(sp) = self.inner.section_properties() else {
+            return PageSetup::default();
+        };
+        let width_px = sp
+            .page_width
+            .filter(|tw| tw.0 > 0)
+            .map(|tw| (tw.0 as f32 / 15.0).clamp(360.0, 1600.0))
+            .unwrap_or(794.0);
+        let height_px = sp
+            .page_height
+            .filter(|tw| tw.0 > 0)
+            .map(|tw| (tw.0 as f32 / 15.0).clamp(480.0, 2200.0))
+            .unwrap_or(1123.0);
+
+        let top_px = sp
+            .margin_top
+            .map(|tw| tw.0 as f32 / 15.0)
+            .unwrap_or(PageMargins::NORMAL.top_px);
+        let bottom_px = sp
+            .margin_bottom
+            .map(|tw| tw.0 as f32 / 15.0)
+            .unwrap_or(PageMargins::NORMAL.bottom_px);
+        let left_px = sp
+            .margin_left
+            .map(|tw| tw.0 as f32 / 15.0)
+            .unwrap_or(PageMargins::NORMAL.left_px);
+        let right_px = sp
+            .margin_right
+            .map(|tw| tw.0 as f32 / 15.0)
+            .unwrap_or(PageMargins::NORMAL.right_px);
+
+        let doc_grid_line_pitch_pt = sp.doc_grid.as_ref().and_then(|grid| {
+            if matches!(grid.grid_type, Some(ST_DocGrid::Default)) {
+                return None;
+            }
+            let pitch_tw = grid.line_pitch?.0;
+            (pitch_tw > 0).then(|| (pitch_tw as f32 / 20.0).clamp(8.0, 72.0))
+        });
+
+        PageSetup {
+            width_px,
+            height_px,
+            margins: PageMargins::from_px(top_px, bottom_px, left_px, right_px),
+            doc_grid_line_pitch_pt,
+        }
+    }
+
+    /// 将用户在界面切换的页边距同步写入底层 OOXML `<w:sectPr><w:pgMar>`（保存 `.docx` 时持久化生效）。
+    pub fn set_page_margins(&mut self, margins: PageMargins) {
+        let to_len = |px: f32| RdocxLength::pt((px * 0.75) as f64);
+        self.inner.set_margins(
+            to_len(margins.top_px),
+            to_len(margins.right_px),
+            to_len(margins.bottom_px),
+            to_len(margins.left_px),
+        );
     }
 
     /// 查找指定段落索引在正文子项流中的槽位序号。
@@ -1364,11 +1494,11 @@ impl WordState {
         }
     }
 
-    /// 设置段落首行缩进（磅，`0.0` 表示取消首行缩进，中文两字符约 `21.0pt`）。
+    /// 设置段落首行缩进（磅，`0.0` 表示显式清零首行缩进，覆盖样式或字符单位缩进）。
     pub fn set_paragraph_first_line_indent(&mut self, index: usize, pt: f32) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             if pt <= 0.1 {
-                para.set_signed_first_line_indent_value(None);
+                para.set_first_line_indent(RdocxLength::pt(0.0));
             } else {
                 para.set_first_line_indent(RdocxLength::pt(pt as f64));
             }
@@ -1828,21 +1958,29 @@ impl WordState {
 
     // ==================== 视图快照与统计 ====================
 
-    /// 读取单个段落的渲染视图快照。
+    /// 读取单个段落的渲染视图快照（走完整 `styles.xml` / `docDefaults` / `docGrid` 继承解析）。
     pub fn paragraph_view(&self, para_index: usize) -> Option<ParagraphView> {
         let slot = self.body_slot_for_paragraph(para_index).unwrap_or(para_index);
+        let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
         self.inner
             .paragraph(para_index)
-            .map(|p| build_paragraph_view(para_index, slot, &p))
+            .map(|p| build_paragraph_view(&self.inner, para_index, slot, &p, grid_pitch))
     }
 
     /// 生成全部段落的只读渲染视图快照列表。
     pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
+        let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
         let mut out = Vec::new();
         let mut p_idx = 0usize;
         for (slot, item) in self.inner.body_items().enumerate() {
             if let BodyItemRef::Paragraph(p) = item {
-                out.push(build_paragraph_view(p_idx, slot, &p));
+                out.push(build_paragraph_view(
+                    &self.inner,
+                    p_idx,
+                    slot,
+                    &p,
+                    grid_pitch,
+                ));
                 p_idx += 1;
             }
         }
@@ -1851,6 +1989,7 @@ impl WordState {
 
     /// 按原始 `.docx` 正文出现顺序生成段落与表格混合渲染块序列。
     pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
+        let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
         let mut out = Vec::new();
         let mut p_idx = 0usize;
         let mut t_idx = 0usize;
@@ -1858,7 +1997,11 @@ impl WordState {
             match item {
                 BodyItemRef::Paragraph(p) => {
                     out.push(BodyBlockView::Paragraph(build_paragraph_view(
-                        p_idx, slot, &p,
+                        &self.inner,
+                        p_idx,
+                        slot,
+                        &p,
+                        grid_pitch,
                     )));
                     p_idx += 1;
                 }
@@ -1872,7 +2015,7 @@ impl WordState {
         out
     }
 
-    /// 计算实时中英文字数、段落数、表格数与页数估算。
+    /// 计算实时中英文字数、段落数、表格数与页数估算（对齐 WPS/Word 中文统计口径：汉字与全角中文标点按字计，连续拉丁/数字按词计）。
     pub fn stats(&self) -> DocStats {
         let paras = self.inner.paragraphs();
         let tables = self.inner.tables();
@@ -1885,7 +2028,7 @@ impl WordState {
                 if !ch.is_whitespace() {
                     char_count += 1;
                 }
-                if is_cjk(ch) {
+                if is_cjk_or_fullwidth_punct(ch) {
                     in_ascii_word = false;
                     word_count += 1;
                 } else if ch.is_alphanumeric() {
@@ -2049,51 +2192,60 @@ fn write_merged_runs_to_para(
     }
 }
 
-/// 从单个 `rdocx::RunRef` 提取完整 `DocFontSettings`（缺失属性继承自段落默认值）。
-fn extract_run_font_settings(r: &rdocx::RunRef<'_>, fallback: &DocFontSettings) -> DocFontSettings {
-    let east_asia_font = r
-        .slot_font(RdocxFontSlot::EastAsia)
-        .or_else(|| r.font_name())
+/// 从解析后的有效 `CT_RPr`（已自动叠加 `docDefaults` -> 段落样式 -> 字符样式 -> 段落标记 -> 直接 `rPr`）提取完整 [`DocFontSettings`]。
+fn extract_effective_rpr_font(rpr: &CT_RPr, fallback: &DocFontSettings) -> DocFontSettings {
+    let east_asia_font = rpr
+        .font_east_asia
+        .as_deref()
+        .or(rpr.font_ascii.as_deref())
+        .or(rpr.font_hansi.as_deref())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| fallback.east_asia_font.clone());
-    let ascii_font = r
-        .slot_font(RdocxFontSlot::Ascii)
-        .or_else(|| r.font_name())
+    let ascii_font = rpr
+        .font_ascii
+        .as_deref()
+        .or(rpr.font_hansi.as_deref())
+        .or(rpr.font_east_asia.as_deref())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| fallback.ascii_font.clone());
-    let font_size_tenth_pt = r
-        .size()
-        .map(|pt| (pt * 10.0).round() as u16)
+    let font_size_tenth_pt = rpr
+        .sz
+        .filter(|hp| hp.0 > 0)
+        .map(|hp| ((hp.0 as f32 / 2.0) * 10.0).round() as u16)
         .unwrap_or(fallback.font_size_tenth_pt);
-    let bold = r.bold_value().unwrap_or(fallback.bold);
-    let italic = r.italic_value().unwrap_or(fallback.italic);
-    let underline_kind = r
-        .underline_code_value()
-        .map(DocUnderlineKind::from_code)
+    let bold = rpr.bold.unwrap_or(fallback.bold);
+    let italic = rpr.italic.unwrap_or(fallback.italic);
+    let underline_kind = rpr
+        .underline
+        .map(|u| DocUnderlineKind::from_oxml_str(u.to_str()))
         .unwrap_or(fallback.underline_kind);
-    let text_color = r
-        .color()
+    let text_color = rpr
+        .color
+        .as_deref()
         .and_then(ColorRgb::from_hex)
         .or(fallback.text_color);
-    let highlight_color = r
-        .highlight_color()
-        .map(|s| DocHighlightColor::from_oxml(Some(s)))
+    let highlight_color = rpr
+        .highlight
+        .map(|h| DocHighlightColor::from_oxml(Some(h.to_str())))
         .unwrap_or(DocHighlightColor::None);
-    let strikethrough = r.strike_value().unwrap_or(fallback.strikethrough);
-    let double_strikethrough = r.double_strike_value().unwrap_or(false);
-    let vert = r.vert_align();
+    let strikethrough = rpr.strike.unwrap_or(fallback.strikethrough);
+    let double_strikethrough = rpr.dstrike.unwrap_or(false);
+    let vert = rpr.vert_align.as_deref();
     let superscript = vert == Some("superscript");
     let subscript = vert == Some("subscript");
-    let small_caps = r.small_caps_value().unwrap_or(false);
-    let all_caps = r.all_caps_value().unwrap_or(false);
-    let hidden = r.hidden_value().unwrap_or(false);
-    let char_spacing_pt = r
-        .character_spacing()
+    let small_caps = rpr.small_caps.unwrap_or(false);
+    let all_caps = rpr.caps.unwrap_or(false);
+    let hidden = rpr.vanish.unwrap_or(false);
+    let width_scale_pct = rpr.width_scale.unwrap_or(100).clamp(10, 600) as u16;
+    let char_spacing_pt = rpr
+        .spacing
         .map(|tw| tw.0 as f32 / 20.0)
         .unwrap_or(0.0);
-    let char_position_pt = r.position().map(|hp| hp as f32 / 2.0).unwrap_or(0.0);
-    let kern = r.kern().map(|k| k as f32);
-    let snap_to_grid = r.snap_to_grid_value().unwrap_or(fallback.snap_to_grid);
+    let char_position_pt = rpr.position.map(|hp| hp as f32 / 2.0).unwrap_or(0.0);
+    let kern = rpr.kern.map(|hp| hp.0 as f32 / 2.0);
+    let snap_to_grid = rpr.snap_to_grid.unwrap_or(fallback.snap_to_grid);
 
     DocFontSettings {
         east_asia_font,
@@ -2111,7 +2263,7 @@ fn extract_run_font_settings(r: &rdocx::RunRef<'_>, fallback: &DocFontSettings) 
         small_caps,
         all_caps,
         hidden,
-        width_scale_pct: 100,
+        width_scale_pct,
         char_spacing_pt,
         char_position_pt,
         kerning_enabled: kern.is_some(),
@@ -2140,17 +2292,23 @@ fn apply_run_props(para: &mut rdocx::Paragraph<'_>, mut f: impl FnMut(&mut rdocx
     }
 }
 
-/// 从 `rdocx::ParagraphRef` 提取内部隔离的 [`ParagraphView`] 快照。
-fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) -> ParagraphView {
+/// 从 `rdocx::Document` + `rdocx::ParagraphRef` 按完整 OOXML 继承链（`docDefaults` -> `styles.xml` -> `pPr`/`rPr`）提取 [`ParagraphView`] 快照。
+fn build_paragraph_view(
+    doc: &RdocxDoc,
+    index: usize,
+    body_slot: usize,
+    p: &ParagraphRef<'_>,
+    grid_pitch_pt: Option<f32>,
+) -> ParagraphView {
+    let eff_ppr = doc.effective_paragraph_properties(p);
     let style = ParagraphStyleKind::from_oxml_style_id(p.style_id());
-    let alignment = match p.alignment() {
-        Some(RdocxAlign::Center) => TextAlignKind::Center,
-        Some(RdocxAlign::Right) => TextAlignKind::Right,
-        Some(RdocxAlign::Justify) => TextAlignKind::Justify,
+    let alignment = match eff_ppr.jc.map(|jc| jc.to_str()) {
+        Some("center") => TextAlignKind::Center,
+        Some("right") | Some("end") => TextAlignKind::Right,
+        Some("both") | Some("distribute") => TextAlignKind::Justify,
         _ => TextAlignKind::Left,
     };
 
-    let first_run = p.runs().next();
     let mark = p.mark();
     let default_size = match style {
         ParagraphStyleKind::Heading1 => 180,
@@ -2159,152 +2317,20 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         ParagraphStyleKind::Normal => 105,
     };
     let default_bold = !matches!(style, ParagraphStyleKind::Normal);
+    let snap_to_grid = eff_ppr.snap_to_grid.unwrap_or(true);
 
-    let font_family = first_run
-        .as_ref()
-        .and_then(|r| r.slot_font(RdocxFontSlot::EastAsia).or_else(|| r.font_name()))
-        .or_else(|| mark.font_name())
-        .map(str::to_string)
-        .unwrap_or_else(|| "SimSun".to_string());
-    let ascii_font_family = first_run
-        .as_ref()
-        .and_then(|r| r.slot_font(RdocxFontSlot::Ascii).or_else(|| r.font_name()))
-        .map(str::to_string)
-        .unwrap_or_else(|| "Calibri".to_string());
-    let font_size_tenth_pt = first_run
-        .as_ref()
-        .and_then(|r| r.size())
-        .or_else(|| mark.size())
-        .map(|pt| (pt * 10.0).round() as u16)
-        .unwrap_or(default_size);
-    let bold = first_run
-        .as_ref()
-        .and_then(|r| r.bold_value())
-        .or_else(|| mark.bold_value())
-        .unwrap_or(default_bold);
-    let italic = first_run
-        .as_ref()
-        .and_then(|r| r.italic_value())
-        .or_else(|| mark.italic_value())
-        .unwrap_or(false);
-    let underline_kind = first_run
-        .as_ref()
-        .and_then(|r| r.underline_code_value())
-        .map(DocUnderlineKind::from_code)
-        .unwrap_or_else(|| {
-            if mark.underline_value().unwrap_or(false) {
-                DocUnderlineKind::Single
-            } else {
-                DocUnderlineKind::None
-            }
-        });
-    let underline = underline_kind != DocUnderlineKind::None;
-    let text_color = first_run
-        .as_ref()
-        .and_then(|r| r.color())
-        .or_else(|| mark.color())
-        .and_then(ColorRgb::from_hex);
-    let highlight_color = first_run
-        .as_ref()
-        .and_then(|r| r.highlight_color())
-        .map(|s| DocHighlightColor::from_oxml(Some(s)))
-        .unwrap_or(DocHighlightColor::None);
-    let strikethrough = first_run
-        .as_ref()
-        .and_then(|r| r.strike_value())
-        .or_else(|| mark.strike_value())
-        .unwrap_or(false);
-    let double_strikethrough = first_run
-        .as_ref()
-        .and_then(|r| r.double_strike_value())
-        .unwrap_or(false);
-    let vert_align = first_run.as_ref().and_then(|r| r.vert_align());
-    let superscript = vert_align == Some("superscript");
-    let subscript = vert_align == Some("subscript");
-    let small_caps = first_run
-        .as_ref()
-        .and_then(|r| r.small_caps_value())
-        .unwrap_or(false);
-    let all_caps = first_run
-        .as_ref()
-        .and_then(|r| r.all_caps_value())
-        .unwrap_or(false);
-    let hidden = first_run
-        .as_ref()
-        .and_then(|r| r.hidden_value())
-        .unwrap_or(false);
-    let char_scale_pct = 100u16;
-    let char_spacing_pt = first_run
-        .as_ref()
-        .and_then(|r| r.character_spacing())
-        .map(|tw| tw.0 as f32 / 20.0)
-        .unwrap_or(0.0);
-    let char_position_pt = first_run
-        .as_ref()
-        .and_then(|r| r.position())
-        .map(|hp| hp as f32 / 2.0)
-        .unwrap_or(0.0);
-    let char_kerning_pt = first_run
-        .as_ref()
-        .and_then(|r| r.kern())
-        .map(|k| k as f32);
-
-    let line_spacing_exact_pt = p.line_spacing().map(|l| l.to_pt() as f32);
-    let line_spacing_multiple = p
-        .line_spacing_multiple()
-        .map(|m| m as f32)
-        .unwrap_or(1.5);
-    let indent_left_pt = p.indent_left().map(|l| l.to_pt() as f32).unwrap_or(0.0);
-    let indent_right_pt = p.indent_right().map(|l| l.to_pt() as f32).unwrap_or(0.0);
-    let first_line_indent_pt = p
-        .first_line_indent()
-        .map(|l| l.to_pt() as f32)
-        .unwrap_or(0.0);
-    let hanging_indent_pt = p
-        .hanging_indent()
-        .map(|l| l.to_pt() as f32)
-        .unwrap_or(0.0);
-    let adjust_right_indent = p.adjust_right_indent_value().unwrap_or(true);
-    let space_before_pt = p.space_before().map(|l| l.to_pt() as f32).unwrap_or(0.0);
-    let space_after_pt = p.space_after().map(|l| l.to_pt() as f32).unwrap_or(4.0);
-    let snap_to_grid = p.snap_to_grid_value().unwrap_or(true);
-    let widow_control = p.widow_control_value().unwrap_or(false);
-    let keep_with_next = p.keep_with_next_value().unwrap_or(false);
-    let keep_together = p.keep_together_value().unwrap_or(false);
-    let page_break_before = p.page_break_before_value().unwrap_or(false);
-    let kinsoku = p.kinsoku_value().unwrap_or(true);
-    let allow_latin_mid_word_wrap = !p.word_wrap_value().unwrap_or(true);
-    let overflow_punct = p.overflow_punct_value().unwrap_or(true);
-    let top_line_punct = p.top_line_punct_value().unwrap_or(false);
-    let auto_space_de = p.auto_space_de_value().unwrap_or(true);
-    let auto_space_dn = p.auto_space_dn_value().unwrap_or(true);
-    let outline_level = p.outline_level().map(|lvl| lvl as u8);
-    let right_to_left = p.right_to_left_value().unwrap_or(false);
-
-    let para_text = p.text();
-    let para_default_font = DocFontSettings {
-        east_asia_font: mark
-            .font_name()
-            .map(str::to_string)
-            .unwrap_or_else(|| "SimSun".to_string()),
-        ascii_font: mark
-            .font_name()
-            .map(str::to_string)
-            .unwrap_or_else(|| "Calibri".to_string()),
-        bold: mark.bold_value().unwrap_or(default_bold),
-        italic: mark.italic_value().unwrap_or(false),
-        font_size_tenth_pt: mark
-            .size()
-            .map(|pt| (pt * 10.0).round() as u16)
-            .unwrap_or(default_size),
-        text_color: mark.color().and_then(ColorRgb::from_hex),
-        underline_kind: if mark.underline_value().unwrap_or(false) {
-            DocUnderlineKind::Single
-        } else {
-            DocUnderlineKind::None
-        },
+    // 按 ECMA-376 优先级叠层解析默认字体：内置兜底 -> styles.xml/docDefaults -> 段落 mark 直接属性
+    let style_rpr = doc.resolve_run_properties(p.style_id(), None);
+    let hardcoded_fallback = DocFontSettings {
+        east_asia_font: "SimSun".to_string(),
+        ascii_font: "Calibri".to_string(),
+        bold: default_bold,
+        italic: false,
+        font_size_tenth_pt: default_size,
+        text_color: None,
+        underline_kind: DocUnderlineKind::None,
         highlight_color: DocHighlightColor::None,
-        strikethrough: mark.strike_value().unwrap_or(false),
+        strikethrough: false,
         double_strikethrough: false,
         superscript: false,
         subscript: false,
@@ -2318,8 +2344,36 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         kerning_min_pt: 1.0,
         snap_to_grid,
     };
+    let mut para_default_font = extract_effective_rpr_font(&style_rpr, &hardcoded_fallback);
+    if let Some(f) = mark.font_name() {
+        para_default_font.east_asia_font = f.to_string();
+        para_default_font.ascii_font = f.to_string();
+    }
+    if let Some(pt) = mark.size() {
+        para_default_font.font_size_tenth_pt = (pt * 10.0).round() as u16;
+    }
+    if let Some(b) = mark.bold_value() {
+        para_default_font.bold = b;
+    }
+    if let Some(i) = mark.italic_value() {
+        para_default_font.italic = i;
+    }
+    if let Some(c) = mark.color().and_then(ColorRgb::from_hex) {
+        para_default_font.text_color = Some(c);
+    }
+    if let Some(u) = mark.underline_value() {
+        para_default_font.underline_kind = if u {
+            DocUnderlineKind::Single
+        } else {
+            DocUnderlineKind::None
+        };
+    }
+    if let Some(s) = mark.strike_value() {
+        para_default_font.strikethrough = s;
+    }
 
-    // 提取段落内所有 Run 快照；仅当各 Run 拼接后与段落完整文本字节完全一致时按多 Run 渲染，否则回退为单 Run 保底安全
+    // 按完整 OOXML 继承链逐 Run 提取富文本样式
+    let para_text = p.text();
     let mut raw_runs = Vec::new();
     let mut assembled = String::with_capacity(para_text.len());
     let mut cursor_b = 0usize;
@@ -2328,7 +2382,8 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         if rt.is_empty() {
             continue;
         }
-        let rf = extract_run_font_settings(&r, &para_default_font);
+        let eff_rpr = doc.effective_run_properties(p, &r);
+        let rf = extract_effective_rpr_font(&eff_rpr, &para_default_font);
         let next_b = cursor_b + rt.len();
         assembled.push_str(&rt);
         raw_runs.push(TextRunView {
@@ -2340,6 +2395,136 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         cursor_b = next_b;
     }
 
+    let lead_font = raw_runs
+        .first()
+        .map(|r| r.font.clone())
+        .unwrap_or_else(|| para_default_font.clone());
+
+    let font_family = lead_font.east_asia_font.clone();
+    let ascii_font_family = lead_font.ascii_font.clone();
+    let font_size_tenth_pt = lead_font.font_size_tenth_pt;
+    let bold = lead_font.bold;
+    let italic = lead_font.italic;
+    let underline_kind = lead_font.underline_kind;
+    let underline = underline_kind != DocUnderlineKind::None;
+    let text_color = lead_font.text_color;
+    let highlight_color = lead_font.highlight_color;
+    let strikethrough = lead_font.strikethrough;
+    let double_strikethrough = lead_font.double_strikethrough;
+    let superscript = lead_font.superscript;
+    let subscript = lead_font.subscript;
+    let small_caps = lead_font.small_caps;
+    let all_caps = lead_font.all_caps;
+    let hidden = lead_font.hidden;
+    let char_scale_pct = lead_font.width_scale_pct;
+    let char_spacing_pt = lead_font.char_spacing_pt;
+    let char_position_pt = lead_font.char_position_pt;
+    let char_kerning_pt = lead_font.kerning_enabled.then_some(lead_font.kerning_min_pt);
+
+    let eff_font_pt = (font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
+    let pitch_for_lines = grid_pitch_pt.unwrap_or(eff_font_pt * 1.24);
+
+    // 行距：严格区分 auto 倍距、exact 固定值与 atLeast 最小值（均走 styles.xml 继承链）
+    let (line_spacing_exact_pt, line_spacing_at_least, line_spacing_multiple) =
+        if let Some(tw) = eff_ppr.line_spacing {
+            match eff_ppr.line_rule.as_deref() {
+                Some("exact") => (Some(tw.0 as f32 / 20.0), false, 1.0),
+                Some("atLeast") => (Some(tw.0 as f32 / 20.0), true, 1.0),
+                _ => (None, false, (tw.0 as f32 / 240.0).clamp(0.5, 6.0)),
+            }
+        } else {
+            (None, false, 1.0)
+        };
+
+    // 缩进与段间距：按 ECMA-376 优先使用字符/行网格单位（firstLineChars / hangingChars / beforeLines / afterLines）按当前实际字号换算，
+    // 除非直接 twips 被显式清零（0）
+    let grid_u = eff_ppr.grid_units.as_deref();
+    let indent_left_pt = if let Some(ch) = grid_u.and_then(|g| g.left_chars)
+        && ch > 0
+        && eff_ppr.ind_left != Some(rdocx::Twips(0))
+    {
+        (ch as f32 / 100.0) * eff_font_pt
+    } else {
+        eff_ppr
+            .ind_left
+            .or(eff_ppr.ind_start)
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+    let indent_right_pt = if let Some(ch) = grid_u.and_then(|g| g.right_chars)
+        && ch > 0
+        && eff_ppr.ind_right != Some(rdocx::Twips(0))
+    {
+        (ch as f32 / 100.0) * eff_font_pt
+    } else {
+        eff_ppr
+            .ind_right
+            .or(eff_ppr.ind_end)
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+    let first_line_indent_pt = if eff_ppr.ind_first_line == Some(rdocx::Twips(0)) {
+        0.0
+    } else if let Some(ch) = grid_u.and_then(|g| g.first_line_chars)
+        && ch > 0
+    {
+        (ch as f32 / 100.0) * eff_font_pt
+    } else {
+        eff_ppr
+            .ind_first_line
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+    let hanging_indent_pt = if eff_ppr.ind_hanging == Some(rdocx::Twips(0)) {
+        0.0
+    } else if let Some(ch) = grid_u.and_then(|g| g.hanging_chars)
+        && ch > 0
+    {
+        (ch as f32 / 100.0) * eff_font_pt
+    } else {
+        eff_ppr
+            .ind_hanging
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+
+    let adjust_right_indent = eff_ppr.adjust_right_ind.unwrap_or(true);
+    let space_before_pt = if let Some(lines) = grid_u.and_then(|g| g.before_lines)
+        && lines > 0
+        && eff_ppr.space_before != Some(rdocx::Twips(0))
+    {
+        (lines as f32 / 100.0) * pitch_for_lines
+    } else {
+        eff_ppr
+            .space_before
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+    let space_after_pt = if let Some(lines) = grid_u.and_then(|g| g.after_lines)
+        && lines > 0
+        && eff_ppr.space_after != Some(rdocx::Twips(0))
+    {
+        (lines as f32 / 100.0) * pitch_for_lines
+    } else {
+        eff_ppr
+            .space_after
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0)
+    };
+
+    let widow_control = eff_ppr.widow_control.unwrap_or(false);
+    let keep_with_next = eff_ppr.keep_next.unwrap_or(false);
+    let keep_together = eff_ppr.keep_lines.unwrap_or(false);
+    let page_break_before = eff_ppr.page_break_before.unwrap_or(false);
+    let kinsoku = eff_ppr.kinsoku.unwrap_or(true);
+    let allow_latin_mid_word_wrap = !eff_ppr.word_wrap.unwrap_or(true);
+    let overflow_punct = eff_ppr.overflow_punct.unwrap_or(true);
+    let top_line_punct = eff_ppr.top_line_punct.unwrap_or(false);
+    let auto_space_de = eff_ppr.auto_space_de.unwrap_or(true);
+    let auto_space_dn = eff_ppr.auto_space_dn.unwrap_or(true);
+    let outline_level = eff_ppr.outline_lvl.map(|lvl| lvl as u8);
+    let right_to_left = eff_ppr.bidi.unwrap_or(false);
+
     let runs = if !raw_runs.is_empty() && assembled == para_text {
         raw_runs
     } else if !para_text.is_empty() {
@@ -2347,29 +2532,7 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
             byte_start: 0,
             byte_end: para_text.len(),
             text: para_text.clone(),
-            font: DocFontSettings {
-                east_asia_font: font_family.clone(),
-                ascii_font: ascii_font_family.clone(),
-                bold,
-                italic,
-                font_size_tenth_pt,
-                text_color,
-                underline_kind,
-                highlight_color,
-                strikethrough,
-                double_strikethrough,
-                superscript,
-                subscript,
-                small_caps,
-                all_caps,
-                hidden,
-                width_scale_pct: char_scale_pct,
-                char_spacing_pt,
-                char_position_pt,
-                kerning_enabled: char_kerning_pt.is_some(),
-                kerning_min_pt: char_kerning_pt.unwrap_or(1.0),
-                snap_to_grid,
-            },
+            font: lead_font,
         }]
     } else {
         Vec::new()
@@ -2406,6 +2569,7 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         char_kerning_pt,
         line_spacing_multiple,
         line_spacing_exact_pt,
+        line_spacing_at_least,
         indent_left_pt,
         indent_right_pt,
         first_line_indent_pt,
@@ -2447,11 +2611,17 @@ fn build_table_view(table_index: usize, body_slot: usize, t: &TableRef<'_>) -> T
     }
 }
 
-/// 判断字符是否属于中日韩表意文字区间。
+/// 判断字符是否属于中日韩表意文字或全角中文标点（与 WPS / Word 中文「字数」统计口径一致）。
 #[inline]
-fn is_cjk(ch: char) -> bool {
+fn is_cjk_or_fullwidth_punct(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
-    )
+        0x3000..=0x303F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF01..=0xFF65
+            | 0x20000..=0x2A6DF
+    ) || matches!(ch, '‘' | '’' | '“' | '”' | '—' | '…' | '·')
 }

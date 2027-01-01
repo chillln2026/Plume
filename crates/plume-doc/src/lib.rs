@@ -7,13 +7,14 @@ pub mod model;
 pub use document::WordDocument;
 pub use layout::{
     A4_HEIGHT_PX, A4_WIDTH_PX, CursorLocation, DocPage, LazyPageLayout, PageBlock, WrappedLine,
-    is_kinsoku_no_end, is_kinsoku_no_start, locate_paragraph_cursor, paginate_lazy,
-    paragraph_metrics_px, wrap_cjk_mixed_lines,
+    compute_word_line_height_px, is_kinsoku_no_end, is_kinsoku_no_start, locate_paragraph_cursor,
+    paginate_lazy, paginate_lazy_with_setup, paragraph_metrics_px, paragraph_metrics_px_with_grid,
+    wrap_cjk_mixed_lines,
 };
 pub use model::{
     BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocLineSpacingKind,
     DocParagraphSettings, DocRange, DocSpecialIndent, DocStats, DocUnderlineKind, FindMatch,
-    PageMargins, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableView,
+    PageMargins, PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableView,
     TextAlignKind, TextRunView, WordState,
 };
 
@@ -398,5 +399,102 @@ mod tests {
         doc.undo().unwrap();
         assert_eq!(doc.paragraphs_view()[0].runs.len(), 1);
         assert!(!doc.paragraphs_view()[0].runs[0].font.bold);
+    }
+
+    #[test]
+    fn wps_docx_page_margins_doc_grid_char_indent_and_word_count_parity() {
+        use rdocx::{Alignment, CT_DocGrid, CT_PPr, ST_DocGrid, StyleBuilder, Twips};
+
+        // 1. 构造符合中文 Word / WPS 默认规范的 .docx（A4 + 常规页边距 2.54cm/3.18cm + docGrid 15.6pt + 正文两端对齐 + 四号 14pt + 2字符首行缩进）
+        let mut raw = rdocx::Document::new();
+        raw.set_page_size(rdocx::Length::twips(11906), rdocx::Length::twips(16838));
+        raw.set_margins(
+            rdocx::Length::twips(1440),
+            rdocx::Length::twips(1800),
+            rdocx::Length::twips(1440),
+            rdocx::Length::twips(1800),
+        );
+        // 写入中文 A4 默认文档网格（w:docGrid w:type="lines" w:linePitch="312" => 15.6pt）
+        let mut grid = CT_DocGrid::default();
+        grid.grid_type = Some(ST_DocGrid::Lines);
+        grid.line_pitch = Some(Twips(312));
+        raw.section_properties_mut().doc_grid = Some(Box::new(grid));
+        // 在 styles.xml 的 Normal 样式中配置默认两端对齐、2 字符首行缩进与宋体四号（模拟外部 Word/WPS 样式继承）
+        let mut normal_ppr = CT_PPr {
+            grid_units: Some(Default::default()),
+            ..Default::default()
+        };
+        if let Some(gu) = normal_ppr.grid_units.as_mut() {
+            gu.first_line_chars = Some(200); // 2 字符首行缩进 => 2 * 14pt = 28pt
+        }
+        raw.set_style(
+            StyleBuilder::paragraph("Normal", "Normal")
+                .paragraph_properties(normal_ppr)
+                .alignment(Alignment::Justify)
+                .font("SimSun")
+                .size(14.0),
+        )
+        .unwrap();
+
+        let sample_paras = [
+            "青瓦白墙映照着晨雾中的石桥流水，两岸垂柳轻拂水面，泛起层层细密涟漪；远山如黛，近水含烟，游人缓步穿行其间，听檐角铜铃清脆作响，只觉岁月静好、万籁澄明，仿佛一卷缓缓铺展的水墨长图。",
+            "案头一盏清茶尚有余温，翻开泛黄的线装笔记，字里行间皆是昔日游历山川湖海时的随笔与感怀。时光虽如白驹过隙，文字却能替人们留住转瞬即逝的微光，令每一段走过的路都在回忆里熠熠生辉。",
+            "午后微风穿过庭院廊檐，吹动竹帘发出清脆声响，阳光在青石板上勾勒出斑驳陆离的光影。人们常在喧嚣忙碌中追寻远方，却往往忽略了身旁最平常的安宁，殊不知静气正生于一呼一吸的日常之间。",
+            "黄昏时分，晚霞将天际染成温暖的琥珀色，归巢的飞鸟掠过城楼飞檐。街巷深处飘来阵阵饭菜香气，灯火逐一点亮，勾勒出人间烟火最动人的轮廓，也抚平了整日奔波积攒下的疲惫与浮躁。",
+            "夜幕低垂，星河渐渐浮现在澄澈夜空之上，远方钟声悠扬绵长。独坐窗前静听风声，思绪得以从纷繁事务中抽离，在片刻沉静里重拾笃定与从容，心境亦随之开阔清明起来。",
+            "四季更迭自有章法，春华秋实、夏雨冬雪皆有其独特的韵致。学会欣赏每一段旅程中的细微风景，不因顺境而骄纵，亦不因逆旅而沮丧，心境便能如山谷清泉一般明澈宽广。",
+            "新岁将至，愿笔下常有清风朗月，案头常伴良书益友，在平淡如水的日常里沉淀出温和而坚定的力量，步履不停地走向更加丰盈的明天。",
+        ];
+
+        for text in sample_paras {
+            raw.add_paragraph(text);
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("plume_wps_parity_{}.docx", std::process::id()));
+        raw.save(&tmp).unwrap();
+
+        // 2. 通过 Plume 重新加载并校验全部 WPS 排版等价指标
+        let loaded = WordDocument::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let setup = loaded.effective_page_setup();
+        assert!((setup.width_px - 793.73).abs() < 1.0);
+        assert!((setup.height_px - 1122.53).abs() < 1.0);
+        assert!((setup.margins.top_px - 96.0).abs() < 0.5, "上边距应为 2.54cm = 96px");
+        assert!((setup.margins.left_px - 120.0).abs() < 0.5, "左边距应为 3.18cm = 120px");
+        assert!(
+            (setup.doc_grid_line_pitch_pt.unwrap_or(0.0) - 15.6).abs() < 0.1,
+            "应准确解析 w:docGrid linePitch=15.6pt"
+        );
+
+        let views = loaded.paragraphs_view();
+        assert_eq!(views.len(), sample_paras.len());
+        let p0 = &views[0];
+        assert_eq!(p0.alignment, TextAlignKind::Justify, "应继承 Normal 样式的两端对齐");
+        assert_eq!(p0.font_size_tenth_pt, 140, "应继承 Normal 样式的四号 14pt 字号");
+        assert!(
+            (p0.first_line_indent_pt - 28.0).abs() < 0.2,
+            "w:firstLineChars=200 在 14pt 字号下应精确折算为 28pt，实际 {}",
+            p0.first_line_indent_pt
+        );
+
+        // 14pt 四号在 15.6pt 文档网格下应贴齐至 2 × 15.6pt = 31.2pt = 41.6px
+        let lh = compute_word_line_height_px(14.0, 1.0, None, false, true, setup.doc_grid_line_pitch_pt);
+        assert!((lh - 41.6).abs() < 0.2, "14pt 网格贴齐行高应为 41.6px，实际 {lh}");
+
+        // 7 段四号网格排版应与 WPS 一致自然溢出到第 2 页
+        let layout = loaded.layout_pages();
+        assert_eq!(
+            layout.pages.len(),
+            2,
+            "7 段四号文档网格排版应自然分页为 2 页，实际 {} 页",
+            layout.pages.len()
+        );
+
+        // WPS 字数统计应同时计入中文汉字与全角中文标点
+        let stats = loaded.stats();
+        let expected_chars: usize = sample_paras.iter().map(|s| s.chars().count()).sum();
+        assert_eq!(stats.word_count, expected_chars);
     }
 }

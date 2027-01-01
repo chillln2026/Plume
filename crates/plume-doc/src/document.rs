@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use plume_core::{ColorRgb, Command, PlumeError, PlumeResult, UndoStack};
 
-use crate::layout::{CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy};
+use crate::layout::{
+    CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy_with_setup,
+};
 use crate::model::{
     BodyBlockView, DocCursor, DocFontSettings, DocRange, DocStats, FindMatch, PageMargins,
-    ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TextAlignKind, WordState,
+    PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TextAlignKind,
+    WordState,
 };
 
 /// 单段文本修改命令（同时保存变更前后的 Run 列表，确保撤销/重做不丢失局部字符样式）。
@@ -226,8 +229,14 @@ pub struct WordDocument {
     pub zoom: f32,
     /// 是否显示顶部水平标尺。
     pub show_ruler: bool,
-    /// 页面页边距配置（常规 / 窄 / 宽）。
+    /// 页面页边距配置（默认从 `.docx` 的 `<w:sectPr><w:pgMar>` 读取，支持常规 / 窄 / 宽切换并写回）。
     pub page_margins: PageMargins,
+    /// 页面逻辑宽度（96 DPI，从 `<w:pgSz>` 读取，默认 A4 `794px`）。
+    pub page_width_px: f32,
+    /// 页面逻辑高度（96 DPI，从 `<w:pgSz>` 读取，默认 A4 `1123px`）。
+    pub page_height_px: f32,
+    /// 中文文档网格行跨度（磅，从 `<w:docGrid w:linePitch>` 读取）。
+    pub doc_grid_line_pitch_pt: Option<f32>,
     /// 懒分页当前已展开排版的页数上限（首屏优先排版前 4 页，滚动按需增量扩展）。
     pub rendered_page_limit: usize,
     /// 非撤销栈格式/表格结构变更脏标记（确保仅修改格式或插表后退出同样触发未保存提示）。
@@ -262,6 +271,7 @@ impl WordDocument {
     }
 
     fn from_state(state: WordState, title: String, file_path: Option<PathBuf>) -> Self {
+        let setup = state.page_setup();
         Self {
             state,
             undo_stack: UndoStack::new(500),
@@ -271,9 +281,29 @@ impl WordDocument {
             title,
             zoom: 1.0,
             show_ruler: true,
-            page_margins: PageMargins::NORMAL,
+            page_margins: setup.margins,
+            page_width_px: setup.width_px,
+            page_height_px: setup.height_px,
+            doc_grid_line_pitch_pt: setup.doc_grid_line_pitch_pt,
             rendered_page_limit: 4,
             format_dirty: false,
+        }
+    }
+
+    /// 切换页面页边距预设并同步写回 `.docx` 底层 `<w:sectPr><w:pgMar>`。
+    pub fn set_page_margins(&mut self, margins: PageMargins) {
+        self.page_margins = margins;
+        self.state.set_page_margins(margins);
+        self.format_dirty = true;
+    }
+
+    /// 返回当前生效的完整页面配置（纸张尺寸、页边距与文档网格）。
+    pub fn effective_page_setup(&self) -> PageSetup {
+        PageSetup {
+            width_px: self.page_width_px,
+            height_px: self.page_height_px,
+            margins: self.page_margins,
+            doc_grid_line_pitch_pt: self.doc_grid_line_pitch_pt,
         }
     }
 
@@ -921,10 +951,10 @@ impl WordDocument {
 
     // ==================== 懒分页与状态查询 ====================
 
-    /// 按需懒分页计算（默认渲染至 `rendered_page_limit` 页，保障首屏极速响应）。
+    /// 按需懒分页计算（默认渲染至 `rendered_page_limit` 页，严格采用文档真实纸张、页边距与文档网格）。
     pub fn layout_pages(&self) -> LazyPageLayout {
         let blocks = self.state.body_blocks_view();
-        paginate_lazy(&blocks, self.page_margins, self.rendered_page_limit)
+        paginate_lazy_with_setup(&blocks, self.effective_page_setup(), self.rendered_page_limit)
     }
 
     /// 向后按需扩展懒分页窗口（每次增量排版 4 页）。

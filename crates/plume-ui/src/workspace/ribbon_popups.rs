@@ -670,7 +670,7 @@ impl PlumeWorkspace {
 
         let panel_w = match popup.kind {
             RibbonPopupKind::FontFamily => 248.0,
-            RibbonPopupKind::FontSize => 118.0,
+            RibbonPopupKind::FontSize => 128.0,
             RibbonPopupKind::FillColor | RibbonPopupKind::TextColor => 240.0,
         };
         let left = popup.anchor_x.clamp(8.0, (vp_w - panel_w - 8.0).max(8.0));
@@ -973,7 +973,7 @@ impl PlumeWorkspace {
                     .h(px(25.0))
                     .flex_shrink_0()
                     .pl(px(10.0))
-                    .pr(px(12.0))
+                    .pr(px(16.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1146,7 +1146,7 @@ impl PlumeWorkspace {
         let reset_label = if is_fill {
             "无填充颜色"
         } else {
-            "自动颜色（默认黑）"
+            "自动颜色"
         };
         let reset_swatch = if is_fill {
             div()
@@ -1155,22 +1155,26 @@ impl PlumeWorkspace {
                 .rounded(px(2.0))
                 .bg(theme.surface_white)
                 .border_1()
-                .border_color(rgb(0x94A3B8))
+                .border_color(theme.border_subtle)
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xDC2626))
+                .text_color(if theme.appearance.is_dark() {
+                    rgb(0xF87171)
+                } else {
+                    rgb(0xDC2626)
+                })
                 .child("/")
         } else {
             div()
                 .w(px(16.0))
                 .h(px(16.0))
                 .rounded(px(2.0))
-                .bg(rgb(0x1F2329))
+                .bg(theme.text_primary)
                 .border_1()
-                .border_color(rgb(0x94A3B8))
+                .border_color(theme.border_subtle)
         };
 
         // 主题颜色 10 列 × 6 行（首行基色与下方 5 行渐变色微隔 4px，与 WPS 完全一致）
@@ -1338,14 +1342,25 @@ impl PlumeWorkspace {
                                     .items_center()
                                     .child(self.custom_color_input.clone()),
                             )
-                            .child(
+                            .child({
+                                let is_doc = matches!(self.current_tab(), Some(DocumentTab::Doc(_)));
+                                let btn_bg = if theme.appearance.is_dark() {
+                                    if is_doc { rgb(0x2B6CB0) } else { rgb(0x238652) }
+                                } else {
+                                    theme.accent
+                                };
+                                let btn_hover = if theme.appearance.is_dark() {
+                                    if is_doc { rgb(0x3681CE) } else { rgb(0x2BA062) }
+                                } else {
+                                    theme.accent_hover
+                                };
                                 div()
                                     .id("cp-hex-apply")
                                     .flex_shrink_0()
                                     .h(px(24.0))
                                     .px(px(10.0))
                                     .rounded(px(4.0))
-                                    .bg(theme.accent)
+                                    .bg(btn_bg)
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -1353,7 +1368,7 @@ impl PlumeWorkspace {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
-                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .hover(move |s| s.bg(btn_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
@@ -1364,8 +1379,8 @@ impl PlumeWorkspace {
                                             this.apply_custom_hex_color(&raw, w, cx);
                                         }),
                                     )
-                                    .child("确定"),
-                            ),
+                                    .child("确定")
+                            }),
                     ),
             );
         }

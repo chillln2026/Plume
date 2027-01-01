@@ -272,6 +272,14 @@ pub struct SheetPaintPayload {
     pub fill_preview: Option<CellRange>,
     /// 拖拽表头调整列宽/行高时的实时虚线辅助线。
     pub resize_guide: Option<ResizeGuide>,
+    /// Excel 查找面板打开时的命中单元格坐标列表（用于画布高亮标注）。
+    pub find_matches: Vec<(u32, u32)>,
+    /// 当前聚焦的查找命中单元格坐标。
+    pub active_find_match: Option<(u32, u32)>,
+    /// 正在通过批注编辑器浮层编辑的单元格坐标（避免静态批注便签与编辑浮层重叠）。
+    pub suppress_comment_cell: Option<(u32, u32)>,
+    /// 当前工作表有效数据边界 `(max_row, max_col)`（用于分页预览边界框绘制）。
+    pub used_bounds: (u32, u32),
     /// 滚动区水平子像素偏移。
     pub sub_scroll_x: f32,
     /// 滚动区垂直子像素偏移。
@@ -482,6 +490,10 @@ impl SheetPaintPayload {
             formula_refs,
             fill_preview,
             resize_guide,
+            find_matches: Vec::new(),
+            active_find_match: None,
+            suppress_comment_cell: None,
+            used_bounds: doc.state.used_bounds(sheet_idx),
             sub_scroll_x,
             sub_scroll_y,
         }
@@ -690,6 +702,17 @@ fn paint_spreadsheet(
         ),
     );
 
+    // 预计算分页预览外框矩形（供各象限在文字底层绘制「第 1 页」轻水印，避免遮挡单元格数值）
+    let page_watermark_rect = if p.view_mode == SheetViewMode::PageBreakPreview {
+        let outer_area = p.print_area.unwrap_or_else(|| {
+            let (ur, uc) = p.used_bounds;
+            CellRange::new(CellCoord::new(0, 0), CellCoord::new(ur, uc))
+        });
+        range_local_rect(&snap.col_spans, &snap.row_spans, outer_area)
+    } else {
+        None
+    };
+
     // 按从下到上顺序绘制 4 个象限（右下滚动区 -> 左下冻结列 -> 右上冻结行 -> 左上冻结角）
     paint_quadrant(
         quad_br,
@@ -699,6 +722,7 @@ fn paint_spreadsheet(
         oy,
         scale,
         one_px,
+        page_watermark_rect,
         p,
         window,
         cx,
@@ -712,6 +736,7 @@ fn paint_spreadsheet(
             oy,
             scale,
             one_px,
+            page_watermark_rect,
             p,
             window,
             cx,
@@ -726,6 +751,7 @@ fn paint_spreadsheet(
             oy,
             scale,
             one_px,
+            page_watermark_rect,
             p,
             window,
             cx,
@@ -740,6 +766,7 @@ fn paint_spreadsheet(
             oy,
             scale,
             one_px,
+            page_watermark_rect,
             p,
             window,
             cx,
@@ -786,9 +813,22 @@ fn paint_spreadsheet(
             }
         }
 
-        // 分页预览模式：绘制蓝色打印分页虚线与自定义打印区域框
+        // 分页预览模式：绘制蓝色打印分页虚线与数据区蓝色打印外框（「第 1 页」水印已在象限文字底层绘制）
         if p.view_mode == SheetViewMode::PageBreakPreview {
             let page_blue = rgb(0x2563EB);
+            if let Some((ax, ay, aw, ah)) = page_watermark_rect {
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(snap_px(ox + ax, scale), snap_px(oy + ay, scale)),
+                        size(px(aw), px(ah)),
+                    ),
+                    px(0.0),
+                    gpui::transparent_black(),
+                    px(2.0),
+                    page_blue,
+                    BorderStyle::Solid,
+                ));
+            }
             // 每 45 行与每 9 列自动标注自然 A4 分页虚线，以及用户手动分页符
             for &(r, ry0, _) in &snap.row_spans {
                 if (r > 0 && r % 45 == 0) || p.page_break_rows.contains(&r) {
@@ -820,25 +860,37 @@ fn paint_spreadsheet(
                     ));
                 }
             }
-            if let Some(area) = p.print_area
-                && let Some((ax, ay, aw, ah)) =
-                    range_local_rect(&snap.col_spans, &snap.row_spans, area)
-            {
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(snap_px(ox + ax, scale), snap_px(oy + ay, scale)),
-                        size(px(aw), px(ah)),
-                    ),
-                    px(0.0),
-                    gpui::transparent_black(),
-                    px(2.0),
-                    page_blue,
-                    BorderStyle::Solid,
-                ));
+        }
+
+        // Excel 查找命中单元格琥珀描边（琥珀底色已在象限文字底层绘制，且自动展开覆盖合并单元格整框）
+        if !p.find_matches.is_empty() {
+            for &(mr, mc) in &p.find_matches {
+                let target_range = p
+                    .merged_regions
+                    .iter()
+                    .find(|m| m.contains(mr, mc))
+                    .map(|m| m.to_range())
+                    .unwrap_or_else(|| CellRange::single(CellCoord::new(mr, mc)));
+                if let Some((fx, fy, fw, fh)) =
+                    range_local_rect(&snap.col_spans, &snap.row_spans, target_range)
+                {
+                    let is_focus = p.active_find_match == Some((mr, mc));
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(snap_px(ox + fx, scale), snap_px(oy + fy, scale)),
+                            size(px(fw), px(fh)),
+                        ),
+                        px(1.0),
+                        gpui::transparent_black(),
+                        if is_focus { px(2.0) } else { px(1.2) },
+                        if is_focus { rgb(0xD97706) } else { rgb(0xF59E0B) },
+                        BorderStyle::Solid,
+                    ));
+                }
             }
         }
 
-        // 单元格批注右上角红色小标记 + 可选展开批注便签
+        // 单元格批注右上角红色小标记 + 可选展开批注便签（正在编辑该格批注时抑制静态便签防重叠）
         for (&(cr, cc), comment_text) in &p.comments {
             if let Some(&(_, ry0, _)) = snap.row_spans.iter().find(|(r, _, _)| *r == cr)
                 && let Some(&(_, _, cx1)) = snap.col_spans.iter().find(|(c, _, _)| *c == cc)
@@ -851,7 +903,8 @@ fn paint_spreadsheet(
                     ),
                     rgb(0xDC2626),
                 ));
-                if p.show_comments || (cr == p.active_cell.row && cc == p.active_cell.col) {
+                let suppressed = p.suppress_comment_cell == Some((cr, cc));
+                if !suppressed && (p.show_comments || (cr == p.active_cell.row && cc == p.active_cell.col)) {
                     let preview: SharedString = format!("批注: {comment_text}").into();
                     let (note_bg, note_border, note_fg) = if p.theme.appearance.is_dark() {
                         (rgb(0x2F291D), rgb(0xB45309), rgb(0xFDE68A))
@@ -1162,6 +1215,7 @@ fn paint_quadrant(
     oy: f32,
     scale: f32,
     one_px: Pixels,
+    page_watermark_rect: Option<(f32, f32, f32, f32)>,
     p: &SheetPaintPayload,
     window: &mut Window,
     cx: &mut App,
@@ -1171,11 +1225,21 @@ fn paint_quadrant(
     }
     let paper_bg = p.theme.paper_bg;
     let grid_line_color = p.theme.grid_line;
+    let find_match_bg = if p.theme.appearance.is_dark() {
+        rgba(0xF59E0B36)
+    } else {
+        rgba(0xFEF3C7FF)
+    };
+    let find_focus_bg = if p.theme.appearance.is_dark() {
+        rgba(0xF59E0B5C)
+    } else {
+        rgba(0xFDE68AFF)
+    };
     window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
         // 清除象限底色（确保冻结象限不透出下方滚动内容，同时支持护眼模式与夜间模式）
         window.paint_quad(fill(clip_bounds, paper_bg));
 
-        // 1. 普通单元格背景与条件格式数据条
+        // 1. 普通单元格背景、条件格式数据条与查找命中底色（位于文字下方，保证文字绝对锐利）
         for &(r, y0, y1) in row_spans {
             for &(c, x0, x1) in col_spans {
                 if p.merged_regions.iter().any(|m| m.contains(r, c)) {
@@ -1192,6 +1256,16 @@ fn paint_quadrant(
                         p.theme,
                         window,
                     );
+                }
+                if !p.find_matches.is_empty() && p.find_matches.contains(&(r, c)) {
+                    let is_focus = p.active_find_match == Some((r, c));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(snap_px(ox + x0, scale), snap_px(oy + y0, scale)),
+                            size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))),
+                        ),
+                        if is_focus { find_focus_bg } else { find_match_bg },
+                    ));
                 }
             }
         }
@@ -1212,6 +1286,37 @@ fn paint_quadrant(
                     grid_line_color,
                 ));
             }
+        }
+
+        // 2.5 分页预览模式「第 1 页」轻水印（位于网格线之上、单元格文字之下，完全还原 Excel 观感）
+        if let Some((ax, ay, aw, ah)) = page_watermark_rect {
+            let wm: SharedString = "第 1 页".into();
+            let wm_color = if p.theme.appearance.is_dark() {
+                rgba(0x60A5FA30)
+            } else {
+                rgba(0x2563EB22)
+            };
+            let mut wm_font = font("Microsoft YaHei");
+            wm_font.weight = FontWeight::BOLD;
+            let wm_run = TextRun {
+                len: wm.len(),
+                font: wm_font,
+                color: wm_color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped_wm = window.text_system().shape_line(wm, px(28.0), &[wm_run], None);
+            let wx = ox + ax + (aw - f32::from(shaped_wm.width)) * 0.5;
+            let wy = oy + ay + (ah - 32.0) * 0.5;
+            let _ = shaped_wm.paint(
+                point(px(wx.max(ox + ax + 8.0)), px(wy.max(oy + ay + 4.0))),
+                px(32.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
 
         // 3. 普通单元格文字（遵循 Excel/WPS 规则：右侧相邻为空时允许左对齐文本自然溢出，右侧非空时严格裁剪在格内）
@@ -1284,6 +1389,15 @@ fn paint_quadrant(
                         p.theme,
                         window,
                     );
+                    if !p.find_matches.is_empty()
+                        && p.find_matches.contains(&(m.start_row, m.start_col))
+                    {
+                        let is_focus = p.active_find_match == Some((m.start_row, m.start_col));
+                        window.paint_quad(fill(
+                            rect,
+                            if is_focus { find_focus_bg } else { find_match_bg },
+                        ));
+                    }
                     paint_cell_text(
                         cell,
                         ox + mx,

@@ -5,17 +5,19 @@ use gpui::{
     px,
 };
 use plume_core::{CHINESE_FONT_SIZES, ColorRgb, HorizontalAlign, WalRecord};
-use plume_doc::BodyBlockView;
+use plume_doc::{BodyBlockView, ParagraphStyleKind};
 
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::native_dialog::current_process_memory_mb;
 use crate::theme::OfficeTheme;
 
+use super::ribbon_popups::render_popup_scrollbar_indicator;
 use super::{DocumentTab, PlumeWorkspace, TaskPaneKind};
 
 impl PlumeWorkspace {
     pub(super) fn render_right_dock(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rail = div()
+            .flex_shrink_0()
             .w(px(32.0))
             .h_full()
             .bg(theme.header_bg)
@@ -32,7 +34,8 @@ impl PlumeWorkspace {
             rail = rail.child(
                 div()
                     .id(("rail-btn", kind as usize))
-                    .w(px(26.0))
+                    .relative()
+                    .w(px(28.0))
                     .h(px(38.0))
                     .rounded(px(4.0))
                     .flex()
@@ -43,10 +46,18 @@ impl PlumeWorkspace {
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(theme.accent_tint)
-                            .border_l_2()
-                            .border_color(theme.accent)
                             .text_color(theme.accent)
                             .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(6.0))
+                                    .bottom(px(6.0))
+                                    .w(px(2.5))
+                                    .rounded_r(px(2.0))
+                                    .bg(theme.accent),
+                            )
                     })
                     .when(!active, |d| {
                         d.text_color(theme.text_secondary)
@@ -76,7 +87,7 @@ impl PlumeWorkspace {
             );
         }
 
-        let mut dock = div().h_full().flex().flex_row();
+        let mut dock = div().flex_shrink_0().h_full().flex().flex_row();
         if let Some(kind) = self.task_pane {
             dock = dock.child(self.render_task_pane_content(kind, theme, cx));
         }
@@ -192,31 +203,209 @@ impl PlumeWorkspace {
                         cx,
                     ))
                     .into_any_element(),
-                Some(DocumentTab::Doc(_)) => {
-                    let mut col = div()
+                Some(DocumentTab::Doc(d)) => {
+                    let cur_para = d.paragraphs_view().into_iter().nth(d.active_paragraph);
+                    let cur_style = cur_para
+                        .as_ref()
+                        .map(|p| p.style)
+                        .unwrap_or(ParagraphStyleKind::Normal);
+                    let cur_sz = cur_para
+                        .as_ref()
+                        .map(|p| p.font_size_tenth_pt)
+                        .unwrap_or(105);
+
+                    let style_presets: &[(ParagraphStyleKind, &str, &str, f32, bool)] = &[
+                        (ParagraphStyleKind::Normal, "正文", "宋体 · 五号 10.5pt", 12.0, false),
+                        (ParagraphStyleKind::Heading1, "标题 1", "加粗居中 · 小二 18pt", 14.0, true),
+                        (ParagraphStyleKind::Heading2, "标题 2", "主题色加粗 · 四号 14pt", 13.0, true),
+                        (ParagraphStyleKind::Heading3, "标题 3", "加粗 · 小四 12pt", 12.0, true),
+                    ];
+
+                    let mut preset_card = div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.ribbon_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child("段落标题样式"),
+                        );
+
+                    for &(kind, title, desc, preview_px, bold) in style_presets {
+                        let active = cur_style == kind;
+                        preset_card = preset_card.child(
+                            div()
+                                .id(("pane-doc-style", kind as usize))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if active {
+                                    theme.accent
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .bg(if active {
+                                    theme.accent_tint
+                                } else {
+                                    theme.surface_white
+                                })
+                                .hover(move |s| s.border_color(theme.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.apply_doc_format_to_selection(
+                                            move |st, p| st.set_paragraph_style(p, kind),
+                                            w,
+                                            cx,
+                                        );
+                                        this.status_hint = format!("已套用样式：{title}");
+                                    }),
+                                )
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(preview_px))
+                                        .when(bold, |el| el.font_weight(FontWeight::BOLD))
+                                        .text_color(if active || kind == ParagraphStyleKind::Heading2 {
+                                            theme.accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.text_muted)
+                                        .child(desc),
+                                ),
+                        );
+                    }
+
+                    let mut sz_grid = div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.ribbon_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child("中文标准字号"),
+                        );
+
+                    for pair in CHINESE_FONT_SIZES.chunks(2) {
+                        let mut row = div().w_full().flex().flex_row().gap(px(5.0));
+                        for &(label, sz) in pair {
+                            let active = cur_sz == sz;
+                            let pt_text = if sz % 10 == 0 {
+                                format!("{}pt", sz / 10)
+                            } else {
+                                format!("{:.1}pt", sz as f32 / 10.0)
+                            };
+                            row = row.child(
+                                div()
+                                    .id(("pane-doc-sz", sz as usize))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(28.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .bg(if active {
+                                        theme.accent_tint
+                                    } else {
+                                        theme.surface_white
+                                    })
+                                    .hover(move |s| s.border_color(theme.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                move |st, p| st.set_paragraph_font_size(p, sz),
+                                                w,
+                                                cx,
+                                            );
+                                            this.status_hint = format!("已应用字号：{label}");
+                                        }),
+                                    )
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(theme.text_muted)
+                                            .child(pt_text),
+                                    ),
+                            );
+                        }
+                        sz_grid = sz_grid.child(row);
+                    }
+
+                    let mut list_col = div()
                         .id("pane-doc-sizes-scroll")
                         .size_full()
                         .overflow_y_scroll()
+                        .track_scroll(&self.task_pane_scroll)
+                        .pr(px(6.0))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0));
-                    for &(label, sz) in CHINESE_FONT_SIZES {
-                        col = col.child(self.pane_action_card(
-                            ("pane-doc-sz", sz as usize),
-                            format!("字号：{label} ({:.1} pt)", sz as f32 / 10.0),
-                            "应用至当前活动段落",
-                            theme,
-                            move |this, _, cx| {
-                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
-                                    d.set_active_font_size(sz);
-                                    this.status_hint = format!("已应用字号：{label}");
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ));
+                        .gap(px(8.0))
+                        .child(preset_card)
+                        .child(sz_grid);
+                    let _ = &mut list_col;
+
+                    let mut wrap = div().relative().size_full().child(list_col);
+                    if let Some(sb) =
+                        render_popup_scrollbar_indicator(&self.task_pane_scroll, 460.0)
+                    {
+                        wrap = wrap.child(sb);
                     }
-                    col.into_any_element()
+                    wrap.into_any_element()
                 }
             },
 
@@ -228,40 +417,97 @@ impl PlumeWorkspace {
                     let fr = s.state.frozen_rows(s.active_sheet);
                     let fc = s.state.frozen_cols(s.active_sheet);
                     let merges = s.merged_regions().len();
+                    let kv_row = |label: &'static str, value: String| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_right()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(value),
+                            )
+                    };
+                    let section_card = |title: &'static str| {
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child(title),
+                            )
+                    };
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text_primary)
-                        .child(format!("活动单元格：{}", s.active_cell.to_a1()))
-                        .child(format!("选中区域：{}", s.selection.to_a1()))
-                        .child(format!(
-                            "内容/公式：{}",
-                            if raw.is_empty() { "（空）" } else { &raw }
-                        ))
-                        .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
-                        .child(format!("非空计数：{}", stats.count))
-                        .child(format!("数值计数：{}", stats.numeric_count))
-                        .child(format!("求和：{:.2}", stats.sum))
-                        .child(format!(
-                            "平均值：{}",
-                            stats
-                                .average
-                                .map(|a| format!("{a:.2}"))
-                                .unwrap_or_else(|| "-".to_string())
-                        ))
-                        .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
-                        .child(format!("冻结窗格：{fr} 行 × {fc} 列"))
-                        .child(format!("合并区域数：{merges}"))
-                        .child(format!(
-                            "格式刷状态：{}",
-                            if self.format_painter.is_some() {
-                                "已激活"
-                            } else {
-                                "未开启"
-                            }
-                        ))
+                        .gap(px(10.0))
+                        .child(
+                            section_card("当前选区")
+                                .child(kv_row("活动单元格", s.active_cell.to_a1()))
+                                .child(kv_row("选中区域", s.selection.to_a1()))
+                                .child(kv_row(
+                                    "内容/公式",
+                                    if raw.is_empty() {
+                                        "（空）".to_string()
+                                    } else {
+                                        raw
+                                    },
+                                )),
+                        )
+                        .child(
+                            section_card("实时汇总统计")
+                                .child(kv_row("非空计数", stats.count.to_string()))
+                                .child(kv_row("数值计数", stats.numeric_count.to_string()))
+                                .child(kv_row("求和", format_grouped_f64(stats.sum)))
+                                .child(kv_row(
+                                    "平均值",
+                                    stats
+                                        .average
+                                        .map(format_grouped_f64)
+                                        .unwrap_or_else(|| "-".to_string()),
+                                )),
+                        )
+                        .child(
+                            section_card("工作表状态")
+                                .child(kv_row("冻结窗格", format!("{fr} 行 × {fc} 列")))
+                                .child(kv_row("合并区域", format!("{merges} 处")))
+                                .child(kv_row(
+                                    "格式刷",
+                                    if self.format_painter.is_some() {
+                                        "已激活".to_string()
+                                    } else {
+                                        "未开启".to_string()
+                                    },
+                                )),
+                        )
                         .into_any_element()
                 }
                 Some(DocumentTab::Doc(d)) => {
@@ -269,6 +515,8 @@ impl PlumeWorkspace {
                         .id("pane-doc-outline-scroll")
                         .size_full()
                         .overflow_y_scroll()
+                        .track_scroll(&self.task_pane_scroll)
+                        .pr(px(4.0))
                         .flex()
                         .flex_col()
                         .gap(px(4.0));
@@ -276,24 +524,38 @@ impl PlumeWorkspace {
                         match block {
                             BodyBlockView::Paragraph(p) => {
                                 let p_idx = p.index;
-                                let preview: String = p.text.chars().take(18).collect();
                                 let is_cur = p_idx == d.active_paragraph;
+                                let (badge, indent_px) = match p.style {
+                                    ParagraphStyleKind::Heading1 => ("H1", 0.0f32),
+                                    ParagraphStyleKind::Heading2 => ("H2", 8.0),
+                                    ParagraphStyleKind::Heading3 => ("H3", 14.0),
+                                    ParagraphStyleKind::Normal => ("正文", 14.0),
+                                };
+                                let preview = if p.text.trim().is_empty() {
+                                    "（空段落）".to_string()
+                                } else {
+                                    p.text.trim().to_string()
+                                };
                                 col = col.child(
                                     div()
                                         .id(("outline-p", p_idx))
-                                        .px_2()
-                                        .py_1()
+                                        .w_full()
+                                        .pl(px(6.0 + indent_px))
+                                        .pr(px(6.0))
+                                        .py(px(5.0))
                                         .rounded(px(4.0))
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .when(is_cur, |el| {
                                             el.bg(theme.accent_tint)
-                                                .text_color(theme.accent)
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .border_1()
+                                                .border_color(theme.accent)
                                         })
                                         .when(!is_cur, |el| {
-                                            el.text_color(theme.text_primary)
-                                                .hover(move |s| s.bg(theme.hover_bg))
+                                            el.hover(move |s| s.bg(theme.hover_bg))
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -301,11 +563,46 @@ impl PlumeWorkspace {
                                                 this.begin_doc_paragraph_edit(p_idx, w, cx);
                                             }),
                                         )
-                                        .child(format!(
-                                            "[{}] {}",
-                                            p.style.display_name(),
-                                            if preview.is_empty() { "空段" } else { &preview }
-                                        )),
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(if is_cur || matches!(p.style, ParagraphStyleKind::Heading1 | ParagraphStyleKind::Heading2) {
+                                                    theme.accent_tint
+                                                } else {
+                                                    theme.subtle_panel_bg
+                                                })
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_cur || matches!(p.style, ParagraphStyleKind::Heading1 | ParagraphStyleKind::Heading2) {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .font_weight(if is_cur || p.style != ParagraphStyleKind::Normal {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_cur {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(preview),
+                                        ),
                                 );
                             }
                             BodyBlockView::Table(t) => {
@@ -315,26 +612,49 @@ impl PlumeWorkspace {
                                 col = col.child(
                                     div()
                                         .id(("outline-t", t_idx))
-                                        .px_2()
-                                        .py_1()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
                                         .rounded(px(4.0))
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.accent)
                                         .bg(theme.subtle_panel_bg)
-                                        .hover(move |s| s.bg(theme.accent_tint))
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(move |s| s.bg(theme.accent_tint).border_color(theme.accent))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, w, cx| {
                                                 this.begin_doc_table_cell_edit(t_idx, 0, 0, w, cx);
                                             }),
                                         )
-                                        .child(format!("[表格 #{}] {r} 行 × {c} 列", t_idx + 1)),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(lucide_icon(LucideIcon::Table, 12.0, theme.accent))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .child(format!("嵌入式表格 #{} ({r} 行 × {c} 列)", t_idx + 1)),
+                                        ),
                                 );
                             }
                         }
                     }
-                    col.into_any_element()
+                    let mut wrap = div().relative().size_full().child(col);
+                    if let Some(sb) =
+                        render_popup_scrollbar_indicator(&self.task_pane_scroll, 460.0)
+                    {
+                        wrap = wrap.child(sb);
+                    }
+                    wrap.into_any_element()
                 }
             },
 
@@ -370,21 +690,79 @@ impl PlumeWorkspace {
                 } else {
                     "< 300 ms".to_string()
                 };
+                let prop_row = |label: &'static str, value: String| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(value),
+                        )
+                };
+                let prop_card = |title: &'static str| {
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(theme.ribbon_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(title),
+                        )
+                };
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_primary)
-                    .child(format!("文件名：{title_str}"))
-                    .child(format!("路径：{path_str}"))
-                    .child(format!("引擎：{engine_str}"))
-                    .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
-                    .child(format!("实时内存：{mem_str}"))
-                    .child(format!("窗口冷启动：{boot_str}"))
-                    .child("渲染后端：GPUI 0.3 Direct3D 11 + DirectWrite")
-                    .child("矢量图标：Lucide Icons (内嵌零 I/O)")
-                    .child("内存分配器：mimalloc 全局分配器")
+                    .gap(px(10.0))
+                    .child(
+                        prop_card("当前文档信息")
+                            .child(prop_row("文件名", title_str))
+                            .child(prop_row("存储路径", path_str))
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(engine_str),
+                            ),
+                    )
+                    .child(
+                        prop_card("性能与运行基建")
+                            .child(prop_row("常驻内存", mem_str))
+                            .child(prop_row("冷启动耗时", boot_str))
+                            .child(prop_row("渲染后端", "GPUI 0.3 D3D11".to_string()))
+                            .child(prop_row("字体引擎", "DirectWrite".to_string()))
+                            .child(prop_row("矢量图标", "Lucide Icons".to_string()))
+                            .child(prop_row("内存分配", "mimalloc".to_string())),
+                    )
                     .into_any_element()
             }
 
@@ -400,24 +778,23 @@ impl PlumeWorkspace {
                     .and_then(|w| w.read_all().ok())
                     .unwrap_or_default();
 
-                let mut timeline = div()
-                    .id("pane-wal-timeline")
-                    .flex_1()
-                    .overflow_y_scroll()
+                let mut timeline_rows = div()
+                    .w_full()
+                    .pr(px(8.0))
                     .flex()
                     .flex_col()
                     .gap(px(4.0));
 
                 if recent_records.is_empty() {
-                    timeline = timeline.child(
+                    timeline_rows = timeline_rows.child(
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child("暂无未归档 WAL 变更日志（文档已处于干净检查点）"),
                     );
                 } else {
-                    for rec in recent_records.iter().rev().take(10) {
-                        timeline = timeline.child(
+                    for rec in recent_records.iter().rev().take(20) {
+                        timeline_rows = timeline_rows.child(
                             div()
                                 .px_2()
                                 .py(px(4.0))
@@ -427,9 +804,30 @@ impl PlumeWorkspace {
                                 .border_color(theme.border_subtle)
                                 .text_size(px(10.5))
                                 .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(format!("#{} [{}] {}", rec.seq, rec.op, rec.doc_id)),
                         );
                     }
+                }
+
+                let mut timeline_wrap = div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("pane-wal-timeline")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.task_pane_scroll)
+                            .child(timeline_rows),
+                    );
+                if let Some(sb) = render_popup_scrollbar_indicator(&self.task_pane_scroll, 180.0) {
+                    timeline_wrap = timeline_wrap.child(sb);
                 }
 
                 div()
@@ -437,15 +835,47 @@ impl PlumeWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_primary)
-                    .child("WAL 自动备份状态：已开启（实时落盘）")
-                    .child(format!("未归档日志条数：{}", self.wal_entry_count))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted)
-                            .child(format!("日志位置：{wal_path}")),
+                            .w_full()
+                            .p(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent)
+                                            .child("实时 WAL 保护已开启"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{} 条待归档", self.wal_entry_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(wal_path),
+                            ),
                     )
                     .child(self.pane_action_card(
                         "pane-wal-replay",
@@ -479,12 +909,13 @@ impl PlumeWorkspace {
                             .text_color(theme.text_secondary)
                             .child("最近预写日志记录"),
                     )
-                    .child(timeline)
+                    .child(timeline_wrap)
                     .into_any_element()
             }
         };
 
         div()
+            .flex_shrink_0()
             .w(px(260.0))
             .h_full()
             .bg(theme.surface_white)
@@ -577,4 +1008,25 @@ impl PlumeWorkspace {
                     .child(subtitle),
             )
     }
+}
+
+/// 将浮点数格式化为带千分位分隔符的两位小数文本（与状态栏统计口径一致）。
+fn format_grouped_f64(value: f64) -> String {
+    let neg = value < 0.0;
+    let abs = format!("{:.2}", value.abs());
+    let (int_part, frac_part) = abs.split_once('.').unwrap_or((&abs, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 4);
+    if neg {
+        grouped.push('-');
+    }
+    let bytes = int_part.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(b as char);
+    }
+    grouped.push('.');
+    grouped.push_str(frac_part);
+    grouped
 }

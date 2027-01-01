@@ -101,8 +101,13 @@ impl PlumeWorkspace {
         let left = f32::from(menu.position.x)
             .min(vw - menu_w - 8.0)
             .max(6.0);
+        // 工作表标签右键需避开底部 26px 标签栏 + 24px 状态栏，常规菜单预留 32px 避开状态栏
+        let bottom_clearance = match menu.kind {
+            ContextMenuKind::SheetTab { .. } => 56.0,
+            _ => 32.0,
+        };
         let top = f32::from(menu.position.y)
-            .min(vh - est_h - 8.0)
+            .min(vh - est_h - bottom_clearance)
             .max(36.0);
 
         let mut list = div()
@@ -985,17 +990,31 @@ impl PlumeWorkspace {
                                     )
                                     .child(discard_label),
                             )
-                            .child(
+                            .child({
+                                let is_doc_prompt = match prompt {
+                                    ClosePrompt::CloseTab(idx) => {
+                                        matches!(self.tabs.get(idx), Some(DocumentTab::Doc(_)))
+                                    }
+                                    ClosePrompt::ExitApp => {
+                                        matches!(self.current_tab(), Some(DocumentTab::Doc(_)))
+                                    }
+                                };
+                                let primary_bg = if theme.appearance.is_dark() {
+                                    if is_doc_prompt { rgb(0x2B6CB0) } else { rgb(0x238652) }
+                                } else {
+                                    theme.accent
+                                };
+                                let primary_hover = if theme.appearance.is_dark() {
+                                    if is_doc_prompt { rgb(0x3681CE) } else { rgb(0x2BA062) }
+                                } else {
+                                    theme.accent_hover
+                                };
                                 div()
                                     .id("close-confirm-save")
                                     .h(px(30.0))
                                     .px(px(16.0))
                                     .rounded(px(5.0))
-                                    .bg(if theme.appearance.is_dark() {
-                                        rgb(0x238652)
-                                    } else {
-                                        theme.accent
-                                    })
+                                    .bg(primary_bg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1003,21 +1022,15 @@ impl PlumeWorkspace {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
-                                    .hover(move |s| {
-                                        s.bg(if theme.appearance.is_dark() {
-                                            rgb(0x2BA062)
-                                        } else {
-                                            theme.accent_hover
-                                        })
-                                    })
+                                    .hover(move |s| s.bg(primary_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, w, cx| {
                                             this.confirm_save_and_close(prompt, w, cx);
                                         }),
                                     )
-                                    .child(save_label),
-                            ),
+                                    .child(save_label)
+                            }),
                     ),
             )
             .into_any_element()

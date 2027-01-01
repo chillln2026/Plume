@@ -564,17 +564,28 @@ impl PlumeWorkspace {
 
     /// 构造 WPS 截图 1「自动求和 ▾」下拉菜单（求和 / 平均值 / 计数 / 最大值 / 最小值 / 其他函数）。
     fn build_autosum_menu(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
-        const ITEMS: &[(&str, &str, &str, u32)] = &[
-            ("Σ", "求和(S)", "SUM", 0x2B6CB0),
-            ("Avg", "平均值(A)", "AVERAGE", 0x1D6F42),
-            ("cnt", "计数(C)", "COUNT", 0x475569),
-            ("Max", "最大值(M)", "MAX", 0xB45309),
-            ("Min", "最小值(I)", "MIN", 0x6D28D9),
-        ];
+        let is_dark = theme.appearance.is_dark();
+        let items: &[(&str, &str, &str, u32)] = if is_dark {
+            &[
+                ("Σ", "求和(S)", "SUM", 0x60A5FA),
+                ("Avg", "平均值(A)", "AVERAGE", 0x4ADE80),
+                ("cnt", "计数(C)", "COUNT", 0x94A3B8),
+                ("Max", "最大值(M)", "MAX", 0xFB923C),
+                ("Min", "最小值(I)", "MIN", 0xC084FC),
+            ]
+        } else {
+            &[
+                ("Σ", "求和(S)", "SUM", 0x2B6CB0),
+                ("Avg", "平均值(A)", "AVERAGE", 0x1D6F42),
+                ("cnt", "计数(C)", "COUNT", 0x475569),
+                ("Max", "最大值(M)", "MAX", 0xB45309),
+                ("Min", "最小值(I)", "MIN", 0x6D28D9),
+            ]
+        };
 
         let mut list = div()
             .id("autosum-dropdown")
-            .w(px(158.0))
+            .w(px(168.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
@@ -584,7 +595,7 @@ impl PlumeWorkspace {
             .flex()
             .flex_col();
 
-        for (i, &(badge, label, fn_name, badge_color)) in ITEMS.iter().enumerate() {
+        for (i, &(badge, label, fn_name, badge_color)) in items.iter().enumerate() {
             list = list.child(
                 div()
                     .id(("autosum-item", i))
@@ -606,7 +617,9 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
-                            .w(px(24.0))
+                            .w(px(30.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(badge_color))
@@ -614,6 +627,7 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .child(label),
@@ -644,7 +658,9 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
-                            .w(px(24.0))
+                            .w(px(30.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_secondary)
@@ -652,6 +668,7 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .child("其他函数(F)..."),
@@ -1182,6 +1199,16 @@ impl PlumeWorkspace {
 
         // 分类筛选标签条（全部 + 10 大 WPS 分类）
         let mut cat_bar = div().flex().flex_row().flex_wrap().gap(px(4.0));
+        let pill_active_bg = if theme.appearance.is_dark() {
+            rgb(0x238652)
+        } else {
+            theme.accent
+        };
+        let pill_active_hover = if theme.appearance.is_dark() {
+            rgb(0x2BA062)
+        } else {
+            theme.accent_hover
+        };
         let all_active = self.formula_dialog_category.is_none();
         cat_bar = cat_bar.child(
             div()
@@ -1194,7 +1221,7 @@ impl PlumeWorkspace {
                 .cursor_pointer()
                 .text_size(px(11.0))
                 .when(all_active, |d| {
-                    d.bg(theme.accent)
+                    d.bg(pill_active_bg)
                         .text_color(gpui::white())
                         .font_weight(FontWeight::SEMIBOLD)
                 })
@@ -1227,7 +1254,7 @@ impl PlumeWorkspace {
                     .cursor_pointer()
                     .text_size(px(11.0))
                     .when(active, |d| {
-                        d.bg(theme.accent)
+                        d.bg(pill_active_bg)
                             .text_color(gpui::white())
                             .font_weight(FontWeight::SEMIBOLD)
                     })
@@ -1274,7 +1301,7 @@ impl PlumeWorkspace {
                         .h(px(28.0))
                         .flex_shrink_0()
                         .pl(px(10.0))
-                        .pr(px(14.0))
+                        .pr(px(18.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1298,7 +1325,8 @@ impl PlumeWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(116.0))
+                                .w(px(112.0))
+                                .flex_shrink_0()
                                 .text_size(px(12.0))
                                 .font_weight(if is_sel {
                                     FontWeight::BOLD
@@ -1318,6 +1346,7 @@ impl PlumeWorkspace {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(11.0))
                                 .text_color(theme.text_secondary)
                                 .child(item.description),
@@ -1537,14 +1566,14 @@ impl PlumeWorkspace {
                                             .h(px(28.0))
                                             .px(px(16.0))
                                             .rounded(px(5.0))
-                                            .bg(theme.accent)
+                                            .bg(pill_active_bg)
                                             .flex()
                                             .items_center()
                                             .cursor_pointer()
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(gpui::white())
-                                            .hover(move |s| s.bg(theme.accent_hover))
+                                            .hover(move |s| s.bg(pill_active_hover))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, w, cx| {

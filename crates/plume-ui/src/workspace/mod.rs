@@ -333,6 +333,10 @@ pub struct PlumeWorkspace {
     format_painter_locked: bool,
     /// 当前展开的自动筛选列下拉面板对应的列索引。
     filter_popup_col: Option<u32>,
+    /// 自动筛选列值列表专用滚动句柄。
+    filter_popup_scroll: ScrollHandle,
+    /// 右侧任务窗格列表/WAL 日志时间线专用滚动句柄。
+    task_pane_scroll: ScrollHandle,
     /// 工作表底部标签重命名输入框实体。
     sheet_rename_input: Entity<PlumeTextInput>,
     /// 当前处于内联重命名态的工作表索引。
@@ -917,6 +921,8 @@ impl PlumeWorkspace {
             format_painter: None,
             format_painter_locked: false,
             filter_popup_col: None,
+            filter_popup_scroll: ScrollHandle::new(),
+            task_pane_scroll: ScrollHandle::new(),
             sheet_rename_input,
             renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),

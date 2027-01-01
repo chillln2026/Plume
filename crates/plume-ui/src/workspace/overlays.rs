@@ -12,6 +12,7 @@ use crate::icons::{LucideIcon, lucide_icon};
 use crate::sheet_canvas::{SheetPaintPayload, build_sheet_canvas};
 use crate::theme::OfficeTheme;
 
+use super::ribbon_popups::render_popup_scrollbar_indicator;
 use super::{DocumentTab, PlumeWorkspace};
 
 impl PlumeWorkspace {
@@ -35,7 +36,27 @@ impl PlumeWorkspace {
                     Vec::new()
                 };
 
-                let payload = SheetPaintPayload::capture_with_overlays_and_guide(
+                let sheet_find_matches: Vec<(u32, u32)> = if self.doc_find_open {
+                    let q = self.doc_find_input.read(cx).text().to_string();
+                    sheet
+                        .state
+                        .find_all_matching_cells(sheet.active_sheet, &q, self.doc_find_case_sensitive)
+                        .into_iter()
+                        .map(|c| (c.row, c.col))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let sheet_find_total = sheet_find_matches.len();
+                let active_find_match = if sheet_find_matches.is_empty() {
+                    None
+                } else {
+                    sheet_find_matches
+                        .get(self.doc_find_active_match.min(sheet_find_matches.len() - 1))
+                        .copied()
+                };
+
+                let mut payload = SheetPaintPayload::capture_with_overlays_and_guide(
                     sheet,
                     theme,
                     f32::from(vp.width),
@@ -44,6 +65,12 @@ impl PlumeWorkspace {
                     self.fill_preview,
                     self.resize_guide,
                 );
+                payload.find_matches = sheet_find_matches;
+                payload.active_find_match = active_find_match;
+                if self.sheet_comment_open {
+                    payload.suppress_comment_cell =
+                        Some((sheet.active_cell.row, sheet.active_cell.col));
+                }
                 let grid_canvas = build_sheet_canvas(payload, self.grid_layout.clone());
                 let grid_cursor = if let Some(c) = self.grid_hover_cursor {
                     c
@@ -57,7 +84,8 @@ impl PlumeWorkspace {
                     .id("sheet-gpu-canvas-host")
                     .relative()
                     .flex_1()
-                    .size_full()
+                    .min_w_0()
+                    .h_full()
                     .overflow_hidden()
                     .cursor(grid_cursor)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_grid_mouse_down))
@@ -108,12 +136,8 @@ impl PlumeWorkspace {
 
                 // 电子表格查找与替换浮动面板（Ctrl+F / 开始->查找）
                 if self.doc_find_open {
-                    let q = self.doc_find_input.read(cx).text().to_string();
-                    let match_total = sheet
-                        .state
-                        .find_all_matching_cells(sheet.active_sheet, &q, self.doc_find_case_sensitive)
-                        .len();
-                    container = container.child(self.render_doc_find_overlay(match_total, theme, cx));
+                    container =
+                        container.child(self.render_doc_find_overlay(sheet_find_total, theme, cx));
                 }
 
                 // 单元格批注编辑器浮层（审阅->新建/编辑批注）
@@ -137,6 +161,7 @@ impl PlumeWorkspace {
                 let v_dragging = self.v_scroll_drag.is_some();
 
                 let v_scrollbar = div()
+                    .flex_shrink_0()
                     .w(px(14.0))
                     .h_full()
                     .bg(theme.header_bg)
@@ -261,7 +286,8 @@ impl PlumeWorkspace {
 
                 div()
                     .flex_1()
-                    .size_full()
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .flex_row()
                     .overflow_hidden()
@@ -304,7 +330,7 @@ impl PlumeWorkspace {
                     .relative()
                     .flex_1()
                     .min_w_0()
-                    .size_full()
+                    .h_full()
                     .overflow_hidden()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         this.context_menu = None;
@@ -697,7 +723,36 @@ impl PlumeWorkspace {
             .map(|(_, bx, by, _, bh)| ((bx - 160.0).max(52.0), by + bh + 4.0))
             .unwrap_or((80.0, 52.0));
 
+        let make_checkbox = |checked: bool| {
+            div()
+                .w(px(13.0))
+                .h(px(13.0))
+                .rounded(px(3.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |d| {
+                    d.bg(theme.accent)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .child(lucide_icon(LucideIcon::Check, 9.5, gpui::white()))
+                })
+                .when(!checked, |d| {
+                    d.bg(theme.surface_white)
+                        .border_1()
+                        .border_color(if theme.appearance.is_dark() {
+                            rgb(0x5B667A)
+                        } else {
+                            rgb(0x94A3B8)
+                        })
+                })
+        };
+
+        let val_count = values.len().min(500);
         let mut list = div()
+            .w_full()
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -705,10 +760,13 @@ impl PlumeWorkspace {
                 div()
                     .id("filter-opt-all")
                     .h(px(26.0))
-                    .px_2()
+                    .flex_shrink_0()
+                    .px(px(6.0))
                     .rounded(px(4.0))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap(px(7.0))
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .when(active_kw.is_none(), |d| {
@@ -733,20 +791,27 @@ impl PlumeWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child("✓ 全部显示（清除本列筛选）"),
+                    .child(make_checkbox(active_kw.is_none()))
+                    .child("全部显示（清除本列筛选）"),
             );
 
-        for (i, val) in values.into_iter().take(12).enumerate() {
-            let selected = active_kw.as_deref() == Some(val.as_str());
+        for (i, val) in values.into_iter().take(500).enumerate() {
+            let selected = active_kw.as_deref().is_some_and(|kw| {
+                val.eq_ignore_ascii_case(kw)
+                    || val.to_lowercase().contains(&kw.to_lowercase())
+            });
             let val_for_click = val.clone();
             list = list.child(
                 div()
                     .id(("filter-opt-val", i))
-                    .h(px(24.0))
-                    .px_2()
+                    .h(px(25.0))
+                    .flex_shrink_0()
+                    .px(px(6.0))
                     .rounded(px(4.0))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap(px(7.0))
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .when(selected, |d| {
@@ -778,12 +843,35 @@ impl PlumeWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(if selected {
-                        format!("● {val}")
-                    } else {
-                        format!("○ {val}")
-                    }),
+                    .child(make_checkbox(selected))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(val),
+                    ),
             );
+        }
+
+        let list_h = ((val_count as f32 + 1.0) * 27.0 + 4.0).clamp(56.0, 236.0);
+        let mut list_wrap = div()
+            .relative()
+            .w_full()
+            .h(px(list_h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("auto-filter-values-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.filter_popup_scroll)
+                    .child(list),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.filter_popup_scroll, list_h) {
+            list_wrap = list_wrap.child(sb);
         }
 
         div()
@@ -791,7 +879,7 @@ impl PlumeWorkspace {
             .absolute()
             .left(px(px_left))
             .top(px(px_top))
-            .w(px(220.0))
+            .w(px(236.0))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(theme.surface_white)
@@ -802,7 +890,7 @@ impl PlumeWorkspace {
             .p_2()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -817,9 +905,14 @@ impl PlumeWorkspace {
                     .border_color(theme.border_subtle)
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
+                            .child(lucide_icon(LucideIcon::Filter, 12.5, theme.accent))
                             .child(format!("筛选与排序：{col_label} 列")),
                     )
                     .child(
@@ -850,17 +943,21 @@ impl PlumeWorkspace {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .id("filter-sort-asc")
                             .flex_1()
-                            .h(px(24.0))
+                            .h(px(25.0))
                             .rounded(px(4.0))
                             .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.0))
                             .text_color(theme.text_primary)
@@ -882,18 +979,23 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("↑ 升序 A-Z"),
+                            .child(lucide_icon(LucideIcon::ArrowDownAZ, 12.5, theme.accent))
+                            .child("升序 A-Z"),
                     )
                     .child(
                         div()
                             .id("filter-sort-desc")
                             .flex_1()
-                            .h(px(24.0))
+                            .h(px(25.0))
                             .rounded(px(4.0))
                             .bg(theme.ribbon_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.0))
                             .text_color(theme.text_primary)
@@ -915,11 +1017,12 @@ impl PlumeWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child("↓ 降序 Z-A"),
+                            .child(lucide_icon(LucideIcon::ArrowDownZA, 12.5, theme.accent))
+                            .child("降序 Z-A"),
                     ),
             )
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
-            .child(list)
+            .child(list_wrap)
             .into_any_element()
     }
 
@@ -943,12 +1046,37 @@ impl PlumeWorkspace {
         let (prefix_start, prefix_end, suggestions) = suggest_formula_functions_at(text, cursor)?;
         let active_idx = self.formula_ac_index.min(suggestions.len().saturating_sub(1));
 
-        let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 30.0;
+        let ribbon_h = if self.ribbon_collapsed { 0.0 } else { 78.0 };
+        let show_fb = matches!(
+            self.current_tab(),
+            Some(DocumentTab::Sheet(s)) if s.show_formula_bar
+        );
+        let fb_h = if show_fb { 28.0 } else { 0.0 };
+        let canvas_top = 32.0 + ribbon_h + 28.0 + fb_h;
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(640.0);
+        let vp_h = f32::from(vp.height).max(400.0);
+        let est_h = 34.0 + (suggestions.len() as f32) * 44.0;
+        let (left_offset, top_offset) = if self.cell_editing
+            && let Some((ax, ay, _, ah)) = self.grid_layout.borrow().active_cell_rect
+        {
+            let below = canvas_top + ay + ah.max(24.0) + 4.0;
+            let top = if below + est_h <= vp_h - 32.0 {
+                below
+            } else {
+                (canvas_top + ay - est_h - 4.0).max(canvas_top + 4.0)
+            };
+            let left = ax.clamp(12.0, (vp_w - 442.0).max(12.0));
+            (left, top)
+        } else {
+            (164.0, canvas_top + 2.0)
+        };
+
         let mut panel = div()
             .id("formula-autocomplete-popup")
             .absolute()
             .top(px(top_offset))
-            .left(px(164.0))
+            .left(px(left_offset))
             .w(px(430.0))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())

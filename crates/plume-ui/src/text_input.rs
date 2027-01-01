@@ -7,7 +7,7 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, Rgba, SharedString, Size, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point,
     prelude::*, px, relative, rgb, rgba, size,
 };
 use plume_sheet::extract_formula_references;
@@ -771,7 +771,9 @@ fn build_input_runs(
     style: &gpui::TextStyle,
 ) -> (SharedString, Vec<TextRun>) {
     let (display_text, text_color) = if content.is_empty() {
-        (placeholder.clone(), hsla(0.0, 0.0, 0.52, 0.78))
+        let mut ph = style.color;
+        ph.a = 0.52;
+        (placeholder.clone(), ph)
     } else {
         (content.clone(), style.color)
     };

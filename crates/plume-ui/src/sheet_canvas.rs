@@ -8,14 +8,14 @@ use gpui::{
     SharedString, TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, point,
     prelude::*, px, quad, rgb, rgba, size,
 };
-use plume_core::{HorizontalAlign, VerticalAlign};
+use plume_core::{BorderEdge, BorderLineStyle, Borders, HorizontalAlign, VerticalAlign};
 use plume_io::col_to_name;
 use plume_sheet::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, FormulaRefHighlight, MAX_COLS, MAX_ROWS, MergedRegion, SheetDocument,
     SheetViewMode, SheetVisualTheme,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::theme::{OfficeTheme, color_rgb_to_hsla};
 
@@ -262,8 +262,10 @@ pub struct SheetPaintPayload {
     pub row_heights: Vec<(u32, f32)>,
     /// 可见单元格渲染数据映射 `(row, col) -> CellRenderData`。
     pub cell_map: FxHashMap<(u32, u32), CellRenderData>,
-    /// 合并单元格列表。
+    /// 当前视口相交的合并单元格列表（已按视口裁剪）。
     pub merged_regions: Vec<MergedRegion>,
+    /// 视口内归属于合并单元格的 `(row, col)` 快速 O(1) 判定集合。
+    pub merged_cell_set: FxHashSet<(u32, u32)>,
     /// 自动筛选状态（用于绘制表头筛选箭头）。
     pub auto_filter: Option<AutoFilterState>,
     /// 公式编辑期间需要高亮的彩色引用列表。
@@ -448,13 +450,45 @@ impl SheetPaintPayload {
             .map(|(r, _)| *r)
             .collect();
 
-        // 3. 按需采集可见单元格与合并区域锚点数据
-        let merged_regions = doc.merged_regions();
+        // 3. 按视口 $O(\log N)$ 裁剪合并区域并构建 O(1) 成员查表集合，避免 50,000 合并格帧卡顿
+        let min_vis_r = all_rows.iter().copied().min().unwrap_or(0);
+        let max_vis_r = all_rows.iter().copied().max().unwrap_or(0);
+        let min_vis_c = all_cols.iter().copied().min().unwrap_or(0);
+        let max_vis_c = all_cols.iter().copied().max().unwrap_or(0);
+        let mut merged_regions =
+            doc.merged_regions_in_viewport(min_vis_r, max_vis_r, min_vis_c, max_vis_c);
+        // 补充活动格与选区可能命中的合并区域
+        if let Some(m) = doc
+            .state
+            .find_merge_containing(sheet_idx, doc.active_cell.row, doc.active_cell.col)
+            && !merged_regions.contains(&m)
+        {
+            merged_regions.push(m);
+        }
+        let mut merged_cell_set = FxHashSet::default();
+        for m in &merged_regions {
+            let r0 = m.start_row.max(min_vis_r);
+            let r1 = m.end_row.min(max_vis_r);
+            let c0 = m.start_col.max(min_vis_c);
+            let c1 = m.end_col.min(max_vis_c);
+            if r0 <= r1 && c0 <= c1 && (r1 - r0 + 1).saturating_mul(c1 - c0 + 1) <= 4096 {
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        merged_cell_set.insert((r, c));
+                    }
+                }
+            }
+        }
+
         let mut cell_map = FxHashMap::default();
         for &r in &all_rows {
             for &c in &all_cols {
                 let data = doc.cell_render_data(r, c);
-                if !data.text.is_empty() || data.fill_color.is_some() || data.data_bar.is_some() {
+                if !data.text.is_empty()
+                    || data.fill_color.is_some()
+                    || data.data_bar.is_some()
+                    || !data.borders.is_empty()
+                {
                     cell_map.insert((r, c), data);
                 }
             }
@@ -488,6 +522,7 @@ impl SheetPaintPayload {
             row_heights,
             cell_map,
             merged_regions,
+            merged_cell_set,
             auto_filter: doc.auto_filter().cloned(),
             formula_refs,
             fill_preview,
@@ -577,11 +612,15 @@ pub fn build_sheet_canvas(
                 .unwrap_or_else(|| CellRange::single(payload.active_cell));
             let active_cell_rect = range_local_rect(&col_spans, &row_spans, active_span);
 
+            // 将选区自动扩展至完整包裹相交合并单元格（杜绝选区绿框与填充柄拦腰切断合并标题）
+            let effective_selection =
+                expand_range_for_merges(payload.selection, &payload.merged_regions);
+
             // 计算选区右下角填充柄命中框（单元格原位编辑态隐藏填充柄，杜绝编辑框下方露出孤立绿点）
             let fill_handle_rect = if payload.is_cell_editing {
                 None
             } else {
-                range_local_rect(&col_spans, &row_spans, payload.selection)
+                range_local_rect(&col_spans, &row_spans, effective_selection)
                     .map(|(rx, ry, rw, rh)| (rx + rw - 3.5, ry + rh - 3.5, 7.0, 7.0))
             };
 
@@ -624,6 +663,42 @@ pub fn build_sheet_canvas(
         },
     )
     .size_full()
+}
+
+/// 将矩形选区向外扩展，使其完整覆盖任何与其相交的合并单元格（与 Excel/WPS 选区语义完全一致）。
+fn expand_range_for_merges(range: CellRange, merges: &[MergedRegion]) -> CellRange {
+    let (mut tl, mut br) = range.normalized();
+    for _ in 0..4 {
+        let mut changed = false;
+        for m in merges {
+            let overlaps = m.start_row <= br.row
+                && m.end_row >= tl.row
+                && m.start_col <= br.col
+                && m.end_col >= tl.col;
+            if overlaps {
+                if m.start_row < tl.row {
+                    tl.row = m.start_row;
+                    changed = true;
+                }
+                if m.start_col < tl.col {
+                    tl.col = m.start_col;
+                    changed = true;
+                }
+                if m.end_row > br.row {
+                    br.row = m.end_row;
+                    changed = true;
+                }
+                if m.end_col > br.col {
+                    br.col = m.end_col;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    CellRange::new(tl, br)
 }
 
 /// 计算矩形选区在给定行列区间列表中的局部像素矩形 `(x, y, w, h)`。
@@ -912,7 +987,8 @@ fn paint_spreadsheet(
                 ));
                 let suppressed = p.suppress_comment_cell == Some((cr, cc));
                 if !suppressed && (p.show_comments || (cr == p.active_cell.row && cc == p.active_cell.col)) {
-                    let preview: SharedString = format!("批注: {comment_text}").into();
+                    let sanitized_comment = comment_text.replace(['\r', '\n'], " ");
+                    let preview: SharedString = format!("批注: {sanitized_comment}").into();
                     let (note_bg, note_border, note_fg) = if p.theme.appearance.is_dark() {
                         (rgb(0x2F291D), rgb(0xB45309), rgb(0xFDE68A))
                     } else {
@@ -1023,16 +1099,24 @@ fn paint_spreadsheet(
             }
         }
 
-        // 选区半透明蒙层、2px 绿色外框与右下角 7x7px 智能填充柄
+        // 选区半透明蒙层、2px 绿色外框与右下角 7x7px 智能填充柄（完整包裹相交合并单元格）
+        let effective_selection = expand_range_for_merges(p.selection, &p.merged_regions);
+        let active_span = p
+            .merged_regions
+            .iter()
+            .find(|m| m.contains(p.active_cell.row, p.active_cell.col))
+            .map(|m| m.to_range())
+            .unwrap_or_else(|| CellRange::single(p.active_cell));
+        let is_single_logical_cell = effective_selection.normalized() == active_span.normalized();
         if let Some((sx, sy, sw, sh)) =
-            range_local_rect(&snap.col_spans, &snap.row_spans, p.selection)
+            range_local_rect(&snap.col_spans, &snap.row_spans, effective_selection)
         {
             let sel_bounds = Bounds::new(
                 point(snap_px(ox + sx, scale), snap_px(oy + sy, scale)),
                 size(px(sw), px(sh)),
             );
 
-            if !p.selection.is_single() {
+            if !is_single_logical_cell {
                 window.paint_quad(fill(sel_bounds, p.theme.selection_overlay));
                 if let Some((ax, ay, aw, ah)) = snap.active_cell_rect {
                     let active_rect = Bounds::new(
@@ -1249,7 +1333,7 @@ fn paint_quadrant(
         // 1. 普通单元格背景、条件格式数据条与查找命中底色（位于文字下方，保证文字绝对锐利）
         for &(r, y0, y1) in row_spans {
             for &(c, x0, x1) in col_spans {
-                if p.merged_regions.iter().any(|m| m.contains(r, c)) {
+                if p.merged_cell_set.contains(&(r, c)) {
                     continue;
                 }
                 if let Some(cell) = p.cell_map.get(&(r, c)) {
@@ -1295,6 +1379,29 @@ fn paint_quadrant(
             }
         }
 
+        // 2.2 普通单元格四周边框（绘制在网格线之上，完整还原细/中/粗/虚线/双线边框）
+        for &(r, y0, y1) in row_spans {
+            for &(c, x0, x1) in col_spans {
+                if p.merged_cell_set.contains(&(r, c)) {
+                    continue;
+                }
+                if let Some(cell) = p.cell_map.get(&(r, c))
+                    && !cell.borders.is_empty()
+                {
+                    paint_cell_borders(
+                        cell.borders,
+                        ox + x0,
+                        oy + y0,
+                        x1 - x0,
+                        y1 - y0,
+                        scale,
+                        p.theme,
+                        window,
+                    );
+                }
+            }
+        }
+
         // 2.5 分页预览模式「第 1 页」轻水印（位于网格线之上、单元格文字之下，完全还原 Excel 观感）
         if let Some((ax, ay, aw, ah)) = page_watermark_rect {
             let wm: SharedString = "第 1 页".into();
@@ -1329,7 +1436,7 @@ fn paint_quadrant(
         // 3. 普通单元格文字（遵循 Excel/WPS 规则：右侧相邻为空时允许左对齐文本自然溢出，右侧非空时严格裁剪在格内）
         for &(r, y0, y1) in row_spans {
             for (ci, &(c, x0, x1)) in col_spans.iter().enumerate() {
-                if p.merged_regions.iter().any(|m| m.contains(r, c)) {
+                if p.merged_cell_set.contains(&(r, c)) {
                     continue;
                 }
                 if let Some(cell) = p.cell_map.get(&(r, c)) {
@@ -1352,7 +1459,7 @@ fn paint_quadrant(
                                 .cell_map
                                 .get(&(r, nc))
                                 .is_some_and(|d| !d.text.is_empty())
-                                || p.merged_regions.iter().any(|m| m.contains(r, nc));
+                                || p.merged_cell_set.contains(&(r, nc));
                             if occupied {
                                 break;
                             }
@@ -1376,7 +1483,7 @@ fn paint_quadrant(
             }
         }
 
-        // 4. 合并单元格（覆盖内部网格线并跨全合并区域居中/对齐绘制文字）
+        // 4. 合并单元格（覆盖内部网格线并跨全合并区域居中/对齐绘制文字与外边框）
         for m in &p.merged_regions {
             if let Some((mx, my, mw, mh)) = range_local_rect(col_spans, row_spans, m.to_range()) {
                 let rect = Bounds::new(
@@ -1418,6 +1525,18 @@ fn paint_quadrant(
                         window,
                         cx,
                     );
+                    if !cell.borders.is_empty() {
+                        paint_cell_borders(
+                            cell.borders,
+                            ox + mx,
+                            oy + my,
+                            mw,
+                            mh,
+                            scale,
+                            p.theme,
+                            window,
+                        );
+                    }
                 }
                 if p.show_gridlines {
                     window.paint_quad(quad(
@@ -1478,7 +1597,66 @@ fn paint_cell_background_and_bar(
     }
 }
 
-/// 在给定单元格矩形内执行 DirectWrite 文字整形与裁剪绘制（支持空邻格溢出、垂直对齐、夜间反色与自动换行）。
+/// 绘制单元格四边独立边框（支持细线/中粗/粗线/虚线/点线/双线及深浅色主题自适应）。
+#[allow(clippy::too_many_arguments)]
+fn paint_cell_borders(
+    borders: Borders,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    theme: OfficeTheme,
+    window: &mut Window,
+) {
+    let draw_edge = |edge: BorderEdge, horizontal: bool, x0: f32, y0: f32, len: f32, window: &mut Window| {
+        if edge.style == BorderLineStyle::None || len <= 0.0 {
+            return;
+        }
+        let thickness = match edge.style {
+            BorderLineStyle::None => return,
+            BorderLineStyle::Thin | BorderLineStyle::Dashed | BorderLineStyle::Dotted => 1.0f32,
+            BorderLineStyle::Medium => 1.8f32,
+            BorderLineStyle::Thick => 2.6f32,
+            BorderLineStyle::Double => 2.4f32,
+        };
+        let color = theme.adapt_ink_color(edge.color, false);
+        let bstyle = match edge.style {
+            BorderLineStyle::Dashed | BorderLineStyle::Dotted => BorderStyle::Dashed,
+            _ => BorderStyle::Solid,
+        };
+        let rect = if horizontal {
+            Bounds::new(
+                point(snap_px(x0, scale), snap_px(y0, scale)),
+                size(px(len), px(thickness)),
+            )
+        } else {
+            Bounds::new(
+                point(snap_px(x0, scale), snap_px(y0, scale)),
+                size(px(thickness), px(len)),
+            )
+        };
+        if bstyle == BorderStyle::Solid {
+            window.paint_quad(fill(rect, color));
+        } else {
+            window.paint_quad(quad(
+                rect,
+                px(0.0),
+                gpui::transparent_black(),
+                px(thickness),
+                color,
+                bstyle,
+            ));
+        }
+    };
+
+    draw_edge(borders.top, true, x, y, w, window);
+    draw_edge(borders.bottom, true, x, y + h - 1.0, w, window);
+    draw_edge(borders.left, false, x, y, h, window);
+    draw_edge(borders.right, false, x + w - 1.0, y, h, window);
+}
+
+/// 在给定单元格矩形内执行 DirectWrite 文字整形与裁剪绘制（支持空邻格溢出、多行 `\n` 安全渲染、垂直对齐、夜间反色与自动换行）。
 #[allow(clippy::too_many_arguments)]
 fn paint_cell_text(
     cell: &CellRenderData,
@@ -1524,15 +1702,6 @@ fn paint_cell_text(
         thickness: px(1.0),
         wavy: false,
     });
-    let text: SharedString = cell.text.clone().into();
-    let run = TextRun {
-        len: text.len(),
-        font: f,
-        color: text_color,
-        background_color: None,
-        underline,
-        strikethrough: None,
-    };
 
     let effective_align = match cell.h_align {
         HorizontalAlign::General => {
@@ -1546,8 +1715,25 @@ fn paint_cell_text(
     };
     let line_h = font_size * 1.25;
 
+    // 统一规范化 `\r\n`/`\r` 为 `\n`，彻底杜绝 `\n`/`\r` 直接传入 `shape_line` 触发 GPUI panic
+    let normalized_text = if cell.text.contains('\r') {
+        cell.text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        cell.text.clone()
+    };
+    let has_newline = normalized_text.contains('\n');
+
     if cell.wrap_text && w > pad_x * 2.0 + 8.0 {
         let wrap_w = px((w - pad_x * 2.0).max(12.0));
+        let text: SharedString = normalized_text.clone().into();
+        let run = TextRun {
+            len: text.len(),
+            font: f.clone(),
+            color: text_color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        };
         if let Ok(lines) = window
             .text_system()
             .shape_text(text, font_size, &[run], Some(wrap_w), None)
@@ -1561,7 +1747,11 @@ fn paint_cell_text(
                 .iter()
                 .map(|l| l.size(line_h).height)
                 .fold(px(0.0), |a, b| a + b);
-            let mut cur_y = px(y) + ((px(h) - total_h) * 0.5).max(px(2.0));
+            let mut cur_y = match cell.v_align {
+                VerticalAlign::Top => px(y + 2.0),
+                VerticalAlign::Bottom => px(y) + (px(h) - total_h - px(2.0)).max(px(1.0)),
+                VerticalAlign::Middle => px(y) + ((px(h) - total_h) * 0.5).max(px(1.0)),
+            };
             let wrap_box = Bounds::new(point(px(x + pad_x), px(y)), size(wrap_w, px(h)));
             window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
                 for wl in lines {
@@ -1579,9 +1769,55 @@ fn paint_cell_text(
             });
             return;
         }
+    }
+
+    if has_newline {
+        // 多行显式换行文本（如 Excel Alt+Enter）：逐行安全调用 `shape_line` 并按单元格对齐方式堆叠绘制
+        let raw_lines: Vec<&str> = normalized_text.split('\n').collect();
+        let total_h = line_h * raw_lines.len() as f32;
+        let start_y = match cell.v_align {
+            VerticalAlign::Top => px(y + 2.0),
+            VerticalAlign::Bottom => px(y) + (px(h) - total_h - px(2.0)).max(px(1.0)),
+            VerticalAlign::Middle => px(y) + ((px(h) - total_h) * 0.5).max(px(1.0)),
+        };
+        window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
+            for (idx, line_str) in raw_lines.iter().enumerate() {
+                if line_str.is_empty() {
+                    continue;
+                }
+                let line_shared: SharedString = (*line_str).to_string().into();
+                let run = TextRun {
+                    len: line_shared.len(),
+                    font: f.clone(),
+                    color: text_color,
+                    background_color: None,
+                    underline,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(line_shared, font_size, &[run], None);
+                let text_x = match effective_align {
+                    HorizontalAlign::Right => px(x + w - pad_x) - shaped.width,
+                    HorizontalAlign::Center => px(x) + (px(w) - shaped.width) * 0.5,
+                    _ => px(x + pad_x),
+                };
+                let text_y = start_y + line_h * idx as f32;
+                let _ = shaped.paint(point(text_x, text_y), line_h, TextAlign::Left, None, window, cx);
+            }
+        });
         return;
     }
 
+    let text: SharedString = normalized_text.into();
+    let run = TextRun {
+        len: text.len(),
+        font: f,
+        color: text_color,
+        background_color: None,
+        underline,
+        strikethrough: None,
+    };
     let shaped = window
         .text_system()
         .shape_line(text, font_size, &[run], None);
@@ -1590,14 +1826,22 @@ fn paint_cell_text(
         HorizontalAlign::Center => px(x) + (px(w) - shaped.width) * 0.5,
         _ => px(x + pad_x),
     };
+    let single_lh = (shaped.ascent + shaped.descent + px(4.0)).max(font_size * 1.12);
     let text_y = match cell.v_align {
-        VerticalAlign::Top => px(y + 2.0),
-        VerticalAlign::Bottom => px(y) + (px(h) - line_h - px(2.0)).max(px(1.0)),
-        VerticalAlign::Middle => px(y) + ((px(h) - line_h) * 0.5).max(px(1.0)),
+        VerticalAlign::Top => px(y + 1.0),
+        VerticalAlign::Bottom => px(y) + (px(h) - single_lh - px(1.0)).max(px(0.0)),
+        VerticalAlign::Middle => px(y) + ((px(h) - single_lh) * 0.5).max(px(0.0)),
     };
 
     window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
-        let _ = shaped.paint(point(text_x, text_y), line_h, TextAlign::Left, None, window, cx);
+        let _ = shaped.paint(
+            point(text_x, text_y),
+            single_lh,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     });
 }
 

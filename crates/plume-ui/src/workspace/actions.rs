@@ -1653,6 +1653,72 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
+    /// 根据文件路径与底层错误信息生成面向用户的中文打开失败提示 `(标题, 详细说明)`。
+    pub(super) fn classify_open_error(path: &std::path::Path, raw_err: &str) -> (String, String) {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("文档");
+        let lower = raw_err.to_ascii_lowercase();
+
+        // 嗅探文件头：扩展名为 .xlsx/.docx 但文件头为 OLE2（D0 CF 11 E0）说明是受密码加密的 OOXML 容器
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_ole2_header = std::fs::File::open(path)
+            .ok()
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut magic = [0u8; 8];
+                f.read_exact(&mut magic).ok()?;
+                Some(magic == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+            })
+            .unwrap_or(false);
+
+        if (matches!(ext.as_str(), "xlsx" | "xlsm" | "docx") && is_ole2_header)
+            || lower.contains("encrypt")
+            || lower.contains("password")
+            || lower.contains("drm")
+        {
+            return (
+                format!("无法打开已加密文件「{fname}」"),
+                "该文档受密码或权限保护（AES/OLE2 加密），Plume Office 暂不支持直接解密打开。".to_string(),
+            );
+        }
+        if lower.contains("dos")
+            || lower.contains("bomb")
+            || lower.contains("limit")
+            || lower.contains("too large")
+        {
+            return (
+                format!("已拦截高风险异常文件「{fname}」"),
+                "该文件包含异常超高重复行列或压缩炸弹结构，为保护系统稳定已中止加载。".to_string(),
+            );
+        }
+        if lower.contains("not a valid zip")
+            || lower.contains("invalid zip")
+            || lower.contains("corrupt")
+            || lower.contains("unexpected eof")
+            || lower.contains("不包含任何有效工作表")
+            || lower.contains("xml")
+        {
+            return (
+                format!("文件已损坏或格式异常「{fname}」"),
+                "无法解析文档内部压缩结构，文件可能未下载完整或已损坏。".to_string(),
+            );
+        }
+        if lower.contains("不支持") {
+            return (
+                format!("不支持的文件格式「{fname}」"),
+                "当前支持 .xlsx / .xls / .ods 电子表格与 .docx 文字文档。".to_string(),
+            );
+        }
+        let short_err: String = raw_err.replace(['\r', '\n'], " ").chars().take(120).collect();
+        (format!("无法打开文件「{fname}」"), short_err)
+    }
+
     /// 规范化本地磁盘路径用于标签页去重比较（兼容大小写、相对路径与 Windows `\\?\` 长路径前缀）。
     fn canonical_compare_key(path: &std::path::Path) -> String {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1686,10 +1752,13 @@ impl PlumeWorkspace {
             return;
         }
         if !path.is_file() {
-            self.status_hint = format!("文件不存在或已移动：{}", path.display());
+            let msg = format!("文件不存在或已移动：{}", path.display());
+            self.open_error_banner = Some(("无法找到指定文件".to_string(), msg.clone()));
+            self.status_hint = msg;
             cx.notify();
             return;
         }
+        self.open_error_banner = None;
         let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         match DocumentFormat::from_path(&path) {
             Some(fmt) if fmt.is_spreadsheet() && file_size > 2 * 1024 * 1024 => {
@@ -1731,13 +1800,17 @@ impl PlumeWorkspace {
                                 Ok(state) => {
                                     let doc = SheetDocument::from_opened_state(state, path.clone());
                                     record_recent_file(&mut this.recent_files, &path, true);
+                                    this.open_error_banner = None;
                                     this.tabs.push(DocumentTab::Sheet(doc));
                                     let idx = this.tabs.len() - 1;
                                     this.status_hint = format!("已打开 {}", path.display());
                                     this.switch_tab(idx, window, cx);
                                 }
                                 Err(e) => {
-                                    this.status_hint = format!("打开表格失败: {e}");
+                                    let (title, detail) =
+                                        Self::classify_open_error(&path, &e.to_string());
+                                    this.status_hint = format!("{title}：{detail}");
+                                    this.open_error_banner = Some((title, detail));
                                     cx.notify();
                                 }
                             }
@@ -1748,31 +1821,39 @@ impl PlumeWorkspace {
             Some(fmt) if fmt.is_spreadsheet() => match SheetDocument::open(&path) {
                 Ok(doc) => {
                     record_recent_file(&mut self.recent_files, &path, true);
+                    self.open_error_banner = None;
                     self.tabs.push(DocumentTab::Sheet(doc));
                     let idx = self.tabs.len() - 1;
                     self.status_hint = format!("已打开 {}", path.display());
                     self.switch_tab(idx, window, cx);
                 }
                 Err(e) => {
-                    self.status_hint = format!("打开表格失败: {e}");
+                    let (title, detail) = Self::classify_open_error(&path, &e.to_string());
+                    self.status_hint = format!("{title}：{detail}");
+                    self.open_error_banner = Some((title, detail));
                     cx.notify();
                 }
             },
             Some(fmt) if fmt.is_word() => match WordDocument::open(&path) {
                 Ok(doc) => {
                     record_recent_file(&mut self.recent_files, &path, false);
+                    self.open_error_banner = None;
                     self.tabs.push(DocumentTab::Doc(doc));
                     let idx = self.tabs.len() - 1;
                     self.status_hint = format!("已打开 {}", path.display());
                     self.switch_tab(idx, window, cx);
                 }
                 Err(e) => {
-                    self.status_hint = format!("打开文档失败: {e}");
+                    let (title, detail) = Self::classify_open_error(&path, &e.to_string());
+                    self.status_hint = format!("{title}：{detail}");
+                    self.open_error_banner = Some((title, detail));
                     cx.notify();
                 }
             },
             _ => {
-                self.status_hint = "不支持的文件格式".to_string();
+                let (title, detail) = Self::classify_open_error(&path, "不支持的文件格式");
+                self.status_hint = format!("{title}：{detail}");
+                self.open_error_banner = Some((title, detail));
                 cx.notify();
             }
         }

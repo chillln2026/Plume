@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton,
     ScrollHandle, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use plume_core::{CellStyle, ColorRgb, WalJournal, WalRecord};
@@ -397,6 +397,8 @@ pub struct PlumeWorkspace {
     status_hint: String,
     /// 大文件后台异步加载提示文案（非空时在画布顶部展示非阻塞加载进度条）。
     loading_file_label: Option<String>,
+    /// 打开损坏、加密或不支持文件失败时的醒目错误提示横幅 `(标题, 详细说明)`。
+    open_error_banner: Option<(String, String)>,
     /// 正在后台异步解析的文件规范化路径集合（防止重复并发打开同一大文件）。
     loading_paths: rustc_hash::FxHashSet<String>,
     /// 本地 WAL 预写日志器。
@@ -483,27 +485,42 @@ impl PlumeWorkspace {
         let mut tabs: Vec<DocumentTab> = Vec::new();
         let mut deferred_large_files: Vec<PathBuf> = Vec::new();
         let mut initial_status = "就绪".to_string();
+        let mut initial_error_banner: Option<(String, String)> = None;
         for path in initial_files {
             let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             match DocumentFormat::from_path(&path) {
                 Some(fmt) if fmt.is_spreadsheet() && file_size > 2 * 1024 * 1024 => {
                     deferred_large_files.push(path);
                 }
-                Some(fmt) if fmt.is_spreadsheet() => {
-                    if let Ok(doc) = SheetDocument::open(&path) {
+                Some(fmt) if fmt.is_spreadsheet() => match SheetDocument::open(&path) {
+                    Ok(doc) => {
                         record_recent_file(&mut recent_files, &path, true);
                         initial_status = format!("已打开 {}", path.display());
                         tabs.push(DocumentTab::Sheet(doc));
                     }
-                }
-                Some(fmt) if fmt.is_word() => {
-                    if let Ok(doc) = WordDocument::open(&path) {
+                    Err(e) => {
+                        let (title, detail) = Self::classify_open_error(&path, &e.to_string());
+                        initial_status = format!("{title}：{detail}");
+                        initial_error_banner = Some((title, detail));
+                    }
+                },
+                Some(fmt) if fmt.is_word() => match WordDocument::open(&path) {
+                    Ok(doc) => {
                         record_recent_file(&mut recent_files, &path, false);
                         initial_status = format!("已打开 {}", path.display());
                         tabs.push(DocumentTab::Doc(doc));
                     }
+                    Err(e) => {
+                        let (title, detail) = Self::classify_open_error(&path, &e.to_string());
+                        initial_status = format!("{title}：{detail}");
+                        initial_error_banner = Some((title, detail));
+                    }
+                },
+                _ => {
+                    let (title, detail) = Self::classify_open_error(&path, "不支持的文件格式");
+                    initial_status = format!("{title}：{detail}");
+                    initial_error_banner = Some((title, detail));
                 }
-                _ => {}
             }
         }
 
@@ -1001,6 +1018,7 @@ impl PlumeWorkspace {
             sheet_comment_input,
             status_hint: initial_status,
             loading_file_label: None,
+            open_error_banner: initial_error_banner,
             loading_paths: rustc_hash::FxHashSet::default(),
             wal,
             wal_entry_count,
@@ -1346,6 +1364,95 @@ impl Render for PlumeWorkspace {
                         .text_color(fg)
                         .child(lucide_icon(LucideIcon::Sparkles, 13.0, fg))
                         .child(label),
+                )
+            })
+            // 4d. 可选文档打开失败错误提示横幅（损坏、加密、安全拦截或格式异常时醒目提示并支持一键关闭）
+            .when_some(self.open_error_banner.clone(), |d, (title, detail)| {
+                let (bg, border, title_fg, detail_fg, icon_fg) = if theme.appearance.is_dark() {
+                    (
+                        rgb(0x361B1D),
+                        rgb(0x991B1B),
+                        rgb(0xFCA5A5),
+                        rgb(0xFECACA),
+                        rgb(0xF87171),
+                    )
+                } else {
+                    (
+                        rgb(0xFEF2F2),
+                        rgb(0xFCA5A5),
+                        rgb(0x991B1B),
+                        rgb(0xB91C1C),
+                        rgb(0xDC2626),
+                    )
+                };
+                d.child(
+                    div()
+                        .min_h(px(34.0))
+                        .w_full()
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .px_3()
+                        .py(px(5.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(lucide_icon(LucideIcon::AlertTriangle, 14.5, icon_fg))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(title_fg)
+                                        .whitespace_nowrap()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(detail_fg)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("open-error-banner-dismiss")
+                                .flex_shrink_0()
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(title_fg)
+                                .hover(move |s| s.bg(theme.hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        w.prevent_default();
+                                        this.open_error_banner = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(lucide_icon(LucideIcon::X, 12.0, title_fg))
+                                .child("关闭"),
+                        ),
                 )
             })
             // 5 & 6. 核心画布 + 右侧可折叠任务窗格/垂直图标轨（首页模式下隐藏侧栏保持宽敞纯净）

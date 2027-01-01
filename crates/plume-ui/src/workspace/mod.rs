@@ -539,7 +539,7 @@ impl PlumeWorkspace {
                     this.commit_active_cell_input(value.clone(), 0, dc, window, cx);
                 }
                 TextInputEvent::Cancelled => {
-                    this.cell_editing = false;
+                    this.set_cell_editing(false, cx);
                     this.formula_point_anchor = None;
                     this.formula_point_span = None;
                     this.formula_ac_index = 0;
@@ -593,7 +593,7 @@ impl PlumeWorkspace {
                         _ => String::new(),
                     };
                     if this.cell_editing && cur_txt != orig_txt {
-                        this.cell_editing = false;
+                        this.set_cell_editing(false, cx);
                         this.formula_point_anchor = None;
                         this.formula_point_span = None;
                         this.sync_formula_bar_from_active_cell(Some(window), cx);
@@ -601,13 +601,13 @@ impl PlumeWorkspace {
                         this.status_hint = "已取消当前单元格编辑".to_string();
                         cx.notify();
                     } else {
-                        this.cell_editing = false;
+                        this.set_cell_editing(false, cx);
                         this.undo_action(window, cx);
                         window.focus(&this.workspace_focus, cx);
                     }
                 }
                 TextInputEvent::Redo => {
-                    this.cell_editing = false;
+                    this.set_cell_editing(false, cx);
                     this.redo_action(window, cx);
                     window.focus(&this.workspace_focus, cx);
                 }

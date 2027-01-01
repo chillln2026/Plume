@@ -128,6 +128,8 @@ pub struct PlumeTextInput {
     pub formula_highlight: bool,
     /// 单行模式下是否将 `↑` / `↓` 方向键作为 `MoveOutUp` / `MoveOutDown` 上抛（用于公式自动补全菜单键盘上下选择）。
     pub intercept_up_down: bool,
+    /// 是否隐藏空态占位提示文本（用于表格单元格原位编辑，避免空单元格内露出公式栏占位提示语）。
+    pub hide_placeholder: bool,
 }
 
 impl EventEmitter<TextInputEvent> for PlumeTextInput {}
@@ -155,6 +157,7 @@ impl PlumeTextInput {
             pending_click_pos: None,
             formula_highlight: false,
             intercept_up_down: false,
+            hide_placeholder: false,
         }
     }
 
@@ -766,14 +769,19 @@ impl EntityInputHandler for PlumeTextInput {
 fn build_input_runs(
     content: &SharedString,
     placeholder: &SharedString,
+    hide_placeholder: bool,
     marked_range: Option<&Range<usize>>,
     formula_highlight: bool,
     style: &gpui::TextStyle,
 ) -> (SharedString, Vec<TextRun>) {
     let (display_text, text_color) = if content.is_empty() {
-        let mut ph = style.color;
-        ph.a = 0.52;
-        (placeholder.clone(), ph)
+        if hide_placeholder {
+            (SharedString::default(), style.color)
+        } else {
+            let mut ph = style.color;
+            ph.a = 0.52;
+            (placeholder.clone(), ph)
+        }
     } else {
         (content.clone(), style.color)
     };
@@ -930,6 +938,7 @@ impl gpui::Element for InputTextElement {
                 let (display_text, runs) = build_input_runs(
                     &input.content,
                     &input.placeholder,
+                    input.hide_placeholder,
                     input.marked_range.as_ref(),
                     input.formula_highlight,
                     &style_for_measure,
@@ -977,6 +986,7 @@ impl gpui::Element for InputTextElement {
         let (display_text, runs) = build_input_runs(
             &content,
             &input.placeholder,
+            input.hide_placeholder,
             input.marked_range.as_ref(),
             input.formula_highlight,
             inherited_style,

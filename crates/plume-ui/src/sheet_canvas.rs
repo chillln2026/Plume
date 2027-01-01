@@ -278,6 +278,8 @@ pub struct SheetPaintPayload {
     pub active_find_match: Option<(u32, u32)>,
     /// 正在通过批注编辑器浮层编辑的单元格坐标（避免静态批注便签与编辑浮层重叠）。
     pub suppress_comment_cell: Option<(u32, u32)>,
+    /// 当前是否正处于单元格原位编辑态（编辑期间隐藏右下角绿色填充柄，与 Excel/WPS 行为一致）。
+    pub is_cell_editing: bool,
     /// 当前工作表有效数据边界 `(max_row, max_col)`（用于分页预览边界框绘制）。
     pub used_bounds: (u32, u32),
     /// 滚动区水平子像素偏移。
@@ -493,6 +495,7 @@ impl SheetPaintPayload {
             find_matches: Vec::new(),
             active_find_match: None,
             suppress_comment_cell: None,
+            is_cell_editing: false,
             used_bounds: doc.state.used_bounds(sheet_idx),
             sub_scroll_x,
             sub_scroll_y,
@@ -574,9 +577,13 @@ pub fn build_sheet_canvas(
                 .unwrap_or_else(|| CellRange::single(payload.active_cell));
             let active_cell_rect = range_local_rect(&col_spans, &row_spans, active_span);
 
-            // 计算选区右下角填充柄命中框
-            let fill_handle_rect = range_local_rect(&col_spans, &row_spans, payload.selection)
-                .map(|(rx, ry, rw, rh)| (rx + rw - 3.5, ry + rh - 3.5, 7.0, 7.0));
+            // 计算选区右下角填充柄命中框（单元格原位编辑态隐藏填充柄，杜绝编辑框下方露出孤立绿点）
+            let fill_handle_rect = if payload.is_cell_editing {
+                None
+            } else {
+                range_local_rect(&col_spans, &row_spans, payload.selection)
+                    .map(|(rx, ry, rw, rh)| (rx + rw - 3.5, ry + rh - 3.5, 7.0, 7.0))
+            };
 
             // 计算自动筛选表头按钮命中框
             let mut filter_buttons = Vec::new();

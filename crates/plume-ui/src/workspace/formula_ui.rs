@@ -174,8 +174,8 @@ impl PlumeWorkspace {
             }
             _ => return,
         };
-        self.cell_editing = true;
         self.editing_coord = coord;
+        self.set_cell_editing(true, cx);
         self.formula_ac_index = 0;
 
         let open_pos = suggested.find('(').map(|p| p + 1).unwrap_or(suggested.len());

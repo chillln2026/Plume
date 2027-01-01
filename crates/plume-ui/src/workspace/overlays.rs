@@ -67,6 +67,7 @@ impl PlumeWorkspace {
                 );
                 payload.find_matches = sheet_find_matches;
                 payload.active_find_match = active_find_match;
+                payload.is_cell_editing = self.cell_editing;
                 if self.sheet_comment_open {
                     payload.suppress_comment_cell =
                         Some((sheet.active_cell.row, sheet.active_cell.col));
@@ -99,27 +100,73 @@ impl PlumeWorkspace {
                     .on_scroll(cx.listener(Self::on_grid_scroll))
                     .child(grid_canvas);
 
-                // 单元格原位浮层编辑器（精确覆盖活动单元格并随长公式自动向右展宽，支持中文 IME 组合框跟随）
+                // 单元格原位浮层编辑器（空态/短文本严格贴合当前单元格宽高，仅超长文本/公式才按需向右自然展宽）
                 if self.cell_editing
                     && let Some((ax, ay, aw, ah)) = self.grid_layout.borrow().active_cell_rect
                 {
-                    let live_len = self.formula_input.read(cx).text().chars().count() as f32;
-                    let dyn_w = aw.max((live_len * 9.0 + 34.0).clamp(120.0, 380.0));
+                    let live_text = self.formula_input.read(cx).text();
+                    let cell_style = sheet.state.get_cell_style(
+                        sheet.active_sheet,
+                        self.editing_coord.row,
+                        self.editing_coord.col,
+                    );
+                    let cell_font_px =
+                        (cell_style.font_size_pt() * 1.18 * sheet.zoom).clamp(9.0, 48.0);
+                    let pad_x = (4.0 * sheet.zoom).clamp(2.0, 8.0);
+                    let est_text_w: f32 = live_text
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii() {
+                                cell_font_px * 0.62
+                            } else {
+                                cell_font_px * 1.04
+                            }
+                        })
+                        .sum();
+                    let max_expand_w = (f32::from(vp.width) - ax - 24.0).max(aw);
+                    let dyn_w = if live_text.is_empty() {
+                        aw
+                    } else {
+                        let required = est_text_w + pad_x * 2.0 + 12.0;
+                        if required > aw {
+                            required.min(max_expand_w)
+                        } else {
+                            aw
+                        }
+                    };
+                    let (cell_bg, has_light_explicit_bg) = cell_style
+                        .fill_color
+                        .map(|c| {
+                            let (bg, dark_adapted) = theme.adapt_cell_fill(c);
+                            (bg, !dark_adapted)
+                        })
+                        .unwrap_or((theme.paper_bg.into(), false));
+                    let cell_ink =
+                        theme.adapt_ink_color(cell_style.text_color, has_light_explicit_bg);
+                    let family = if cell_style.font_family.trim().is_empty() {
+                        "SimSun".to_string()
+                    } else {
+                        cell_style.font_family.clone()
+                    };
+
                     container = container.child(
                         div()
                             .absolute()
                             .left(px(ax))
                             .top(px(ay))
                             .w(px(dyn_w))
-                            .h(px(ah.max(24.0)))
-                            .bg(theme.surface_white)
+                            .h(px(ah.max(18.0)))
+                            .bg(cell_bg)
                             .border_2()
                             .border_color(theme.accent)
-                            .px(px(4.0))
+                            .px(px(pad_x))
+                            .font_family(family)
+                            .when(cell_style.bold, |d| d.font_weight(FontWeight::BOLD))
+                            .when(cell_style.italic, |d| d.italic())
+                            .text_color(cell_ink)
                             .flex()
                             .items_center()
                             .overflow_hidden()
-                            .shadow_sm()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                 cx.stop_propagation();
                                 window.prevent_default();

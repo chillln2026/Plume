@@ -27,6 +27,30 @@ impl PlumeWorkspace {
         }
     }
 
+    /// 统一切换单元格原位编辑状态，同步调整输入框占位提示可见性与单元格字号匹配（避免空单元格露出公式栏占位提示语）。
+    pub(super) fn set_cell_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
+        self.cell_editing = editing;
+        let cell_font_px = if editing {
+            match self.current_tab() {
+                Some(DocumentTab::Sheet(sheet)) => {
+                    let st = sheet.state.get_cell_style(
+                        sheet.active_sheet,
+                        self.editing_coord.row,
+                        self.editing_coord.col,
+                    );
+                    (st.font_size_pt() * 1.18 * sheet.zoom).clamp(9.0, 48.0)
+                }
+                _ => 12.5,
+            }
+        } else {
+            12.5
+        };
+        self.formula_input.update(cx, |input, _| {
+            input.hide_placeholder = editing;
+            input.font_size_px = cell_font_px;
+        });
+    }
+
     /// 启动表格单元格原位编辑（可选择保留原内容或直接键入首个字符覆盖）。
     pub(super) fn begin_cell_edit(
         &mut self,
@@ -42,8 +66,8 @@ impl PlumeWorkspace {
             }
             _ => return,
         };
-        self.cell_editing = true;
         self.editing_coord = coord;
+        self.set_cell_editing(true, cx);
         self.formula_input.update(cx, |input, cx| {
             input.set_text(text, Some(window), cx);
         });
@@ -95,7 +119,7 @@ impl PlumeWorkspace {
             self.status_hint = format!("已更新 {}", target.to_a1());
         }
 
-        self.cell_editing = false;
+        self.set_cell_editing(false, cx);
         self.formula_point_anchor = None;
         self.formula_point_span = None;
         self.formula_ac_index = 0;
@@ -947,7 +971,7 @@ impl PlumeWorkspace {
     /// 切换回固定 WPS「首页」标签（保留所有已打开文档在后台，不关闭任何文档）。
     pub(super) fn switch_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_pending_inline_edits(window, cx);
-        self.cell_editing = false;
+        self.set_cell_editing(false, cx);
         self.doc_editing_table_cell = None;
         self.doc_find_open = false;
         self.sheet_comment_open = false;
@@ -983,7 +1007,7 @@ impl PlumeWorkspace {
             return;
         }
         self.flush_pending_inline_edits(window, cx);
-        self.cell_editing = false;
+        self.set_cell_editing(false, cx);
         self.doc_editing_table_cell = None;
         self.doc_find_open = false;
         self.sheet_comment_open = false;

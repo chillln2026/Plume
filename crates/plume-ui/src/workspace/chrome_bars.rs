@@ -430,7 +430,7 @@ impl PlumeWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
-                                            this.cell_editing = false;
+                                            this.set_cell_editing(false, cx);
                                             this.sync_formula_bar_from_active_cell(Some(w), cx);
                                             w.focus(&this.workspace_focus, cx);
                                             cx.notify();
@@ -508,7 +508,7 @@ impl PlumeWorkspace {
                                         cx.listener(|this, _, w, cx| {
                                             cx.stop_propagation();
                                             w.prevent_default();
-                                            this.cell_editing = false;
+                                            this.set_cell_editing(false, cx);
                                             let h = this.formula_input.focus_handle(cx);
                                             w.focus(&h, cx);
                                             cx.notify();
@@ -609,7 +609,7 @@ impl PlumeWorkspace {
                             if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.select_sheet(idx);
                             }
-                            this.cell_editing = false;
+                            this.set_cell_editing(false, cx);
                             this.filter_popup_col = None;
                             this.renaming_sheet_idx = None;
                             this.sync_formula_bar_from_active_cell(Some(w), cx);

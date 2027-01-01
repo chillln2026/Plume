@@ -14,6 +14,8 @@ use super::{DocumentTab, PlumeWorkspace};
 /// 右键上下文菜单的目标类型（根据鼠标所在区域自动展示对应 WPS 菜单项）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuKind {
+    /// 顶部下置文档标签页右键（关闭当前/其他/左侧/右侧/全部、保存与定位目录）。
+    DocTab { tab_idx: usize },
     /// Excel 数据区域单元格右键。
     SheetCell { row: u32, col: u32 },
     /// Excel 顶部列标（A/B/C...）右键。
@@ -39,11 +41,48 @@ pub struct ContextMenuState {
     pub position: Point<Pixels>,
 }
 
+/// 批量关闭文档标签页的范围定义（用于右键「关闭其他 / 左侧 / 右侧 / 全部」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabCloseScope {
+    /// 关闭除指定索引外的所有标签页。
+    Others(usize),
+    /// 关闭指定索引左侧的所有标签页。
+    LeftOf(usize),
+    /// 关闭指定索引右侧的所有标签页。
+    RightOf(usize),
+    /// 关闭所有已打开的文档标签页。
+    All,
+}
+
+impl TabCloseScope {
+    /// 计算在当前标签总数下将被关闭的升序索引集合。
+    pub fn target_indices(self, tab_count: usize) -> Vec<usize> {
+        match self {
+            Self::Others(idx) => (0..tab_count).filter(|&i| i != idx).collect(),
+            Self::LeftOf(idx) => (0..idx.min(tab_count)).collect(),
+            Self::RightOf(idx) => ((idx + 1).min(tab_count)..tab_count).collect(),
+            Self::All => (0..tab_count).collect(),
+        }
+    }
+
+    /// 返回用于未保存确认对话框的中文动作描述。
+    pub fn title_label(self) -> &'static str {
+        match self {
+            Self::Others(_) => "关闭其他标签页",
+            Self::LeftOf(_) => "关闭左侧标签页",
+            Self::RightOf(_) => "关闭右侧标签页",
+            Self::All => "关闭全部标签页",
+        }
+    }
+}
+
 /// 未保存变更关闭/退出确认模态框类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosePrompt {
     /// 关闭指定索引的未保存标签页。
     CloseTab(usize),
+    /// 批量关闭一批包含未保存修改的文档标签页。
+    CloseBatch(TabCloseScope),
     /// 退出整个 Plume Office 窗口（存在一个或多个未保存文档）。
     ExitApp,
 }
@@ -56,6 +95,7 @@ enum MenuEntry {
         label: String,
         shortcut: &'static str,
         danger: bool,
+        disabled: bool,
         handler: Box<dyn Fn(&mut PlumeWorkspace, &mut Window, &mut Context<PlumeWorkspace>)>,
     },
     Separator,
@@ -146,6 +186,7 @@ impl PlumeWorkspace {
                     label,
                     shortcut,
                     danger,
+                    disabled,
                     handler,
                 } => {
                     let danger_fg: Rgba = if theme.appearance.is_dark() {
@@ -158,69 +199,75 @@ impl PlumeWorkspace {
                     } else {
                         rgb(0xFDECEA)
                     };
-                    let fg: Rgba = if danger {
+                    let fg: Rgba = if disabled {
+                        theme.text_muted
+                    } else if danger {
                         danger_fg
                     } else {
                         theme.text_primary
                     };
-                    let icon_fg: Rgba = if danger {
+                    let icon_fg: Rgba = if disabled {
+                        theme.text_muted
+                    } else if danger {
                         danger_fg
                     } else {
                         theme.text_secondary
                     };
-                    list = list.child(
-                        div()
-                            .id(id)
-                            .h(px(27.0))
-                            .px(px(8.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(fg)
-                            .hover(move |s| {
-                                s.bg(if danger {
-                                    danger_hover
-                                } else {
-                                    theme.hover_bg
+                    let row = div()
+                        .id(id)
+                        .h(px(27.0))
+                        .px(px(8.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.5))
+                        .text_color(fg)
+                        .when(!disabled, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(if danger {
+                                        danger_hover
+                                    } else {
+                                        theme.hover_bg
+                                    })
                                 })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    w.prevent_default();
-                                    this.context_menu = None;
-                                    handler(this, w, cx);
-                                    if matches!(this.current_tab(), Some(DocumentTab::Doc(_)))
-                                        && this.doc_editing_table_cell.is_none()
-                                        && !this.doc_find_open
-                                        && this.doc_font_dialog.is_none()
-                                        && this.doc_paragraph_dialog.is_none()
-                                    {
-                                        this.focus_doc_editor(w, cx);
-                                    }
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(lucide_icon(icon, 13.0, icon_fg))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child(shortcut),
-                            ),
-                    );
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        w.prevent_default();
+                                        this.context_menu = None;
+                                        handler(this, w, cx);
+                                        if matches!(this.current_tab(), Some(DocumentTab::Doc(_)))
+                                            && this.doc_editing_table_cell.is_none()
+                                            && !this.doc_find_open
+                                            && this.doc_font_dialog.is_none()
+                                            && this.doc_paragraph_dialog.is_none()
+                                            && this.close_prompt.is_none()
+                                        {
+                                            this.focus_doc_editor(w, cx);
+                                        }
+                                    }),
+                                )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(lucide_icon(icon, 13.0, icon_fg))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(shortcut),
+                        );
+                    list = list.child(row);
                 }
             }
         }
@@ -296,11 +343,128 @@ impl PlumeWorkspace {
                 label: label.into(),
                 shortcut,
                 danger,
+                disabled: false,
+                handler: Box::new(f),
+            }
+        }
+
+        fn item_state(
+            id: &'static str,
+            icon: LucideIcon,
+            label: impl Into<String>,
+            shortcut: &'static str,
+            danger: bool,
+            disabled: bool,
+            f: impl Fn(&mut PlumeWorkspace, &mut Window, &mut Context<PlumeWorkspace>) + 'static,
+        ) -> MenuEntry {
+            MenuEntry::Item {
+                id,
+                icon,
+                label: label.into(),
+                shortcut,
+                danger,
+                disabled,
                 handler: Box::new(f),
             }
         }
 
         match kind {
+            ContextMenuKind::DocTab { tab_idx } => {
+                let total = self.tabs.len();
+                let has_others = total > 1;
+                let has_left = tab_idx > 0 && total > 1;
+                let has_right = tab_idx + 1 < total;
+                let disk_path = self.tabs.get(tab_idx).and_then(|t| t.file_path().cloned());
+                let has_disk_path = disk_path.is_some();
+                let path_for_copy = disk_path.clone();
+                let path_for_reveal = disk_path;
+
+                vec![
+                    item("cm-dt-close", LucideIcon::X, "关闭当前标签", "Ctrl+W", false, move |this, w, cx| {
+                        this.request_close_tab(tab_idx, w, cx);
+                    }),
+                    item_state(
+                        "cm-dt-close-others",
+                        LucideIcon::X,
+                        "关闭其他标签",
+                        "",
+                        false,
+                        !has_others,
+                        move |this, w, cx| {
+                            this.request_close_tabs_scope(TabCloseScope::Others(tab_idx), w, cx);
+                        },
+                    ),
+                    item_state(
+                        "cm-dt-close-left",
+                        LucideIcon::ChevronLeft,
+                        "关闭左侧标签",
+                        "",
+                        false,
+                        !has_left,
+                        move |this, w, cx| {
+                            this.request_close_tabs_scope(TabCloseScope::LeftOf(tab_idx), w, cx);
+                        },
+                    ),
+                    item_state(
+                        "cm-dt-close-right",
+                        LucideIcon::ChevronRight,
+                        "关闭右侧标签",
+                        "",
+                        false,
+                        !has_right,
+                        move |this, w, cx| {
+                            this.request_close_tabs_scope(TabCloseScope::RightOf(tab_idx), w, cx);
+                        },
+                    ),
+                    item("cm-dt-close-all", LucideIcon::Trash2, "关闭全部标签", "", true, |this, w, cx| {
+                        this.request_close_tabs_scope(TabCloseScope::All, w, cx);
+                    }),
+                    MenuEntry::Separator,
+                    item("cm-dt-save", LucideIcon::Save, "保存该文档", "Ctrl+S", false, move |this, w, cx| {
+                        if this.active_tab == Some(tab_idx) {
+                            this.flush_pending_inline_edits(w, cx);
+                        }
+                        let _ = this.save_tab_at(tab_idx, false, cx);
+                        cx.notify();
+                    }),
+                    item_state(
+                        "cm-dt-copy-path",
+                        LucideIcon::Copy,
+                        "复制文件路径",
+                        "",
+                        false,
+                        !has_disk_path,
+                        move |this, _, cx| {
+                            if let Some(ref p) = path_for_copy {
+                                let text = p.display().to_string();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                                this.status_hint = format!("已复制路径：{text}");
+                                cx.notify();
+                            }
+                        },
+                    ),
+                    item_state(
+                        "cm-dt-reveal-dir",
+                        LucideIcon::FolderOpen,
+                        "打开所在文件夹",
+                        "",
+                        false,
+                        !has_disk_path,
+                        move |this, _, cx| {
+                            if let Some(ref p) = path_for_reveal {
+                                #[cfg(windows)]
+                                {
+                                    let _ = std::process::Command::new("explorer.exe")
+                                        .arg(format!("/select,{}", p.display()))
+                                        .spawn();
+                                }
+                                this.status_hint = format!("已在资源管理器定位 {}", p.display());
+                                cx.notify();
+                            }
+                        },
+                    ),
+                ]
+            }
             ContextMenuKind::SheetCell { row, col } => {
                 let (is_merged, wrap_on, has_filter, has_comment) = match self.current_tab() {
                     Some(DocumentTab::Sheet(s)) => (
@@ -816,6 +980,25 @@ impl PlumeWorkspace {
                     "不保存",
                 )
             }
+            ClosePrompt::CloseBatch(scope) => {
+                let targets = scope.target_indices(self.tabs.len());
+                let dirty_names: Vec<String> = targets
+                    .iter()
+                    .filter_map(|&i| self.tabs.get(i))
+                    .filter(|t| t.is_dirty())
+                    .map(|t| format!("「{}」", t.title()))
+                    .collect();
+                let count = dirty_names.len();
+                let list_str = dirty_names.join("、");
+                (
+                    format!("{}前是否保存修改？", scope.title_label()),
+                    format!(
+                        "待关闭标签中有 {count} 个文档尚未保存：{list_str}。请选择保存后关闭，或放弃修改直接关闭。"
+                    ),
+                    "保存并关闭",
+                    "不保存关闭",
+                )
+            }
             ClosePrompt::ExitApp => {
                 let dirty_names: Vec<String> = self
                     .tabs
@@ -977,7 +1160,7 @@ impl PlumeWorkspace {
                                     ClosePrompt::CloseTab(idx) => {
                                         matches!(self.tabs.get(idx), Some(DocumentTab::Doc(_)))
                                     }
-                                    ClosePrompt::ExitApp => {
+                                    ClosePrompt::CloseBatch(_) | ClosePrompt::ExitApp => {
                                         matches!(self.current_tab(), Some(DocumentTab::Doc(_)))
                                     }
                                 };
@@ -1016,6 +1199,23 @@ impl PlumeWorkspace {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TabCloseScope;
+
+    #[test]
+    fn tab_close_scope_computes_exact_indices_for_left_right_others_and_all() {
+        assert_eq!(TabCloseScope::LeftOf(0).target_indices(5), Vec::<usize>::new());
+        assert_eq!(TabCloseScope::LeftOf(2).target_indices(5), vec![0, 1]);
+        assert_eq!(TabCloseScope::RightOf(2).target_indices(5), vec![3, 4]);
+        assert_eq!(TabCloseScope::RightOf(4).target_indices(5), Vec::<usize>::new());
+        assert_eq!(TabCloseScope::Others(2).target_indices(5), vec![0, 1, 3, 4]);
+        assert_eq!(TabCloseScope::Others(0).target_indices(1), Vec::<usize>::new());
+        assert_eq!(TabCloseScope::All.target_indices(4), vec![0, 1, 2, 3]);
+        assert_eq!(TabCloseScope::All.target_indices(0), Vec::<usize>::new());
     }
 }
 

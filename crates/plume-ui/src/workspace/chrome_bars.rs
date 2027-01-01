@@ -159,6 +159,26 @@ impl PlumeWorkspace {
                     MouseButton::Left,
                     cx.listener(move |this, _, w, cx| this.switch_tab(idx, w, cx)),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        this.open_context_menu(
+                            ContextMenuKind::DocTab { tab_idx: idx },
+                            event.position,
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        this.request_close_tab(idx, w, cx);
+                    }),
+                )
                 .child(
                     div()
                         .flex_shrink_0()

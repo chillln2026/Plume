@@ -49,7 +49,7 @@ use crate::sheet_canvas::{GridLayoutSnapshot, ResizeGuide};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 
-pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
+pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState, TabCloseScope};
 use self::doc_dialogs::{DocFontDialogState, DocMiniToolbarState, DocParagraphDialogState};
 use self::formula_ui::{FormulaMenuKind, FormulaMenuState};
 use self::home_page::RecentFilter;

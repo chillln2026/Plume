@@ -14,7 +14,7 @@ use crate::native_dialog::{
     open_office_file_dialog, record_recent_file, save_office_file_dialog,
 };
 
-use super::{ClosePrompt, ContextMenuKind, DocumentTab, PlumeWorkspace, RibbonTab};
+use super::{ClosePrompt, ContextMenuKind, DocumentTab, PlumeWorkspace, RibbonTab, TabCloseScope};
 
 impl PlumeWorkspace {
     /// 同步公式栏文本为当前活动单元格的原始输入或公式。
@@ -1108,6 +1108,88 @@ impl PlumeWorkspace {
         }
     }
 
+    /// 批量请求关闭指定范围的文档标签页（关闭其他 / 左侧 / 右侧 / 全部）：若目标内存在未保存修改则弹窗确认，否则直接关闭。
+    pub(super) fn request_close_tabs_scope(
+        &mut self,
+        scope: TabCloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = scope.target_indices(self.tabs.len());
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(cur) = self.active_tab
+            && targets.contains(&cur)
+        {
+            self.flush_pending_inline_edits(window, cx);
+        }
+        if targets
+            .iter()
+            .any(|&i| self.tabs.get(i).is_some_and(DocumentTab::is_dirty))
+        {
+            self.context_menu = None;
+            self.file_menu_open = false;
+            self.ribbon_popup = None;
+            self.formula_menu = None;
+            self.formula_dialog_open = false;
+            self.close_prompt = Some(ClosePrompt::CloseBatch(scope));
+            cx.notify();
+        } else {
+            self.close_tabs_indices(&targets, window, cx);
+        }
+    }
+
+    /// 按升序索引集合批量移除文档标签页，并平滑维护当前激活标签与横向滚动位置。
+    pub(super) fn close_tabs_indices(
+        &mut self,
+        targets: &[usize],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<usize> = targets
+            .iter()
+            .copied()
+            .filter(|&i| i < self.tabs.len())
+            .collect();
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        if to_remove.is_empty() {
+            return;
+        }
+
+        let closed_count = to_remove.len();
+        let prev_active = self.active_tab;
+        let next_active_after = prev_active.map(|cur| {
+            let removed_before = to_remove.iter().filter(|&&i| i < cur).count();
+            cur.saturating_sub(removed_before)
+        });
+
+        for &idx in to_remove.iter().rev() {
+            self.tabs.remove(idx);
+        }
+
+        if self.tabs.is_empty() {
+            self.status_hint = format!("已关闭全部 {closed_count} 个标签页");
+            self.switch_to_home(window, cx);
+            return;
+        }
+
+        self.status_hint = format!("已关闭 {closed_count} 个标签页");
+        match next_active_after {
+            None => {
+                cx.notify();
+            }
+            Some(candidate) => {
+                let target_idx = candidate.min(self.tabs.len() - 1);
+                self.switch_tab(target_idx, window, cx);
+            }
+        }
+    }
+
     /// 请求退出整个应用（由标题栏关闭按钮 / 文件菜单退出触发）。
     pub(super) fn request_app_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_menu_open = false;
@@ -1156,6 +1238,19 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
             }
+            ClosePrompt::CloseBatch(scope) => {
+                let targets = scope.target_indices(self.tabs.len());
+                for &idx in &targets {
+                    if self.tabs.get(idx).is_some_and(DocumentTab::is_dirty)
+                        && !self.save_tab_at(idx, false, cx)
+                    {
+                        // 用户取消某个文档的保存对话框时中止批量关闭
+                        cx.notify();
+                        return;
+                    }
+                }
+                self.close_tabs_indices(&targets, window, cx);
+            }
             ClosePrompt::ExitApp => {
                 let dirty_indices: Vec<usize> = self
                     .tabs
@@ -1187,6 +1282,10 @@ impl PlumeWorkspace {
         match prompt {
             ClosePrompt::CloseTab(idx) => {
                 self.close_tab(idx, window, cx);
+            }
+            ClosePrompt::CloseBatch(scope) => {
+                let targets = scope.target_indices(self.tabs.len());
+                self.close_tabs_indices(&targets, window, cx);
             }
             ClosePrompt::ExitApp => {
                 self.force_close_confirmed = true;

@@ -6,8 +6,9 @@ use gpui::{
     font, prelude::*, px, rgb, rgba,
 };
 use plume_doc::{
-    A4_HEIGHT_PX, A4_WIDTH_PX, DocFontSettings, DocHighlightColor, DocPage, DocUnderlineKind,
-    FindMatch, PageBlock, PageMargins, ParagraphView, TableView, TextAlignKind, WordDocument,
+    DocFontSettings, DocHighlightColor, DocPage, DocUnderlineKind, FindMatch, PageBlock,
+    PageMargins, PageSetup, ParagraphView, TableView, TextAlignKind, WordDocument,
+    compute_word_line_height_px,
 };
 
 use crate::doc_editor::{DocParagraphElement, DocRenderRun, PlumeDocEditor};
@@ -65,38 +66,43 @@ pub struct DocCanvasOptions<'a> {
     pub active_match_index: usize,
 }
 
-/// 渲染文字模式上下文栏：可开关的厘米刻度水平标尺（联动当前页边距与段落缩进滑标）。
+/// 渲染文字模式上下文栏：可开关的厘米刻度水平标尺（联动文档真实纸宽、页边距与段落缩进滑标）。
 pub fn render_horizontal_ruler(
     theme: OfficeTheme,
     zoom: f32,
+    paper_width_px: f32,
     margins: PageMargins,
     indent_left_pt: f32,
     first_line_indent_pt: f32,
 ) -> AnyElement {
-    let paper_w = (A4_WIDTH_PX * zoom).clamp(480.0, 1280.0);
+    let paper_w = (paper_width_px * zoom).clamp(480.0, 1440.0);
     let left_m = margins.left_px * zoom;
     let right_m = margins.right_px * zoom;
     let body_w = (paper_w - left_m - right_m).max(200.0);
-    let ticks = 16usize;
+    // 物理厘米像素刻度（96 DPI 下 1cm = 96 / 2.54 ≈ 37.8px），与真实 A4 页边距和缩进像素 1:1 对齐
+    let cm_px = (96.0 / 2.54) * zoom;
+    let max_cm = ((body_w - 6.0) / cm_px).floor().max(1.0) as usize;
 
-    let left_indent_px = (indent_left_pt * 1.333 * zoom).clamp(0.0, body_w * 0.45);
+    let left_indent_px = (indent_left_pt * (96.0 / 72.0) * zoom).clamp(0.0, body_w * 0.45);
     let first_indent_px =
-        ((indent_left_pt + first_line_indent_pt) * 1.333 * zoom).clamp(0.0, body_w * 0.55);
+        ((indent_left_pt + first_line_indent_pt) * (96.0 / 72.0) * zoom).clamp(0.0, body_w * 0.55);
 
     let mut ruler_ticks = div()
         .relative()
         .w(px(body_w))
         .h_full()
         .bg(theme.surface_white)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .px(px(6.0));
+        .overflow_hidden();
 
-    for i in 1..=ticks {
+    for i in 1..=max_cm {
+        let x = i as f32 * cm_px;
         ruler_ticks = ruler_ticks.child(
             div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(x - 8.0))
+                .w(px(16.0))
+                .h_full()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -109,7 +115,7 @@ pub fn render_horizontal_ruler(
                         .text_color(theme.text_muted)
                         .child(format!("{i}")),
                 )
-                .child(div().w(px(1.0)).h(px(4.0)).bg(theme.border_subtle)),
+                .child(div().w(px(1.0)).h(px(3.5)).bg(theme.border_subtle)),
         );
     }
 
@@ -210,7 +216,7 @@ pub fn render_doc_canvas(
     on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let zoom = doc.zoom.clamp(0.6, 1.8);
-    let margins = doc.page_margins;
+    let setup = doc.effective_page_setup();
     let layout = doc.layout_pages();
     let active_table = doc.active_table;
     let total_pages = layout.estimated_total_pages;
@@ -232,7 +238,7 @@ pub fn render_doc_canvas(
         pages_stack = pages_stack.child(render_single_a4_page(
             page,
             total_pages,
-            margins,
+            setup,
             zoom,
             active_table,
             theme,
@@ -247,7 +253,7 @@ pub fn render_doc_canvas(
         pages_stack = pages_stack.child(
             div()
                 .id("doc-lazy-load-more")
-                .w(px(A4_WIDTH_PX * zoom))
+                .w(px(setup.width_px * zoom))
                 .py_3()
                 .rounded(px(6.0))
                 .bg(theme.surface_white)
@@ -331,12 +337,12 @@ pub fn render_doc_canvas(
         .into_any_element()
 }
 
-/// 渲染单张 A4 白纸及其内部的连续段落与嵌入式表格流。
+/// 渲染单张纸张及其内部的连续段落与嵌入式表格流（严格采用 `.docx` 真实纸张尺寸、页边距与中文文档网格）。
 #[allow(clippy::too_many_arguments)]
 fn render_single_a4_page(
     page: &DocPage,
     total_pages: usize,
-    margins: PageMargins,
+    setup: PageSetup,
     zoom: f32,
     active_table: Option<usize>,
     theme: OfficeTheme,
@@ -344,8 +350,9 @@ fn render_single_a4_page(
     focused_match_para: Option<usize>,
     on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let paper_w = A4_WIDTH_PX * zoom;
-    let paper_h = A4_HEIGHT_PX * zoom;
+    let margins = setup.margins;
+    let paper_w = setup.width_px * zoom;
+    let paper_h = setup.height_px * zoom;
     let pad_l = margins.left_px * zoom;
     let pad_r = margins.right_px * zoom;
     let pad_t = margins.top_px * zoom;
@@ -367,10 +374,11 @@ fn render_single_a4_page(
                 };
                 let is_focused_match = focused_match_para == Some(p_idx) && match_count > 0;
 
-                let left_indent_px = (para.indent_left_pt + para.hanging_indent_pt) * 1.333 * zoom;
-                let right_indent_px = para.indent_right_pt * 1.333 * zoom;
-                let space_before_px = para.space_before_pt * 1.333 * zoom;
-                let space_after_px = (para.space_after_pt * 1.333 * zoom).max(5.0 * zoom);
+                let pt_to_px = (96.0 / 72.0) * zoom;
+                let left_indent_px = (para.indent_left_pt + para.hanging_indent_pt) * pt_to_px;
+                let right_indent_px = para.indent_right_pt * pt_to_px;
+                let space_before_px = para.space_before_pt * pt_to_px;
+                let space_after_px = para.space_after_pt * pt_to_px;
 
                 let mut block_wrap = div()
                     .w_full()
@@ -409,6 +417,7 @@ fn render_single_a4_page(
                     match_count,
                     is_focused_match,
                     zoom,
+                    setup.doc_grid_line_pitch_pt,
                     theme,
                 );
                 content_col = content_col.child(block_wrap.child(para_el));
@@ -469,7 +478,7 @@ fn build_doc_render_run(
     theme: OfficeTheme,
 ) -> DocRenderRun {
     let base_pt = (f.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
-    let base_px = (base_pt * 1.333).clamp(10.0, 96.0);
+    let base_px = (base_pt * (96.0 / 72.0)).clamp(10.0, 96.0);
     let script_scale = if f.superscript || f.subscript {
         0.72
     } else {
@@ -478,7 +487,7 @@ fn build_doc_render_run(
     let font_px = (base_px * zoom * script_scale).clamp(8.0, 96.0);
 
     // 垂直偏移：上标上浮、下标下沉、字符位置提升/降低（正值提升对应负向 Y 偏移）
-    let mut y_shift = -f.char_position_pt * 1.333 * zoom;
+    let mut y_shift = -f.char_position_pt * (96.0 / 72.0) * zoom;
     if f.superscript {
         y_shift -= base_px * zoom * 0.28;
     } else if f.subscript {
@@ -570,29 +579,37 @@ fn build_doc_render_run(
     }
 }
 
-/// 渲染统一实时可编辑段落（所有段落同源 DirectWrite 多 Run 排版：支持段内局部粗斜/字号/颜色/荧光笔/上下标混排、首行缩进、跨段选区与实时光标）。
+/// 渲染统一实时可编辑段落（所有段落同源 DirectWrite 多 Run 排版：支持段内局部粗斜/字号/颜色/荧光笔/上下标混排、中文两端对齐、文档网格行距、首行缩进、跨段选区与实时光标）。
 fn render_live_paragraph(
     para: &ParagraphView,
     doc_editor: &Entity<PlumeDocEditor>,
     match_count: usize,
     is_focused_match: bool,
     zoom: f32,
+    doc_grid_line_pitch_pt: Option<f32>,
     theme: OfficeTheme,
 ) -> gpui::Div {
     let base_pt = (para.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
-    let base_font_px = (base_pt * 1.333 * zoom).clamp(9.0, 96.0);
-    let line_spacing_mult = if para.line_spacing_multiple > 0.5 {
+    let base_font_px = (base_pt * (96.0 / 72.0) * zoom).clamp(9.0, 96.0);
+    let line_spacing_mult = if para.line_spacing_multiple > 0.4 {
         para.line_spacing_multiple
     } else {
-        1.5
+        1.0
     };
+    let line_h = compute_word_line_height_px(
+        base_pt,
+        line_spacing_mult,
+        para.line_spacing_exact_pt,
+        para.line_spacing_at_least,
+        para.snap_to_grid,
+        doc_grid_line_pitch_pt,
+    ) * zoom;
     let exact_line_height = para
         .line_spacing_exact_pt
-        .map(|pt| px((pt * 1.333 * zoom).clamp(base_font_px + 2.0, 180.0)));
-    let line_h = exact_line_height
-        .map(f32::from)
-        .unwrap_or_else(|| (base_font_px * line_spacing_mult).max(base_font_px + 4.0));
-    let first_indent_px = (para.first_line_indent_pt * 1.333 * zoom).max(0.0);
+        .filter(|_| !para.line_spacing_at_least)
+        .map(|pt| px((pt * (96.0 / 72.0) * zoom).clamp(base_font_px * 0.9, 240.0)));
+    let first_indent_px = (para.first_line_indent_pt * (96.0 / 72.0) * zoom).max(0.0);
+    let justify = para.alignment == TextAlignKind::Justify;
     let text_align = match para.alignment {
         TextAlignKind::Center => TextAlign::Center,
         TextAlignKind::Right => TextAlign::Right,
@@ -619,8 +636,6 @@ fn render_live_paragraph(
     let mut container = div()
         .relative()
         .w_full()
-        .px_1()
-        .py(px(1.5))
         .rounded(px(2.0))
         .cursor_text()
         .font_family(para.font_family.clone())
@@ -659,9 +674,11 @@ fn render_live_paragraph(
         text: para.text.clone().into(),
         font_size: px(base_font_px),
         line_height: px(line_h),
-        line_spacing_mult,
+        line_spacing_mult: line_spacing_mult * 1.24,
         exact_line_height,
         text_align,
+        justify,
+        kinsoku: para.kinsoku,
         first_indent_px: px(first_indent_px),
         runs: render_runs,
     });

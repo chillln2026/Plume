@@ -530,7 +530,14 @@ impl PlumeWorkspace {
                         .as_ref()
                         .map(|p| p.first_line_indent_pt)
                         .unwrap_or(0.0);
-                    render_horizontal_ruler(theme, doc.zoom, doc.page_margins, left_ind, first_ind)
+                    render_horizontal_ruler(
+                        theme,
+                        doc.zoom,
+                        doc.page_width_px,
+                        doc.page_margins,
+                        left_ind,
+                        first_ind,
+                    )
                 } else {
                     div().into_any_element()
                 }

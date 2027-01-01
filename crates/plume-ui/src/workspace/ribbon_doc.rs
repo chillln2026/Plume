@@ -403,8 +403,8 @@ impl PlumeWorkspace {
                             theme,
                             |this, w, cx| {
                                 if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
-                                    d.page_margins = PageMargins::NORMAL;
-                                    this.status_hint = "已切换为常规 A4 页边距".to_string();
+                                    d.set_page_margins(PageMargins::NORMAL);
+                                    this.status_hint = "已切换为常规 A4 页边距（上下 2.54cm / 左右 3.18cm）".to_string();
                                 }
                                 this.focus_doc_editor(w, cx);
                                 cx.notify();
@@ -419,8 +419,8 @@ impl PlumeWorkspace {
                             theme,
                             |this, w, cx| {
                                 if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
-                                    d.page_margins = PageMargins::NARROW;
-                                    this.status_hint = "已切换为窄页边距（增大正文版心）".to_string();
+                                    d.set_page_margins(PageMargins::NARROW);
+                                    this.status_hint = "已切换为窄页边距（四边 1.27cm）".to_string();
                                 }
                                 this.focus_doc_editor(w, cx);
                                 cx.notify();
@@ -435,7 +435,7 @@ impl PlumeWorkspace {
                             theme,
                             |this, w, cx| {
                                 if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
-                                    d.page_margins = PageMargins::WIDE;
+                                    d.set_page_margins(PageMargins::WIDE);
                                     this.status_hint = "已切换为宽页边距（适合阅读与公文）".to_string();
                                 }
                                 this.focus_doc_editor(w, cx);

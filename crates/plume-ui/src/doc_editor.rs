@@ -11,7 +11,7 @@ use gpui::{
     StrikethroughStyle, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle,
     Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgba, size,
 };
-use plume_doc::{DocCursor, DocRange};
+use plume_doc::{DocCursor, DocRange, is_kinsoku_no_end, is_kinsoku_no_start};
 use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -155,13 +155,15 @@ pub struct DocRenderRun {
     pub y_shift: Pixels,
 }
 
-/// 混排字号视觉行内的单个已整形 Run 片段。
+/// 混排字号或两端对齐视觉行内的单个已整形 Run 片段。
 #[derive(Clone)]
 pub struct MixedSegment {
     pub byte_start: usize,
     pub byte_end: usize,
     pub x_in_line: Pixels,
     pub y_shift: Pixels,
+    /// 可选荧光笔背景色（用于两端对齐时自动桥接微字距缝隙，保持荧光笔连贯无裂纹）。
+    pub background_color: Option<Hsla>,
     pub shaped: Rc<ShapedLine>,
 }
 
@@ -1563,7 +1565,7 @@ impl gpui::Element for DocInputHookElement {
     }
 }
 
-/// 统一 Word 段落 DirectWrite 渲染元素（完整支持单段内多 Run 字符级局部混排、混排字号/上下标精确基线对齐、首行缩进、荧光笔高亮、跨段选区与实时光标）。
+/// 统一 Word 段落 DirectWrite 渲染元素（完整支持单段内多 Run 字符级局部混排、异字号/上下标底基线对齐、中文避头尾禁则、两端对齐、首行缩进、荧光笔高亮、跨段选区与实时光标）。
 pub struct DocParagraphElement {
     pub editor: Entity<PlumeDocEditor>,
     pub para_index: usize,
@@ -1575,6 +1577,10 @@ pub struct DocParagraphElement {
     /// 若段落设置了固定值行距（像素），则混排行优先遵守该行高下限。
     pub exact_line_height: Option<Pixels>,
     pub text_align: TextAlign,
+    /// 是否启用 Word / WPS 中文两端对齐（满行均匀分配剩余像素至字间/词间，末行保持左对齐）。
+    pub justify: bool,
+    /// 是否启用中文标点避头尾禁则（避免逗号、句号等避头标点孤立出现在行首）。
+    pub kinsoku: bool,
     pub first_indent_px: Pixels,
     /// 段落内所有字符级富文本 Run（按字节偏移升序覆盖整个段落）。
     pub runs: Vec<DocRenderRun>,
@@ -1612,6 +1618,8 @@ impl gpui::Element for DocParagraphElement {
         let line_height = self.line_height;
         let line_spacing_mult = self.line_spacing_mult;
         let exact_line_height = self.exact_line_height;
+        let justify = self.justify;
+        let kinsoku = self.kinsoku;
         let first_indent = self.first_indent_px;
         let runs = self.runs.clone();
 
@@ -1638,7 +1646,7 @@ impl gpui::Element for DocParagraphElement {
                     };
                 }
 
-                let total_h = if needs_mixed_size_layout(&runs, font_size) {
+                let total_h = if justify || needs_mixed_size_layout(&runs, font_size) {
                     let mixed = shape_mixed_lines(
                         &text,
                         &runs,
@@ -1648,6 +1656,8 @@ impl gpui::Element for DocParagraphElement {
                         line_height,
                         line_spacing_mult,
                         exact_line_height,
+                        justify,
+                        kinsoku,
                         width,
                         first_indent,
                         window,
@@ -1697,7 +1707,7 @@ impl gpui::Element for DocParagraphElement {
         let width = bounds.size.width.max(px(32.0));
         let (first_line, split_byte, rest_line, mixed_lines) = if self.text.is_empty() {
             (None, 0, None, None)
-        } else if needs_mixed_size_layout(&self.runs, self.font_size) {
+        } else if self.justify || needs_mixed_size_layout(&self.runs, self.font_size) {
             let mixed = shape_mixed_lines(
                 &self.text,
                 &self.runs,
@@ -1707,6 +1717,8 @@ impl gpui::Element for DocParagraphElement {
                 self.line_height,
                 self.line_spacing_mult,
                 self.exact_line_height,
+                self.justify,
+                self.kinsoku,
                 width,
                 self.first_indent_px,
                 window,
@@ -1885,7 +1897,7 @@ impl gpui::Element for DocParagraphElement {
                     ((line.line_height - line.max_ascent - line.max_descent) * 0.5).max(px(0.0));
                 let baseline_y = bounds.top() + line.y_top + line_pad_top + line.max_ascent;
 
-                for seg in &line.segments {
+                for (s_idx, seg) in line.segments.iter().enumerate() {
                     let seg_h = (seg.shaped.ascent + seg.shaped.descent).max(px(4.0));
                     let seg_origin = point(
                         line_x0 + seg.x_in_line,
@@ -1899,6 +1911,23 @@ impl gpui::Element for DocParagraphElement {
                         window,
                         cx,
                     );
+                    // 两端对齐切分的相邻同色荧光笔片段之间自动桥接微缝隙，保持荧光笔连贯无裂纹
+                    if let Some(bg) = seg.background_color
+                        && let Some(next_seg) = line.segments.get(s_idx + 1)
+                        && next_seg.background_color == Some(bg)
+                    {
+                        let gap_start = line_x0 + seg.x_in_line + seg.shaped.width();
+                        let gap_end = line_x0 + next_seg.x_in_line;
+                        if gap_end > gap_start && gap_end - gap_start < px(18.0) {
+                            window.paint_quad(fill(
+                                Bounds::from_corners(
+                                    point(gap_start, seg_origin.y),
+                                    point(gap_end, seg_origin.y + seg_h),
+                                ),
+                                bg,
+                            ));
+                        }
+                    }
                     let _ = seg.shaped.paint(
                         seg_origin,
                         seg_h,
@@ -2105,6 +2134,8 @@ fn shape_mixed_lines(
     base_line_height: Pixels,
     line_spacing_mult: f32,
     exact_line_height: Option<Pixels>,
+    justify: bool,
+    kinsoku: bool,
     width: Pixels,
     first_indent: Pixels,
     window: &Window,
@@ -2297,6 +2328,7 @@ fn shape_mixed_lines(
     };
 
     for piece in pieces {
+        let piece_bg = piece.run.background_color;
         let piece_str: SharedString = text[piece.byte_start..piece.byte_end].to_string().into();
         let mut rem_shaped =
             window
@@ -2321,6 +2353,7 @@ fn shape_mixed_lines(
                     byte_end: piece_end,
                     x_in_line: cur_x,
                     y_shift: piece.y_shift,
+                    background_color: piece_bg,
                     shaped: Rc::new(rem_shaped),
                 });
                 cur_x += shaped_w;
@@ -2340,7 +2373,7 @@ fn shape_mixed_lines(
                 cut = prev_char_boundary(rem_slice, cut);
             }
 
-            // 尽量避免从英文单词中间切断
+            // 1. 西文单词完整性：尽量避免从英文/数字单词中间硬切断
             if cut > 0
                 && cut < rem_slice.len()
                 && rem_slice[cut..]
@@ -2366,6 +2399,41 @@ fn shape_mixed_lines(
                 }
             }
 
+            // 2. 中文标点避头尾禁则（防止逗号、句号、顿号等避头标点孤立掉入下一行首，或前括号/书名号孤立留在行尾）
+            if kinsoku && cut > 0 && cut < rem_slice.len() {
+                if let Some(next_ch) = rem_slice[cut..].chars().next()
+                    && is_kinsoku_no_start(next_ch)
+                {
+                    let next_end = cut + next_ch.len_utf8();
+                    let overflow_allow = if is_cjk_justify_char(next_ch) {
+                        piece.font_size * 0.48
+                    } else {
+                        px(6.0)
+                    };
+                    if rem_shaped.x_for_index(next_end) <= rem_w + overflow_allow {
+                        // 允许避头标点按 Word/WPS `w:overflowPunct` 规则微溢出纳入当前行尾
+                        cut = next_end;
+                    } else {
+                        let back = prev_char_boundary(rem_slice, cut);
+                        if back > 0 {
+                            cut = back;
+                        }
+                    }
+                }
+                while cut > 0
+                    && rem_slice[..cut]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_kinsoku_no_end)
+                {
+                    let back = prev_char_boundary(rem_slice, cut);
+                    if back == 0 && cur_segments.is_empty() {
+                        break;
+                    }
+                    cut = back;
+                }
+            }
+
             if cut == 0 {
                 if !cur_segments.is_empty() {
                     finalize_line(&mut cur_segments, &mut lines, &mut running_y);
@@ -2386,6 +2454,7 @@ fn shape_mixed_lines(
                     byte_end: piece_end,
                     x_in_line: cur_x,
                     y_shift: piece.y_shift,
+                    background_color: piece_bg,
                     shaped: Rc::new(rem_shaped),
                 });
                 cur_x += shaped_w;
@@ -2398,6 +2467,7 @@ fn shape_mixed_lines(
                 byte_end: rem_start + cut,
                 x_in_line: cur_x,
                 y_shift: piece.y_shift,
+                background_color: piece_bg,
                 shaped: Rc::new(head_shaped),
             });
             finalize_line(&mut cur_segments, &mut lines, &mut running_y);
@@ -2408,7 +2478,168 @@ fn shape_mixed_lines(
     }
 
     finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+    if justify && lines.len() > 1 {
+        apply_justify_to_lines(text, &mut lines, width, first_indent);
+    }
     lines
+}
+
+/// 判断字符是否可在中文两端对齐（Justify）时作为字间伸展锚点（涵盖 CJK 汉字与全角中文标点）。
+#[inline]
+fn is_cjk_justify_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2A6DF
+    ) || matches!(ch, '“' | '”' | '‘' | '’' | '—' | '…' | '·')
+}
+
+/// 对非末行满行执行真正的 Word / WPS 中文与中西文混排两端对齐（零重新整形，直接切分 `ShapedLine` 并均分余量至字间与空格）。
+fn apply_justify_to_lines(
+    text: &str,
+    lines: &mut [MixedVisualLine],
+    width: Pixels,
+    first_indent: Pixels,
+) {
+    let line_count = lines.len();
+    for line in lines.iter_mut().take(line_count.saturating_sub(1)) {
+        let avail = if line.is_first_line && width > first_indent + px(28.0) {
+            (width - first_indent).max(px(24.0))
+        } else {
+            width.max(px(24.0))
+        };
+        // 扣除行末残留半角空格的不可见宽，避免中西文混排在英文单词换行处右侧虚空
+        let trailing_space_w = line
+            .segments
+            .last()
+            .and_then(|seg| {
+                let s = text.get(seg.byte_start..seg.byte_end)?;
+                let trimmed = s.trim_end_matches(' ');
+                if trimmed.len() < s.len() {
+                    Some(seg.shaped.width() - seg.shaped.x_for_index(trimmed.len()))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(px(0.0));
+        let visual_w = (line.total_width - trailing_space_w).max(px(0.0));
+        let extra = avail - visual_w;
+        if f32::from(extra) <= 0.6 || f32::from(extra) > f32::from(avail) * 0.45 {
+            continue;
+        }
+
+        // 统计本行所有可扩展槽位（汉字字间、中西文交界与 ASCII 空格；保持英文单词内部紧密不断裂）
+        let mut seg_cuts: Vec<Vec<usize>> = Vec::with_capacity(line.segments.len());
+        let mut inter_seg_expand: Vec<bool> = Vec::with_capacity(line.segments.len());
+        let mut total_slots = 0usize;
+
+        for (i, seg) in line.segments.iter().enumerate() {
+            let slice = text.get(seg.byte_start..seg.byte_end).unwrap_or("");
+            let mut cuts = Vec::new();
+            let mut prev_ch: Option<char> = None;
+            for (rel, ch) in slice.char_indices() {
+                if let Some(p) = prev_ch {
+                    let expand = p == ' ' || is_cjk_justify_char(p) || is_cjk_justify_char(ch);
+                    if expand && rel > 0 && rel < slice.len() {
+                        cuts.push(rel);
+                        total_slots += 1;
+                    }
+                }
+                prev_ch = Some(ch);
+            }
+            seg_cuts.push(cuts);
+
+            if i + 1 < line.segments.len() {
+                let next_seg = &line.segments[i + 1];
+                let left_ch = slice.chars().next_back();
+                let right_ch = text
+                    .get(next_seg.byte_start..next_seg.byte_end)
+                    .and_then(|s| s.chars().next());
+                let between = match (left_ch, right_ch) {
+                    (Some(a), Some(b)) => {
+                        a == ' ' || is_cjk_justify_char(a) || is_cjk_justify_char(b)
+                    }
+                    _ => false,
+                };
+                if between {
+                    total_slots += 1;
+                }
+                inter_seg_expand.push(between);
+            }
+        }
+
+        if total_slots == 0 {
+            continue;
+        }
+        let gap_px = (extra / total_slots as f32).min(px(14.0));
+        let old_segs = std::mem::take(&mut line.segments);
+        let mut new_segs = Vec::with_capacity(old_segs.len() + total_slots);
+        let mut x_cursor = px(0.0);
+
+        for (i, seg) in old_segs.into_iter().enumerate() {
+            let cuts = &seg_cuts[i];
+            if cuts.is_empty() {
+                let seg_w = seg.shaped.width();
+                new_segs.push(MixedSegment {
+                    byte_start: seg.byte_start,
+                    byte_end: seg.byte_end,
+                    x_in_line: x_cursor,
+                    y_shift: seg.y_shift,
+                    background_color: seg.background_color,
+                    shaped: seg.shaped,
+                });
+                x_cursor += seg_w;
+            } else {
+                let mut rem_shaped = (*seg.shaped).clone();
+                let mut prev_rel = 0usize;
+                for &rel in cuts {
+                    let step = rel.saturating_sub(prev_rel);
+                    if step == 0 || step >= rem_shaped.len() {
+                        continue;
+                    }
+                    let (head, tail) = rem_shaped.split_at(step);
+                    let head_w = head.width();
+                    new_segs.push(MixedSegment {
+                        byte_start: seg.byte_start + prev_rel,
+                        byte_end: seg.byte_start + rel,
+                        x_in_line: x_cursor,
+                        y_shift: seg.y_shift,
+                        background_color: seg.background_color,
+                        shaped: Rc::new(head),
+                    });
+                    x_cursor += head_w + gap_px;
+                    prev_rel = rel;
+                    rem_shaped = tail;
+                }
+                if seg.byte_start + prev_rel < seg.byte_end {
+                    let tail_w = rem_shaped.width();
+                    new_segs.push(MixedSegment {
+                        byte_start: seg.byte_start + prev_rel,
+                        byte_end: seg.byte_end,
+                        x_in_line: x_cursor,
+                        y_shift: seg.y_shift,
+                        background_color: seg.background_color,
+                        shaped: Rc::new(rem_shaped),
+                    });
+                    x_cursor += tail_w;
+                }
+            }
+
+            if inter_seg_expand.get(i).copied().unwrap_or(false) {
+                x_cursor += gap_px;
+            }
+        }
+
+        line.total_width = x_cursor;
+        line.segments = new_segs;
+    }
 }
 
 /// 退回至指定字节偏移之前的上一个合法 UTF-8 字符边界。

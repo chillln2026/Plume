@@ -412,14 +412,19 @@ impl IronCalcCodec {
         }
 
         // 检测因 `.xlsx` 缺少 `<v>` 缓存节点而被 IronCalc 标记为 `#ERROR!` 的公式（如 `03_small_book1.xlsx`），
-        // 仅在发现此类缺失缓存公式时触发重算，以免冲掉含 `EVALUATE` 等外部缓存值的工作簿
+        // 仅在发现此类缺失缓存公式时触发重算，以免冲掉含 `EVALUATE` 等外部缓存值的工作簿；
+        // 若该工作表不含任何公式（如纯数据大表），直接跳过千万级单元格扫描以节省数百毫秒打开耗时
         let mut needs_eval = false;
         let mut has_cf = false;
         for (s_idx, ws) in model.workbook.worksheets.iter().enumerate() {
             if !ws.conditional_formatting.is_empty() {
                 has_cf = true;
             }
-            if !needs_eval {
+            let has_formulas_in_sheet = model
+                .parsed_formulas
+                .get(s_idx)
+                .is_some_and(|f| !f.is_empty());
+            if !needs_eval && has_formulas_in_sheet {
                 for (r, c, cell) in ws.sheet_data.cells() {
                     if cell.has_formula()
                         && matches!(cell.get_type(), IcCellType::ErrorValue)

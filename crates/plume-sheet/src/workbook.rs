@@ -8,8 +8,9 @@ use ironcalc::base::cell::CellValue as IcCellValue;
 use ironcalc::base::expressions::types::Area as IcArea;
 use ironcalc::base::types::{
     Alignment as IcAlignment, Border as IcBorder, BorderItem as IcBorderItem,
-    BorderStyle as IcBorderStyle, CellType as IcCellType, Color as IcColor,
-    HorizontalAlignment as IcHAlign, Style as IcStyle, VerticalAlignment as IcVAlign,
+    BorderStyle as IcBorderStyle, Cell as IcCell, CellType as IcCellType, Color as IcColor,
+    FormulaValue as IcFormulaValue, HorizontalAlignment as IcHAlign, SpillValue as IcSpillValue,
+    Style as IcStyle, VerticalAlignment as IcVAlign,
 };
 use ironcalc::base::Model;
 use plume_core::{
@@ -62,6 +63,10 @@ pub struct SheetViewExt {
     pub merged_regions_cache: Vec<MergedRegion>,
     /// 缓存合并区域的最大跨行高度（用于二分搜索下界剪枝）。
     pub max_merge_row_span: u32,
+    /// 缓存已用数据区域最大行列索引 `(max_row, max_col)`，确保每帧滚动条与画布查询维持 $O(1)$。
+    pub used_bounds: (u32, u32),
+    /// 缓存 `row_heights_px` 中的最大行号，避免大表每帧遍历数十万自定义行高键。
+    pub max_custom_row_height_idx: u32,
 }
 
 impl Default for SheetViewExt {
@@ -82,6 +87,8 @@ impl Default for SheetViewExt {
             show_grid_lines: true,
             merged_regions_cache: Vec::new(),
             max_merge_row_span: 0,
+            used_bounds: (0, 0),
+            max_custom_row_height_idx: 0,
         }
     }
 }
@@ -106,6 +113,8 @@ pub struct WorkbookState {
     model: Model<'static>,
     /// 与各工作表一一对应的轻量 UI 视图扩展状态。
     sheet_exts: Vec<SheetViewExt>,
+    /// 工作簿数据修订版本号（每次内容/筛选/行列变更递增，用于上层 $O(1)$ 选区统计缓存命中）。
+    revision: u64,
 }
 
 impl fmt::Debug for WorkbookState {
@@ -308,11 +317,13 @@ impl WorkbookState {
             }
         }
         let count = model.workbook.worksheets.len().max(1);
+        let workbook_has_large_font = model.workbook.styles.fonts.iter().any(|f| f.sz > 13);
         let mut sheet_exts = Vec::with_capacity(count);
         for sheet_idx in 0..count {
             let mut ext = SheetViewExt::default();
             if let Ok(ws) = model.workbook.worksheet(sheet_idx as u32) {
                 ext.show_grid_lines = ws.show_grid_lines;
+                ext.used_bounds = compute_initial_used_bounds(ws);
                 for col in &ws.cols {
                     let px = excel_col_width_to_px(col.width);
                     let start = col.min.saturating_sub(1) as u32;
@@ -333,6 +344,7 @@ impl WorkbookState {
                         let px = excel_row_height_to_px(row.height);
                         if row.custom_height || (px - DEFAULT_ROW_HEIGHT_PX).abs() > 0.5 {
                             ext.row_heights_px.insert(r, px);
+                            ext.max_custom_row_height_idx = ext.max_custom_row_height_idx.max(r);
                         }
                     }
                     if row.hidden {
@@ -359,41 +371,46 @@ impl WorkbookState {
                         column_filters: FxHashMap::default(),
                     });
                 }
-                // 针对前 2000 行中的大字号单元格（如 28pt 标题），按 style_index 缓存字号查询避免重复解析样式，自动撑开行高防止竖向裁切
-                let mut explicit_custom_rows: rustc_hash::FxHashSet<u32> =
-                    rustc_hash::FxHashSet::default();
-                for row in &ws.rows {
-                    if row.custom_height && row.height > 0.0 {
-                        explicit_custom_rows.insert(row.r.saturating_sub(1) as u32);
+                // 仅当工作簿样式表存在 >13pt 大字号字体时，按行直接定位前 2000 行检查撑高，
+                // 杜绝千万单元格大表走全表 `cells()` 扫描
+                if workbook_has_large_font {
+                    let mut explicit_custom_rows: rustc_hash::FxHashSet<u32> =
+                        rustc_hash::FxHashSet::default();
+                    for row in &ws.rows {
+                        if row.r <= 2000 && row.custom_height && row.height > 0.0 {
+                            explicit_custom_rows.insert(row.r.saturating_sub(1) as u32);
+                        }
                     }
-                }
-                let mut style_sz_cache: FxHashMap<i32, i32> = FxHashMap::default();
-                for (r1, c1, cell) in ws.sheet_data.cells() {
-                    if r1 <= 0 || c1 <= 0 || r1 > 2000 {
-                        continue;
-                    }
-                    let r = (r1 - 1) as u32;
-                    let s_idx = cell.get_style();
-                    let sz = *style_sz_cache.entry(s_idx).or_insert_with(|| {
-                        model
-                            .get_style_for_cell(sheet_idx as u32, r1, c1)
-                            .map(|st| st.font.sz)
-                            .unwrap_or(11)
-                    });
-                    if sz > 13 {
-                        // 即使行带 customHeight，只要字号实际像素高度超出当前行高（如 28pt 标题），也至少撑开至完整容纳字形
-                        let min_h = if explicit_custom_rows.contains(&r) {
-                            (sz as f32 * 1.18 * 1.28 + 6.0).ceil()
-                        } else {
-                            excel_row_height_to_px(sz as f64 * 1.48)
-                        };
-                        let cur = ext
-                            .row_heights_px
-                            .get(&r)
-                            .copied()
-                            .unwrap_or(DEFAULT_ROW_HEIGHT_PX);
-                        if min_h > cur + 1.0 {
-                            ext.row_heights_px.insert(r, min_h);
+                    let mut style_sz_cache: FxHashMap<i32, i32> = FxHashMap::default();
+                    let scan_max_r1 = ((ext.used_bounds.0 + 1) as i32).min(2000);
+                    let scan_max_c1 = ((ext.used_bounds.1 + 1) as i32).clamp(1, MAX_COLS as i32);
+                    for r1 in 1..=scan_max_r1 {
+                        for (c1, cell) in ws.sheet_data.cells_in_row_between(r1, 1, scan_max_c1) {
+                            let r = (r1 - 1) as u32;
+                            let s_idx = cell.get_style();
+                            let sz = *style_sz_cache.entry(s_idx).or_insert_with(|| {
+                                model
+                                    .get_style_for_cell(sheet_idx as u32, r1, c1)
+                                    .map(|st| st.font.sz)
+                                    .unwrap_or(11)
+                            });
+                            if sz > 13 {
+                                let min_h = if explicit_custom_rows.contains(&r) {
+                                    (sz as f32 * 1.18 * 1.28 + 6.0).ceil()
+                                } else {
+                                    excel_row_height_to_px(sz as f64 * 1.48)
+                                };
+                                let cur = ext
+                                    .row_heights_px
+                                    .get(&r)
+                                    .copied()
+                                    .unwrap_or(DEFAULT_ROW_HEIGHT_PX);
+                                if min_h > cur + 1.0 {
+                                    ext.row_heights_px.insert(r, min_h);
+                                    ext.max_custom_row_height_idx =
+                                        ext.max_custom_row_height_idx.max(r);
+                                }
+                            }
                         }
                     }
                 }
@@ -403,7 +420,17 @@ impl WorkbookState {
             ext.max_merge_row_span = max_span;
             sheet_exts.push(ext);
         }
-        Self { model, sheet_exts }
+        Self {
+            model,
+            sheet_exts,
+            revision: 1,
+        }
+    }
+
+    /// 返回当前工作簿数据修订版本号（供上层 UI 缓存选区统计等派生指标）。
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 通过 `plume-io` 适配层打开 `.xlsx` / `.xls` / `.ods` 文件。
@@ -440,6 +467,7 @@ impl WorkbookState {
         {
             self.model.evaluate_conditional_formatting();
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 返回指定工作表的网格线默认显示状态（同步自 `.xlsx` `showGridLines`）。
@@ -473,7 +501,15 @@ impl WorkbookState {
         }
         self.model
             .set_user_input(sheet as u32, (row + 1) as i32, (col + 1) as i32, input.to_string())
-            .map_err(PlumeError::Formula)
+            .map_err(PlumeError::Formula)?;
+        if !input.is_empty()
+            && let Some(ext) = self.sheet_exts.get_mut(sheet)
+        {
+            ext.used_bounds.0 = ext.used_bounds.0.max(row);
+            ext.used_bounds.1 = ext.used_bounds.1.max(col);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 
     /// 写入单元格用户输入并立即驱动依赖图重算（自动同步更新 `EVALUATE` 等扩展公式及下游汇总）。
@@ -647,16 +683,99 @@ impl WorkbookState {
 
     /// 获取用于 GPU 网格画布绘制的单元格完整渲染信息（按可见视口按需查询，完整融合 IronCalc 条件格式、数据条与四周边框）。
     pub fn get_cell_render_data(&self, sheet: usize, row: u32, col: u32) -> CellRenderData {
+        let mut style_cache = FxHashMap::default();
+        self.get_cell_render_data_cached(sheet, row, col, &mut style_cache)
+    }
+
+    /// 带帧级 `style_index -> CellStyle` 缓存的高性能单元格渲染查询，显著减少百万行大表每帧数百次重复样式转换分配。
+    pub fn get_cell_render_data_cached(
+        &self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        style_cache: &mut FxHashMap<i32, CellStyle>,
+    ) -> CellRenderData {
         let r1 = (row + 1) as i32;
         let c1 = (col + 1) as i32;
         let s_idx = sheet as u32;
 
-        let cell_opt = self
-            .model
-            .workbook
-            .worksheet(s_idx)
-            .ok()
-            .and_then(|ws| ws.cell(r1, c1));
+        let ws_opt = self.model.workbook.worksheet(s_idx).ok();
+        let cell_opt = ws_opt.and_then(|ws| ws.cell(r1, c1));
+        let has_ic_cf = ws_opt.is_some_and(|ws| !ws.conditional_formatting.is_empty());
+        let has_local_cf = self
+            .sheet_exts
+            .get(sheet)
+            .is_some_and(|e| !e.cf_rules.is_empty());
+
+        // 快速路径：无 IronCalc 条件格式且无本地条件格式时，按 `style_index` 复用帧级样式缓存
+        if !has_ic_cf && !has_local_cf {
+            let style_idx = match &cell_opt {
+                Some(cell) => cell.get_style(),
+                None => ws_opt.map(|ws| ws.get_style(r1, c1)).unwrap_or(0),
+            };
+            if cell_opt.is_none() && style_idx == 0 {
+                return CellRenderData::default();
+            }
+            let style = style_cache.entry(style_idx).or_insert_with(|| {
+                let ic_style = self
+                    .model
+                    .get_style_for_cell(s_idx, r1, c1)
+                    .unwrap_or_default();
+                ic_style_to_plume(&ic_style, &self.model.workbook.theme)
+            });
+            if cell_opt.is_none() && style.fill_color.is_none() && style.borders.is_empty() {
+                return CellRenderData::default();
+            }
+            let (formatted, is_numeric, is_error, has_formula) = if let Some(cell) = cell_opt {
+                let formatted = self
+                    .model
+                    .get_formatted_cell(s_idx, r1, c1)
+                    .unwrap_or(ironcalc::base::FormattedCell {
+                        text: String::new(),
+                        color: None,
+                    });
+                let cell_type = cell.get_type();
+                let has_formula = cell.has_formula();
+                let is_numeric =
+                    matches!(cell_type, IcCellType::Number) && !formatted.text.is_empty();
+                let is_error = matches!(cell_type, IcCellType::ErrorValue);
+                (formatted, is_numeric, is_error, has_formula)
+            } else {
+                (
+                    ironcalc::base::FormattedCell {
+                        text: String::new(),
+                        color: None,
+                    },
+                    false,
+                    false,
+                    false,
+                )
+            };
+            let text_color = formatted
+                .color
+                .as_deref()
+                .and_then(ColorRgb::from_hex)
+                .or(style.text_color);
+            return CellRenderData {
+                text: formatted.text,
+                is_numeric,
+                is_error,
+                has_formula,
+                font_family: style.font_family.clone(),
+                font_size_pt: style.font_size_pt(),
+                bold: style.bold,
+                italic: style.italic,
+                underline: style.underline,
+                strikethrough: style.strikethrough,
+                text_color,
+                fill_color: style.fill_color,
+                data_bar: None,
+                h_align: style.h_align,
+                v_align: style.v_align,
+                wrap_text: style.wrap_text,
+                borders: style.borders,
+            };
+        }
 
         let ext_style = self.model.get_extended_style_for_cell(s_idx, r1, c1).ok();
 
@@ -670,10 +789,6 @@ impl WorkbookState {
                     || es.style.border.bottom.is_some()
                     || es.style.border.left.is_some()
             });
-            let has_local_cf = self
-                .sheet_exts
-                .get(sheet)
-                .is_some_and(|e| !e.cf_rules.is_empty());
             if !has_ext_visual && !has_local_cf {
                 return CellRenderData::default();
             }
@@ -891,6 +1006,7 @@ impl WorkbookState {
             .unmerge_cells(&area)
             .map_err(PlumeError::Document)?;
         self.refresh_merges_cache(sheet);
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -919,6 +1035,7 @@ impl WorkbookState {
                 ext.auto_filter = None;
                 ext.filtered_rows.clear();
             }
+            self.revision = self.revision.wrapping_add(1);
             return false;
         }
 
@@ -962,6 +1079,7 @@ impl WorkbookState {
             }
             ext.filtered_rows.clear();
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 收集自动筛选区域内某列的去重显示值（用于筛选下拉列表）。
@@ -1003,6 +1121,7 @@ impl WorkbookState {
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
             ext.filtered_rows = hidden;
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 探测指定表头下方连续非空数据区域的末行索引（遇到整行皆空即停止，符合 Excel/WPS 连续表区域规则）。
@@ -1326,6 +1445,7 @@ impl WorkbookState {
         if sheet < self.sheet_exts.len() {
             self.sheet_exts.remove(sheet);
         }
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -1354,24 +1474,29 @@ impl WorkbookState {
             .set_column_width(sheet as u32, (col + 1) as i32, clamped as f64);
     }
 
-    /// 双击列分隔线时按列内全部非空单元格内容自动适配最佳列宽（跳过跨多列合并标题，返回调整后像素宽）。
+    /// 双击列分隔线时按列内代表性非空单元格内容自动适配最佳列宽（对十万行大表限幅采样，避免全表扫描卡顿）。
     pub fn auto_fit_col_width(&mut self, sheet: usize, col: u32) -> f32 {
         let merges = self.merged_regions(sheet);
+        let (ub_r, _) = self.used_bounds(sheet);
         let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
             return self.col_width_px(sheet, col);
         };
         let target_c1 = (col + 1) as i32;
-        let rows: Vec<u32> = ws
-            .sheet_data
-            .cells()
-            .filter_map(|(r1, c1, _)| {
-                if c1 == target_c1 && r1 > 0 {
-                    Some((r1 - 1) as u32)
-                } else {
-                    None
+        let mut rows: Vec<u32> = Vec::new();
+        let head_limit = ub_r.min(4000);
+        for r in 0..=head_limit {
+            if ws.sheet_data.cell((r + 1) as i32, target_c1).is_some() {
+                rows.push(r);
+            }
+        }
+        if ub_r > head_limit {
+            let tail_start = ub_r.saturating_sub(256).max(head_limit + 1);
+            for r in tail_start..=ub_r {
+                if ws.sheet_data.cell((r + 1) as i32, target_c1).is_some() {
+                    rows.push(r);
                 }
-            })
-            .collect();
+            }
+        }
 
         let mut max_w = 56.0f32;
         for r in rows {
@@ -1411,13 +1536,13 @@ impl WorkbookState {
             .is_some_and(|ext| !ext.col_widths_px.is_empty() || !ext.hidden_cols.is_empty())
     }
 
-    /// 返回当前工作表自定义行高所覆盖的最大行号（无自定义行高时返回 `0`）。
+    /// 返回当前工作表自定义行高所覆盖的最大行号（无自定义行高时返回 `0`，O(1) 缓存查询）。
     #[inline]
     pub fn max_custom_row(&self, sheet: usize) -> u32 {
         self.sheet_exts
             .get(sheet)
             .map(|ext| {
-                let m1 = ext.row_heights_px.keys().copied().max().unwrap_or(0);
+                let m1 = ext.max_custom_row_height_idx;
                 let m2 = ext.hidden_rows.max().unwrap_or(0);
                 let m3 = ext.filtered_rows.max().unwrap_or(0);
                 m1.max(m2).max(m3)
@@ -1444,13 +1569,14 @@ impl WorkbookState {
         let clamped = height_px.clamp(16.0, 400.0);
         if let Some(ext) = self.sheet_exts.get_mut(sheet) {
             ext.row_heights_px.insert(row, clamped);
+            ext.max_custom_row_height_idx = ext.max_custom_row_height_idx.max(row);
         }
         let _ = self
             .model
             .set_row_height(sheet as u32, (row + 1) as i32, clamped as f64);
     }
 
-    /// 双击行分隔线时按该行最大字号与自动换行行数自动适配最佳行高。
+    /// 双击行分隔线时按该行最大字号与自动换行行数自动适配最佳行高（直接 O(列数) 定位单行，绝不扫描全表）。
     pub fn auto_fit_row_height(&mut self, sheet: usize, row: u32) -> f32 {
         let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
             return self.row_height_px(sheet, row);
@@ -1458,14 +1584,9 @@ impl WorkbookState {
         let target_r1 = (row + 1) as i32;
         let cols: Vec<u32> = ws
             .sheet_data
-            .cells()
-            .filter_map(|(r1, c1, _)| {
-                if r1 == target_r1 && c1 > 0 {
-                    Some((c1 - 1) as u32)
-                } else {
-                    None
-                }
-            })
+            .columns_in_row(target_r1)
+            .into_iter()
+            .filter_map(|c1| (c1 > 0).then_some((c1 - 1) as u32))
             .collect();
 
         let mut max_h = DEFAULT_ROW_HEIGHT_PX;
@@ -1507,6 +1628,7 @@ impl WorkbookState {
         let _ = self
             .model
             .set_row_hidden(sheet as u32, (row + 1) as i32, hidden);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 判断指定行是否可见。
@@ -1544,9 +1666,13 @@ impl WorkbookState {
 
     /// 在指定行上方插入若干空白行并自动平移下方公式与引用。
     pub fn insert_rows(&mut self, sheet: usize, row: u32, count: u32) -> PlumeResult<()> {
+        let n = count.max(1);
         self.model
-            .insert_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
+            .insert_rows(sheet as u32, (row + 1) as i32, n as i32)
             .map_err(PlumeError::Document)?;
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.used_bounds.0 = ext.used_bounds.0.saturating_add(n);
+        }
         self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
@@ -1554,9 +1680,13 @@ impl WorkbookState {
 
     /// 删除指定起始行起的若干行并自动重算依赖公式。
     pub fn delete_rows(&mut self, sheet: usize, row: u32, count: u32) -> PlumeResult<()> {
+        let n = count.max(1);
         self.model
-            .delete_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
+            .delete_rows(sheet as u32, (row + 1) as i32, n as i32)
             .map_err(PlumeError::Document)?;
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.used_bounds.0 = ext.used_bounds.0.saturating_sub(n);
+        }
         self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
@@ -1564,9 +1694,13 @@ impl WorkbookState {
 
     /// 在指定列左侧插入若干空白列并自动平移右侧公式与引用。
     pub fn insert_columns(&mut self, sheet: usize, col: u32, count: u32) -> PlumeResult<()> {
+        let n = count.max(1);
         self.model
-            .insert_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
+            .insert_columns(sheet as u32, (col + 1) as i32, n as i32)
             .map_err(PlumeError::Document)?;
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.used_bounds.1 = ext.used_bounds.1.saturating_add(n);
+        }
         self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
@@ -1574,9 +1708,13 @@ impl WorkbookState {
 
     /// 删除指定起始列起的若干列并自动重算依赖公式。
     pub fn delete_columns(&mut self, sheet: usize, col: u32, count: u32) -> PlumeResult<()> {
+        let n = count.max(1);
         self.model
-            .delete_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
+            .delete_columns(sheet as u32, (col + 1) as i32, n as i32)
             .map_err(PlumeError::Document)?;
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.used_bounds.1 = ext.used_bounds.1.saturating_sub(n);
+        }
         self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
@@ -1595,6 +1733,9 @@ impl WorkbookState {
         }
         for r in rows {
             let _ = self.model.set_row_hidden(sheet as u32, (r + 1) as i32, false);
+        }
+        if count > 0 {
+            self.revision = self.revision.wrapping_add(1);
         }
         count
     }
@@ -1757,12 +1898,14 @@ impl WorkbookState {
     }
 
     /// 全表查找包含指定关键字的所有单元格坐标（按先行后列排序，用于表格 `Ctrl+F` 定位）。
+    /// 对百万行大表采用共享字符串预匹配 + 直接匹配 `Cell` 载荷 + 上限截断，避免千万次格式化与字符串分配导致卡死。
     pub fn find_all_matching_cells(
         &self,
         sheet: usize,
         query: &str,
         case_sensitive: bool,
     ) -> Vec<CellCoord> {
+        const MAX_FIND_HITS: usize = 5_000;
         if query.is_empty() {
             return Vec::new();
         }
@@ -1774,82 +1917,174 @@ impl WorkbookState {
         } else {
             query.to_lowercase()
         };
-        let mut hits: Vec<CellCoord> = ws
-            .sheet_data
-            .cells()
-            .filter_map(|(r1, c1, _)| {
-                if r1 <= 0 || c1 <= 0 {
-                    return None;
+        let matches_str = |s: &str| -> bool {
+            if case_sensitive {
+                s.contains(&needle)
+            } else {
+                s.to_lowercase().contains(&needle)
+            }
+        };
+
+        // 预先对共享字符串表做一次性匹配判定，避免数百万单元格对相同共享字符串重复做 `to_lowercase()`
+        let shared_strings = &self.model.workbook.shared_strings;
+        let ss_match: Vec<bool> = shared_strings.iter().map(|s| matches_str(s)).collect();
+        let true_hit = matches_str("TRUE");
+        let false_hit = matches_str("FALSE");
+        let needle_has_digit_or_sign = needle
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E' | b','));
+
+        let mut hits = Vec::new();
+        for (r1, c1, cell) in ws.sheet_data.cells() {
+            if r1 <= 0 || c1 <= 0 {
+                continue;
+            }
+            let r = (r1 - 1) as u32;
+            let c = (c1 - 1) as u32;
+            let matched = match cell.as_ref() {
+                IcCell::EmptyCell { .. } => false,
+                IcCell::SharedString { si, .. } => {
+                    ss_match.get(*si as usize).copied().unwrap_or(false)
                 }
-                let r = (r1 - 1) as u32;
-                let c = (c1 - 1) as u32;
-                let disp = self.get_display_text(sheet, r, c);
-                let raw = self.get_cell_input(sheet, r, c);
-                let matched = if case_sensitive {
-                    disp.contains(&needle) || raw.contains(&needle)
-                } else {
-                    disp.to_lowercase().contains(&needle) || raw.to_lowercase().contains(&needle)
-                };
-                matched.then_some(CellCoord::new(r, c))
-            })
-            .collect();
-        hits.sort_by_key(|c| (c.row, c.col));
+                IcCell::BooleanCell { v, .. } => {
+                    if *v {
+                        true_hit
+                    } else {
+                        false_hit
+                    }
+                }
+                IcCell::NumberCell { v, .. } => {
+                    if !needle_has_digit_or_sign {
+                        false
+                    } else {
+                        let s = v.to_string();
+                        if matches_str(&s) {
+                            true
+                        } else {
+                            let disp = self.get_display_text(sheet, r, c);
+                            matches_str(&disp)
+                        }
+                    }
+                }
+                IcCell::ErrorCell { .. }
+                | IcCell::CellFormula { .. }
+                | IcCell::ArrayFormula { .. }
+                | IcCell::SpillCell { .. } => {
+                    let disp = self.get_display_text(sheet, r, c);
+                    if matches_str(&disp) {
+                        true
+                    } else {
+                        let raw = self.get_cell_input(sheet, r, c);
+                        matches_str(&raw)
+                    }
+                }
+            };
+            if matched {
+                hits.push(CellCoord::new(r, c));
+                if hits.len() >= MAX_FIND_HITS {
+                    break;
+                }
+            }
+        }
         hits
     }
 
-    /// 计算工作表已用数据区域的最大行列索引 `(max_row, max_col)`（用于 `Ctrl+A` 全选与滚动条范围动态计算）。
+    /// 返回工作表已用数据区域的最大行列索引 `(max_row, max_col)`（O(1) 缓存读取，用于 `Ctrl+A` 全选与滚动条范围动态计算）。
+    #[inline]
     pub fn used_bounds(&self, sheet: usize) -> (u32, u32) {
-        let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
-            return (0, 0);
-        };
-        let mut max_r = 0u32;
-        let mut max_c = 0u32;
-        for (r1, c1, _) in ws.sheet_data.cells() {
-            if r1 > 0 {
-                max_r = max_r.max((r1 - 1) as u32);
-            }
-            if c1 > 0 {
-                max_c = max_c.max((c1 - 1) as u32);
-            }
-        }
-        (max_r, max_c)
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.used_bounds)
+            .unwrap_or((0, 0))
     }
 
-    /// 实时统计选中区域的计数、求和与平均值（大选区自动采用 Rayon 并行规约）。
+    /// 实时统计选中区域的计数、求和与平均值（按选区闭区间直接 O(选区行列) 定点访问，大选区自动 Rayon 并行规约，绝不扫描未选中区域）。
     pub fn selection_stats(&self, sheet: usize, range: CellRange) -> SelectionStats {
         let (tl, br) = range.normalized();
+        let (ub_r, ub_c) = self.used_bounds(sheet);
+        if tl.row > ub_r || tl.col > ub_c {
+            return SelectionStats::default();
+        }
         let Ok(ws) = self.model.workbook.worksheet(sheet as u32) else {
             return SelectionStats::default();
         };
+        let eff_br_row = br.row.min(ub_r);
+        let eff_br_col = br.col.min(ub_c);
+        let c1_start = (tl.col + 1) as i32;
+        let c1_end = (eff_br_col + 1) as i32;
+        let shared_strings = &self.model.workbook.shared_strings;
 
-        let coords: Vec<(i32, i32)> = ws
-            .sheet_data
-            .cells()
-            .filter_map(|(r1, c1, _)| {
-                let r0 = (r1 - 1) as u32;
-                let c0 = (c1 - 1) as u32;
-                if r0 >= tl.row
-                    && r0 <= br.row
-                    && c0 >= tl.col
-                    && c0 <= br.col
-                    && self.is_row_visible(sheet, r0)
-                {
-                    Some((r1, c1))
-                } else {
-                    None
+        let eval_row = |r0: u32| -> (usize, usize, f64) {
+            if !self.is_row_visible(sheet, r0) {
+                return (0, 0, 0.0);
+            }
+            let r1 = (r0 + 1) as i32;
+            // 纯数值连续行零拷贝切片快路径
+            if let Some(nums) = ws.sheet_data.numbers_in_row_between(r1, c1_start, c1_end) {
+                let n = nums.len();
+                let s: f64 = nums.iter().copied().sum();
+                return (n, n, s);
+            }
+            let mut count = 0usize;
+            let mut numeric_count = 0usize;
+            let mut sum = 0.0f64;
+            for (_, cell) in ws.sheet_data.cells_in_row_between(r1, c1_start, c1_end) {
+                match cell.as_ref() {
+                    IcCell::NumberCell { v, .. } => {
+                        count += 1;
+                        numeric_count += 1;
+                        sum += *v;
+                    }
+                    IcCell::BooleanCell { .. } => {
+                        count += 1;
+                    }
+                    IcCell::SharedString { si, .. } => {
+                        if shared_strings
+                            .get(*si as usize)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            count += 1;
+                        }
+                    }
+                    IcCell::CellFormula { v, .. } | IcCell::ArrayFormula { v, .. } => match v {
+                        IcFormulaValue::Number(n) => {
+                            count += 1;
+                            numeric_count += 1;
+                            sum += *n;
+                        }
+                        IcFormulaValue::Text(s) if !s.is_empty() => {
+                            count += 1;
+                        }
+                        IcFormulaValue::Boolean(_) => {
+                            count += 1;
+                        }
+                        _ => {}
+                    },
+                    IcCell::SpillCell { v, .. } => match v {
+                        IcSpillValue::Number(n) => {
+                            count += 1;
+                            numeric_count += 1;
+                            sum += *n;
+                        }
+                        IcSpillValue::Text(s) if !s.is_empty() => {
+                            count += 1;
+                        }
+                        IcSpillValue::Boolean(_) => {
+                            count += 1;
+                        }
+                        _ => {}
+                    },
+                    IcCell::EmptyCell { .. } | IcCell::ErrorCell { .. } => {}
                 }
-            })
-            .collect();
+            }
+            (count, numeric_count, sum)
+        };
 
-        let (count, numeric_count, sum) = if coords.len() >= 4096 {
-            coords
-                .par_iter()
-                .map(|&(r1, c1)| match self.model.get_cell_value_by_index(sheet as u32, r1, c1) {
-                    Ok(IcCellValue::Number(n)) => (1usize, 1usize, n),
-                    Ok(IcCellValue::String(s)) if !s.is_empty() => (1, 0, 0.0),
-                    Ok(IcCellValue::Boolean(_)) => (1, 0, 0.0),
-                    _ => (0, 0, 0.0),
-                })
+        let row_span = eff_br_row - tl.row + 1;
+        let (count, numeric_count, sum) = if row_span >= 2048 {
+            (tl.row..=eff_br_row)
+                .into_par_iter()
+                .map(eval_row)
                 .reduce(
                     || (0usize, 0usize, 0.0f64),
                     |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
@@ -1858,24 +2093,11 @@ impl WorkbookState {
             let mut count = 0usize;
             let mut numeric_count = 0usize;
             let mut sum = 0.0f64;
-            for (r1, c1) in coords {
-                if let Ok(val) = self.model.get_cell_value_by_index(sheet as u32, r1, c1) {
-                    match val {
-                        IcCellValue::None => {}
-                        IcCellValue::Number(n) => {
-                            count += 1;
-                            numeric_count += 1;
-                            sum += n;
-                        }
-                        IcCellValue::String(s) if !s.is_empty() => {
-                            count += 1;
-                        }
-                        IcCellValue::Boolean(_) => {
-                            count += 1;
-                        }
-                        _ => {}
-                    }
-                }
+            for r0 in tl.row..=eff_br_row {
+                let (c, nc, s) = eval_row(r0);
+                count += c;
+                numeric_count += nc;
+                sum += s;
             }
             (count, numeric_count, sum)
         };
@@ -2146,6 +2368,49 @@ fn ic_style_to_plume(ic: &IcStyle, theme: &ironcalc::base::types::Theme) -> Cell
         borders,
         number_format: num_fmt,
     }
+}
+
+/// 从 IronCalc 工作表的 `<dimension>` 或稀疏行索引快速计算初始 `(max_row, max_col)`，避免大表全量遍历千万单元格。
+fn compute_initial_used_bounds(ws: &ironcalc::base::types::Worksheet) -> (u32, u32) {
+    let dim_trimmed = ws.dimension.trim();
+    if let Some((_, (r1, c1))) = parse_range_ref(dim_trimmed)
+        && (r1 > 0 || c1 > 0)
+    {
+        return (r1, c1);
+    }
+    if let Some((r, c)) = parse_cell_ref(dim_trimmed)
+        && (r > 0 || c > 0)
+    {
+        return (r, c);
+    }
+    if ws.sheet_data.is_empty() {
+        return (0, 0);
+    }
+    let rows = ws.sheet_data.rows();
+    let max_r = rows.last().copied().unwrap_or(1).saturating_sub(1) as u32;
+    let mut max_c = 0u32;
+    if rows.len() <= 4096 {
+        for r1 in rows {
+            if let Some(&c1) = ws.sheet_data.columns_in_row(r1).last()
+                && c1 > 0
+            {
+                max_c = max_c.max((c1 - 1) as u32);
+            }
+        }
+    } else {
+        // 缺失 <dimension> 的超大规模工作表：采样首尾与均匀步长行，控制在 1ms 内完成
+        let step = (rows.len() / 256).max(1);
+        for (i, &r1) in rows.iter().enumerate() {
+            if i < 256 || i + 256 >= rows.len() || i % step == 0 {
+                if let Some(&c1) = ws.sheet_data.columns_in_row(r1).last()
+                    && c1 > 0
+                {
+                    max_c = max_c.max((c1 - 1) as u32);
+                }
+            }
+        }
+    }
+    (max_r, max_c)
 }
 
 /// 从 IronCalc 构造按 `(start_row, start_col)` 排序的合并区域缓存与最大跨行数。

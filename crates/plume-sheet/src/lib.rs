@@ -494,4 +494,107 @@ mod tests {
         let vis_miss = doc.merged_regions_in_viewport(100, 120, 0, 10);
         assert!(vis_miss.is_empty());
     }
+
+    #[test]
+    fn cached_used_bounds_and_selection_stats_track_mutations() {
+        let mut doc = SheetDocument::new_blank("大表性能缓存.xlsx").unwrap();
+        assert_eq!(doc.state.used_bounds(0), (0, 0));
+
+        doc.commit_cell_edit(CellCoord::new(0, 0), "10").unwrap();
+        doc.commit_cell_edit(CellCoord::new(2, 3), "30").unwrap();
+        assert_eq!(doc.state.used_bounds(0), (2, 3));
+
+        doc.selection = CellRange::new(CellCoord::new(0, 0), CellCoord::new(2, 3));
+        let st1 = doc.selection_stats();
+        assert_eq!(st1.count, 2);
+        assert_eq!(st1.numeric_count, 2);
+        assert!((st1.sum - 40.0).abs() < 1e-6);
+
+        // 隐藏行后修订号递增，缓存自动失效并重新统计
+        doc.state.set_row_hidden(0, 2, true);
+        let st2 = doc.selection_stats();
+        assert_eq!(st2.count, 1);
+        assert!((st2.sum - 10.0).abs() < 1e-6);
+
+        // 取消隐藏后恢复
+        doc.state.unhide_all_rows(0);
+        let st3 = doc.selection_stats();
+        assert_eq!(st3.count, 2);
+        assert!((st3.sum - 40.0).abs() < 1e-6);
+
+        // 缓存样式查询与非缓存路径一致
+        let mut style_cache = rustc_hash::FxHashMap::default();
+        let cached_rd = doc.cell_render_data_cached(2, 3, &mut style_cache);
+        let plain_rd = doc.cell_render_data(2, 3);
+        assert_eq!(cached_rd.text, plain_rd.text);
+        assert_eq!(cached_rd.is_numeric, plain_rd.is_numeric);
+
+        // 插入/删除行列自动同步已用边界缓存
+        doc.state.insert_rows(0, 0, 5).unwrap();
+        assert_eq!(doc.state.used_bounds(0), (7, 3));
+        doc.state.delete_rows(0, 0, 5).unwrap();
+        assert_eq!(doc.state.used_bounds(0), (2, 3));
+    }
+
+    #[test]
+    #[ignore = "手工基准测试：需本地 test/xlsx/21_stress_easyexcel_large07_77MB.xlsx"]
+    fn bench_large_77mb_xlsx_interactive_latency() {
+        let path = std::path::Path::new(
+            r"c:\Users\Administrator\Documents\GitHub\Plume\test\xlsx\21_stress_easyexcel_large07_77MB.xlsx",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut doc = SheetDocument::open(path).expect("open 77MB xlsx");
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let ub = doc.state.used_bounds(0);
+        let ub_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+
+        doc.active_cell = CellCoord::new(18, 7);
+        doc.selection = CellRange::single(CellCoord::new(18, 7));
+        let t2 = std::time::Instant::now();
+        let st_single = doc.selection_stats();
+        let st_single_us = t2.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t3 = std::time::Instant::now();
+        let st_single_cached = doc.selection_stats();
+        let st_cached_us = t3.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(st_single, st_single_cached);
+
+        let t4 = std::time::Instant::now();
+        let mut style_cache = rustc_hash::FxHashMap::default();
+        let mut non_empty = 0usize;
+        for r in 0..40u32 {
+            for c in 0..16u32 {
+                if !doc.cell_render_data_cached(r, c, &mut style_cache).text.is_empty() {
+                    non_empty += 1;
+                }
+            }
+        }
+        let vp_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        let t5 = std::time::Instant::now();
+        let mcr = doc.state.max_custom_row(0);
+        let mcr_us = t5.elapsed().as_secs_f64() * 1_000_000.0;
+
+        doc.selection = CellRange::new(CellCoord::new(0, 0), CellCoord::new(ub.0, ub.1));
+        let t6 = std::time::Instant::now();
+        let st_all = doc.selection_stats();
+        let st_all_ms = t6.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "77MB BENCH => open={open_ms:.1}ms, used_bounds={ub:?} ({ub_us:.2}us), \
+             max_custom_row={mcr} ({mcr_us:.2}us), 1x1 stats={st_single_us:.2}us (cached={st_cached_us:.2}us), \
+             viewport_40x16={vp_ms:.2}ms (non_empty={non_empty}), Ctrl+A stats(count={})={st_all_ms:.1}ms",
+            st_all.count
+        );
+
+        assert_eq!(ub, (464510, 24));
+        assert!(ub_us < 1000.0);
+        assert!(st_single_us < 5000.0);
+        assert!(vp_ms < 25.0);
+    }
 }

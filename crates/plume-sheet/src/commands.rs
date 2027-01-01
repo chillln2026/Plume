@@ -1,5 +1,6 @@
 //! 电子表格可撤销命令集与面向上层 UI 的 [`SheetDocument`] 文档控制器。
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -236,6 +237,8 @@ pub struct SheetDocument {
     pub view_mode: SheetViewMode,
     /// 视觉护眼主题（默认白底 / 护眼豆沙绿 / 夜间模式）。
     pub visual_theme: SheetVisualTheme,
+    /// 选区状态栏统计缓存 `(sheet_idx, selection, workbook_revision, stats)`，避免每帧重算（且保持 `Send`）。
+    stats_cache: Cell<Option<(usize, CellRange, u64, SelectionStats)>>,
 }
 
 impl SheetDocument {
@@ -259,12 +262,17 @@ impl SheetDocument {
     pub fn open(path: impl AsRef<Path>) -> PlumeResult<Self> {
         let path = path.as_ref();
         let state = WorkbookState::open_file(path)?;
+        Ok(Self::from_opened_state(state, path.to_path_buf()))
+    }
+
+    /// 由后台线程已加载完成的 [`WorkbookState`] 在 UI 主线程零开销组装为 [`SheetDocument`]。
+    pub fn from_opened_state(state: WorkbookState, path: PathBuf) -> Self {
         let title = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("未命名表格.xlsx")
             .to_string();
-        Ok(Self::from_state(state, title, Some(path.to_path_buf())))
+        Self::from_state(state, title, Some(path))
     }
 
     fn from_state(state: WorkbookState, title: String, file_path: Option<PathBuf>) -> Self {
@@ -293,6 +301,7 @@ impl SheetDocument {
             show_formulas: false,
             view_mode: SheetViewMode::Normal,
             visual_theme: SheetVisualTheme::Default,
+            stats_cache: Cell::new(None),
         }
     }
 
@@ -1311,13 +1320,41 @@ impl SheetDocument {
         data
     }
 
+    /// 带帧级样式缓存的单元格渲染查询（供虚拟化画布单帧批量采样复用样式转换结果）。
+    pub fn cell_render_data_cached(
+        &self,
+        row: u32,
+        col: u32,
+        style_cache: &mut FxHashMap<i32, CellStyle>,
+    ) -> CellRenderData {
+        let mut data =
+            self.state
+                .get_cell_render_data_cached(self.active_sheet, row, col, style_cache);
+        if self.show_formulas && data.has_formula {
+            data.text = self.state.get_cell_input(self.active_sheet, row, col);
+            data.h_align = HorizontalAlign::Left;
+        }
+        data
+    }
+
     /// 查询全部工作表摘要。
     pub fn sheets_meta(&self) -> Vec<SheetMetaInfo> {
         self.state.sheets_meta()
     }
 
-    /// 计算当前选区状态栏统计指标。
+    /// 计算当前选区状态栏统计指标（按 `(active_sheet, selection, revision)` 走 O(1) 缓存，避免每帧重复扫描）。
     pub fn selection_stats(&self) -> SelectionStats {
-        self.state.selection_stats(self.active_sheet, self.selection)
+        let rev = self.state.revision();
+        if let Some((s, sel, cached_rev, stats)) = self.stats_cache.get()
+            && s == self.active_sheet
+            && sel == self.selection
+            && cached_rev == rev
+        {
+            return stats;
+        }
+        let stats = self.state.selection_stats(self.active_sheet, self.selection);
+        self.stats_cache
+            .set(Some((self.active_sheet, self.selection, rev, stats)));
+        stats
     }
 }

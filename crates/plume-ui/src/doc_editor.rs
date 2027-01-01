@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
-    LayoutId, PaintQuad, Pixels, Point, SharedString, Size, StrikethroughStyle, Style, TextAlign,
-    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
-    point, prelude::*, px, relative, rgba, size,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
+    KeyBinding, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Size,
+    StrikethroughStyle, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle,
+    Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgba, size,
 };
 use plume_doc::{DocCursor, DocRange};
 use rustc_hash::FxHashMap;
@@ -132,7 +132,54 @@ pub enum DocEditorEvent {
     Escape,
 }
 
-/// 单段经过 GPUI DirectWrite 整形后的屏幕布局快照（支持首行缩进二段式精确排版与双向坐标映射）。
+/// 段落内单个字符级样式片段（直接映射到 DirectWrite `TextRun` 或混排字号 `ShapedLine`）。
+#[derive(Clone, Debug)]
+pub struct DocRenderRun {
+    /// 在段落完整文本中的起始 UTF-8 字节偏移。
+    pub byte_start: usize,
+    /// 在段落完整文本中的结束 UTF-8 字节偏移。
+    pub byte_end: usize,
+    /// 字体族、字重（粗体）与字形（斜体）。
+    pub font: Font,
+    /// 有效渲染字号（已叠加缩放比例与上下标缩放）。
+    pub font_size: Pixels,
+    /// 字符前景色（已适配夜间护眼反转及隐藏透明度）。
+    pub color: Hsla,
+    /// 可选荧光笔背景色（已适配夜间柔化）。
+    pub background_color: Option<Hsla>,
+    /// 可选下划线线型。
+    pub underline: Option<UnderlineStyle>,
+    /// 可选删除线样式。
+    pub strikethrough: Option<StrikethroughStyle>,
+    /// 垂直基线偏移（正值下沉/下标，负值上浮/上标，像素）。
+    pub y_shift: Pixels,
+}
+
+/// 混排字号视觉行内的单个已整形 Run 片段。
+#[derive(Clone)]
+pub struct MixedSegment {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub x_in_line: Pixels,
+    pub y_shift: Pixels,
+    pub shaped: Rc<ShapedLine>,
+}
+
+/// 混排字号/上下标场景下的单条视觉折行（行内不同字号片段共享精确底基线对齐）。
+#[derive(Clone)]
+pub struct MixedVisualLine {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub y_top: Pixels,
+    pub line_height: Pixels,
+    pub max_ascent: Pixels,
+    pub max_descent: Pixels,
+    pub total_width: Pixels,
+    pub is_first_line: bool,
+    pub segments: Vec<MixedSegment>,
+}
+
+/// 单段经过 GPUI DirectWrite 整形后的屏幕布局快照（支持统一字号多 Run 与混排字号/上下标精确基线对齐及双向坐标映射）。
 #[derive(Clone)]
 pub struct ParaLayoutSnapshot {
     pub bounds: Bounds<Pixels>,
@@ -140,12 +187,14 @@ pub struct ParaLayoutSnapshot {
     pub text_align: TextAlign,
     pub first_indent_px: Pixels,
     pub text: SharedString,
-    /// 首行缩进且发生折行时，首行对应的 `WrappedLine`。
+    /// 首行缩进且发生折行时，首行对应的 `WrappedLine`（同字号多 Run 快速路径）。
     pub first_line: Option<Rc<WrappedLine>>,
     /// 首行结束的 UTF-8 字节边界（`0` 表示未拆分，整段由 `rest_line` 渲染）。
     pub split_byte: usize,
-    /// 剩余文本（或未拆分时的整段文本）对应的 `WrappedLine`。
+    /// 剩余文本（或未拆分时的整段文本）对应的 `WrappedLine`（同字号多 Run 快速路径）。
     pub rest_line: Option<Rc<WrappedLine>>,
+    /// 当段内存在不同字号或上下标/位置偏移时启用的逐行混排快照。
+    pub mixed_lines: Option<Vec<MixedVisualLine>>,
 }
 
 impl ParaLayoutSnapshot {
@@ -160,6 +209,11 @@ impl ParaLayoutSnapshot {
                 px(0.0),
             );
             return point(self.first_indent_px + align_off, px(0.0));
+        }
+
+        if let Some(ref lines) = self.mixed_lines {
+            let (pt, _, _) = self.mixed_caret_metrics(lines, clamped);
+            return pt;
         }
 
         if let Some(ref first) = self.first_line {
@@ -207,6 +261,59 @@ impl ParaLayoutSnapshot {
         point(self.first_indent_px, px(0.0))
     }
 
+    /// 返回指定偏移所在视觉行的 `(局部左上坐标, 行高, 该位置字号)`，用于混排字号下的精确光标绘制与选区包围框。
+    pub fn caret_metrics_for_offset(
+        &self,
+        byte_offset: usize,
+        default_font_size: Pixels,
+    ) -> (Point<Pixels>, Pixels, Pixels) {
+        let clamped = clamp_char_boundary(&self.text, byte_offset);
+        if let Some(ref lines) = self.mixed_lines {
+            return self.mixed_caret_metrics(lines, clamped);
+        }
+        (
+            self.local_position_for_offset(clamped),
+            self.line_height,
+            default_font_size,
+        )
+    }
+
+    fn mixed_caret_metrics(
+        &self,
+        lines: &[MixedVisualLine],
+        clamped: usize,
+    ) -> (Point<Pixels>, Pixels, Pixels) {
+        let Some(first_l) = lines.first() else {
+            return (point(self.first_indent_px, px(0.0)), self.line_height, px(14.0));
+        };
+        let line = lines
+            .iter()
+            .find(|l| clamped < l.byte_end || (clamped == l.byte_end && l.byte_end == self.text.len()))
+            .or_else(|| lines.last())
+            .unwrap_or(first_l);
+
+        let indent = if line.is_first_line {
+            self.first_indent_px
+        } else {
+            px(0.0)
+        };
+        let avail = (self.bounds.size.width - indent).max(px(0.0));
+        let line_x0 = indent + align_x_offset(self.text_align, avail, line.total_width);
+
+        for seg in &line.segments {
+            if clamped <= seg.byte_end {
+                let rel = clamped.saturating_sub(seg.byte_start).min(seg.shaped.len());
+                let x = line_x0 + seg.x_in_line + seg.shaped.x_for_index(rel);
+                return (point(x, line.y_top), line.line_height, seg.shaped.font_size);
+            }
+        }
+        if let Some(last_seg) = line.segments.last() {
+            let x = line_x0 + last_seg.x_in_line + last_seg.shaped.width();
+            return (point(x, line.y_top), line.line_height, last_seg.shaped.font_size);
+        }
+        (point(line_x0, line.y_top), line.line_height, px(14.0))
+    }
+
     /// 将窗口绝对鼠标坐标映射为该段落内最接近的 UTF-8 字符边界字节偏移。
     pub fn hit_test_offset(&self, pos: Point<Pixels>) -> usize {
         if self.text.is_empty() {
@@ -214,6 +321,35 @@ impl ParaLayoutSnapshot {
         }
         let lh = self.line_height;
         let local_y = (pos.y - self.bounds.top()).max(px(0.0));
+
+        if let Some(ref lines) = self.mixed_lines
+            && !lines.is_empty()
+        {
+            let line = lines
+                .iter()
+                .find(|l| local_y < l.y_top + l.line_height)
+                .or_else(|| lines.last())
+                .unwrap();
+            let indent = if line.is_first_line {
+                self.first_indent_px
+            } else {
+                px(0.0)
+            };
+            let avail = (self.bounds.size.width - indent).max(px(0.0));
+            let line_x0 = indent + align_x_offset(self.text_align, avail, line.total_width);
+            let lx = (pos.x - self.bounds.left() - line_x0).max(px(0.0));
+
+            for seg in &line.segments {
+                let seg_end_x = seg.x_in_line + seg.shaped.width();
+                if lx <= seg_end_x {
+                    let rel = seg
+                        .shaped
+                        .closest_index_for_x((lx - seg.x_in_line).max(px(0.0)));
+                    return clamp_char_boundary(&self.text, seg.byte_start + rel);
+                }
+            }
+            return clamp_char_boundary(&self.text, line.byte_end);
+        }
 
         if let Some(ref first) = self.first_line {
             if local_y < lh || self.rest_line.is_none() {
@@ -260,8 +396,36 @@ impl ParaLayoutSnapshot {
         self.text.len()
     }
 
+    /// 返回指定偏移所在的视觉行序号（0 基）与各行中线纵坐标，用于上下方向键精确跨行。
+    pub fn line_index_for_offset(&self, byte_offset: usize) -> usize {
+        if let Some(ref lines) = self.mixed_lines {
+            let clamped = clamp_char_boundary(&self.text, byte_offset);
+            for (i, l) in lines.iter().enumerate() {
+                if clamped < l.byte_end || (clamped == l.byte_end && l.byte_end == self.text.len()) {
+                    return i;
+                }
+            }
+            return lines.len().saturating_sub(1);
+        }
+        let pt = self.local_position_for_offset(byte_offset);
+        line_index_for_y(pt.y, self.line_height)
+    }
+
+    /// 返回指定视觉行序号（0 基）的局部垂直中线坐标。
+    pub fn center_y_for_line(&self, line_ix: usize) -> Pixels {
+        if let Some(ref lines) = self.mixed_lines
+            && let Some(l) = lines.get(line_ix)
+        {
+            return l.y_top + l.line_height * 0.5;
+        }
+        line_ix as f32 * self.line_height + self.line_height * 0.5
+    }
+
     /// 返回该段落渲染后的视觉总行数（至少为 1）。
     pub fn visual_line_count(&self) -> usize {
+        if let Some(ref lines) = self.mixed_lines {
+            return lines.len().max(1);
+        }
         let lh = f32::from(self.line_height).max(1.0);
         if let Some(ref rest) = self.rest_line {
             let rest_lines = ((f32::from(rest.size(self.line_height).height) / lh).round() as usize).max(1);
@@ -361,8 +525,8 @@ impl PlumeDocEditor {
         let left_s = snap_s.bounds.left() + p0.x;
 
         if s.para == e.para {
-            let p1 = snap_s.local_position_for_offset(e.offset);
-            let bottom = snap_s.bounds.top() + p1.y + snap_s.line_height;
+            let (p1, lh1, _) = snap_s.caret_metrics_for_offset(e.offset, px(14.0));
+            let bottom = snap_s.bounds.top() + p1.y + lh1;
             let (left, right) = if (p0.y - p1.y).abs() < px(1.0) {
                 let l = left_s.min(snap_s.bounds.left() + p1.x);
                 let r = left_s.max(snap_s.bounds.left() + p1.x);
@@ -374,8 +538,8 @@ impl PlumeDocEditor {
         }
 
         let snap_e = layouts.get(&e.para).unwrap_or(snap_s);
-        let p1 = snap_e.local_position_for_offset(e.offset);
-        let bottom = snap_e.bounds.top() + p1.y + snap_e.line_height;
+        let (p1, lh1, _) = snap_e.caret_metrics_for_offset(e.offset, px(14.0));
+        let bottom = snap_e.bounds.top() + p1.y + lh1;
         Some(Bounds::from_corners(
             point(left_s.min(snap_s.bounds.left()), top),
             point(snap_s.bounds.right().max(snap_e.bounds.right()), bottom),
@@ -708,22 +872,21 @@ impl PlumeDocEditor {
     fn vertical_cursor(&self, c: DocCursor, up: bool) -> DocCursor {
         let layouts = self.layouts.borrow();
         if let Some(snap) = layouts.get(&c.para) {
-            let lh = snap.line_height;
             let cur_pt = snap.local_position_for_offset(c.offset);
             let total_lines = snap.visual_line_count();
-            let cur_line = line_index_for_y(cur_pt.y, lh);
+            let cur_line = snap.line_index_for_offset(c.offset);
 
             if up && cur_line > 0 {
                 let target_pos = point(
                     snap.bounds.left() + cur_pt.x,
-                    snap.bounds.top() + (cur_line - 1) as f32 * lh + lh * 0.5,
+                    snap.bounds.top() + snap.center_y_for_line(cur_line - 1),
                 );
                 return DocCursor::new(c.para, snap.hit_test_offset(target_pos));
             }
             if !up && cur_line + 1 < total_lines {
                 let target_pos = point(
                     snap.bounds.left() + cur_pt.x,
-                    snap.bounds.top() + (cur_line + 1) as f32 * lh + lh * 0.5,
+                    snap.bounds.top() + snap.center_y_for_line(cur_line + 1),
                 );
                 return DocCursor::new(c.para, snap.hit_test_offset(target_pos));
             }
@@ -1400,21 +1563,21 @@ impl gpui::Element for DocInputHookElement {
     }
 }
 
-/// 统一 Word 段落 DirectWrite 渲染元素（消除静态态与编辑态分离，所有段落同源排版、零跳变、原生首行缩进、荧光笔高亮、删除线、波浪下划线、跨段选区高亮与实时光标）。
+/// 统一 Word 段落 DirectWrite 渲染元素（完整支持单段内多 Run 字符级局部混排、混排字号/上下标精确基线对齐、首行缩进、荧光笔高亮、跨段选区与实时光标）。
 pub struct DocParagraphElement {
     pub editor: Entity<PlumeDocEditor>,
     pub para_index: usize,
     pub text: SharedString,
     pub font_size: Pixels,
     pub line_height: Pixels,
+    /// 倍距行高系数（混排大字号时自动按系数扩展该行高度；固定值行距时仍受 `exact_line_height` 约束）。
+    pub line_spacing_mult: f32,
+    /// 若段落设置了固定值行距（像素），则混排行优先遵守该行高下限。
+    pub exact_line_height: Option<Pixels>,
     pub text_align: TextAlign,
     pub first_indent_px: Pixels,
-    /// 可选荧光笔突出显示背景色（对应 OOXML `w:highlight`）。
-    pub highlight_bg: Option<Hsla>,
-    /// 可选自定义下划线线型（单线 / 双线 / 粗线 / 波浪线）。
-    pub underline_style: Option<UnderlineStyle>,
-    /// 可选删除线样式（单删除线 / 双删除线）。
-    pub strikethrough_style: Option<StrikethroughStyle>,
+    /// 段落内所有字符级富文本 Run（按字节偏移升序覆盖整个段落）。
+    pub runs: Vec<DocRenderRun>,
 }
 
 pub struct DocParaPrepaint {
@@ -1443,20 +1606,14 @@ impl gpui::Element for DocParagraphElement {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let inherited = window.text_style();
-        let mut style_for_measure = inherited.clone();
-        if let Some(ul) = self.underline_style {
-            style_for_measure.underline = Some(ul);
-        }
-        if let Some(st) = self.strikethrough_style {
-            style_for_measure.strikethrough = Some(st);
-        }
-        if let Some(bg) = self.highlight_bg {
-            style_for_measure.background_color = Some(bg);
-        }
+        let style_for_measure = inherited.clone();
         let text = self.text.clone();
         let font_size = self.font_size;
         let line_height = self.line_height;
+        let line_spacing_mult = self.line_spacing_mult;
+        let exact_line_height = self.exact_line_height;
         let first_indent = self.first_indent_px;
+        let runs = self.runs.clone();
 
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
@@ -1481,16 +1638,38 @@ impl gpui::Element for DocParagraphElement {
                     };
                 }
 
-                let (_, _, total_h) = shape_paragraph_with_indent(
-                    &text,
-                    None,
-                    &style_for_measure,
-                    font_size,
-                    line_height,
-                    width,
-                    first_indent,
-                    window,
-                );
+                let total_h = if needs_mixed_size_layout(&runs, font_size) {
+                    let mixed = shape_mixed_lines(
+                        &text,
+                        &runs,
+                        None,
+                        &style_for_measure,
+                        font_size,
+                        line_height,
+                        line_spacing_mult,
+                        exact_line_height,
+                        width,
+                        first_indent,
+                        window,
+                    );
+                    mixed
+                        .last()
+                        .map(|l| l.y_top + l.line_height)
+                        .unwrap_or(line_height)
+                } else {
+                    let (_, _, h) = shape_paragraph_with_indent(
+                        &text,
+                        &runs,
+                        None,
+                        &style_for_measure,
+                        font_size,
+                        line_height,
+                        width,
+                        first_indent,
+                        window,
+                    );
+                    h
+                };
                 let h = total_h.max(line_height);
                 Size {
                     width,
@@ -1516,29 +1695,35 @@ impl gpui::Element for DocParagraphElement {
         let is_focused = editor_ref.focus_handle.is_focused(window);
 
         let width = bounds.size.width.max(px(32.0));
-        let mut paint_style = inherited.clone();
-        if let Some(ul) = self.underline_style {
-            paint_style.underline = Some(ul);
-        }
-        if let Some(st) = self.strikethrough_style {
-            paint_style.strikethrough = Some(st);
-        }
-        if let Some(bg) = self.highlight_bg {
-            paint_style.background_color = Some(bg);
-        }
-        let (first_line, split_byte, rest_line) = if self.text.is_empty() {
-            (None, 0, None)
+        let (first_line, split_byte, rest_line, mixed_lines) = if self.text.is_empty() {
+            (None, 0, None, None)
+        } else if needs_mixed_size_layout(&self.runs, self.font_size) {
+            let mixed = shape_mixed_lines(
+                &self.text,
+                &self.runs,
+                marked.as_ref(),
+                inherited,
+                self.font_size,
+                self.line_height,
+                self.line_spacing_mult,
+                self.exact_line_height,
+                width,
+                self.first_indent_px,
+                window,
+            );
+            (None, 0, None, Some(mixed))
         } else {
             let (fl, sb, rl) = shape_paragraph_with_indent_parts(
                 &self.text,
+                &self.runs,
                 marked.as_ref(),
-                &paint_style,
+                inherited,
                 self.font_size,
                 width,
                 self.first_indent_px,
                 window,
             );
-            (fl.map(Rc::new), sb, rl.map(Rc::new))
+            (fl.map(Rc::new), sb, rl.map(Rc::new), None)
         };
 
         let snapshot = ParaLayoutSnapshot {
@@ -1550,15 +1735,15 @@ impl gpui::Element for DocParagraphElement {
             first_line,
             split_byte,
             rest_line,
+            mixed_lines,
         };
 
-        // 计算本段内的选区蓝色高亮块（完整支持单段内、首段、中间整段与末段跨段选区）
+        // 计算本段内的选区蓝色高亮块（完整支持同字号多 Run 与混排字号跨行/跨段选区）
         let mut selections = Vec::new();
         if let Some(byte_range) = selection.byte_range_in_para(self.para_index, self.text.len()) {
             let sel_fill = rgba(0x2B579A38);
             let lh = self.line_height;
             if self.text.is_empty() {
-                // 空段落处于跨段选区中间时渲染一条窄高亮条，提供清晰的选中反馈
                 let p0 = snapshot.local_position_for_offset(0);
                 selections.push(fill(
                     Bounds::new(
@@ -1567,6 +1752,39 @@ impl gpui::Element for DocParagraphElement {
                     ),
                     sel_fill,
                 ));
+            } else if let Some(ref lines) = snapshot.mixed_lines {
+                for line in lines {
+                    if line.byte_end <= byte_range.start || line.byte_start >= byte_range.end {
+                        continue;
+                    }
+                    let s_off = byte_range.start.max(line.byte_start);
+                    let e_off = byte_range.end.min(line.byte_end);
+                    let indent = if line.is_first_line {
+                        self.first_indent_px
+                    } else {
+                        px(0.0)
+                    };
+                    let avail = (bounds.size.width - indent).max(px(0.0));
+                    let line_x0 = indent + align_x_offset(self.text_align, avail, line.total_width);
+                    let x0 = mixed_x_in_line(line, s_off, line_x0);
+                    let x1 = if byte_range.end > line.byte_end {
+                        bounds.size.width
+                    } else {
+                        mixed_x_in_line(line, e_off, line_x0)
+                    };
+                    if x1 > x0 {
+                        selections.push(fill(
+                            Bounds::from_corners(
+                                point(bounds.left() + x0, bounds.top() + line.y_top),
+                                point(
+                                    bounds.left() + x1,
+                                    bounds.top() + line.y_top + line.line_height,
+                                ),
+                            ),
+                            sel_fill,
+                        ));
+                    }
+                }
             } else {
                 let p0 = snapshot.local_position_for_offset(byte_range.start);
                 let p1 = snapshot.local_position_for_offset(byte_range.end);
@@ -1608,14 +1826,15 @@ impl gpui::Element for DocParagraphElement {
             }
         }
 
-        // 若光标位于本段且选区折叠且文档处于焦点态，按实际字号垂直居中绘制 1.5px 锐利光标（杜绝 1.5x 行距下光标过长错位）
+        // 若光标位于本段且选区折叠且文档处于焦点态，按当前字号垂直居中绘制 1.5px 锐利光标
         let cursor = if is_focused && selection.is_empty() && selection.head.para == self.para_index {
-            let pt = snapshot.local_position_for_offset(selection.head.offset);
+            let (pt, cur_lh, cur_fs) =
+                snapshot.caret_metrics_for_offset(selection.head.offset, self.font_size);
             let cx_pos = (bounds.left() + pt.x).min((bounds.right() - px(1.5)).max(bounds.left()));
-            let ch = (self.font_size * 1.18)
-                .min(self.line_height - px(2.0))
+            let ch = (cur_fs * 1.18)
+                .min(cur_lh - px(2.0))
                 .max(px(12.0));
-            let cy_pos = bounds.top() + pt.y + ((self.line_height - ch) * 0.45).max(px(0.0));
+            let cy_pos = bounds.top() + pt.y + ((cur_lh - ch) * 0.45).max(px(0.0));
             Some(fill(
                 Bounds::new(point(cx_pos, cy_pos), size(px(1.5), ch)),
                 inherited.color,
@@ -1641,7 +1860,6 @@ impl gpui::Element for DocParagraphElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // 注册本段屏幕几何快照供鼠标跨段拖选、键盘跨段移动与 IME 锚框定位使用
         self.editor
             .read(cx)
             .layouts
@@ -1656,7 +1874,42 @@ impl gpui::Element for DocParagraphElement {
         let align = prepaint.snapshot.text_align;
         let indent = prepaint.snapshot.first_indent_px;
 
-        if let Some(ref first) = prepaint.snapshot.first_line {
+        if let Some(ref lines) = prepaint.snapshot.mixed_lines {
+            for line in lines {
+                let line_indent = if line.is_first_line { indent } else { px(0.0) };
+                let avail = (bounds.size.width - line_indent).max(px(16.0));
+                let line_x0 = bounds.left()
+                    + line_indent
+                    + align_x_offset(align, avail, line.total_width);
+                let line_pad_top =
+                    ((line.line_height - line.max_ascent - line.max_descent) * 0.5).max(px(0.0));
+                let baseline_y = bounds.top() + line.y_top + line_pad_top + line.max_ascent;
+
+                for seg in &line.segments {
+                    let seg_h = (seg.shaped.ascent + seg.shaped.descent).max(px(4.0));
+                    let seg_origin = point(
+                        line_x0 + seg.x_in_line,
+                        baseline_y - seg.shaped.ascent + seg.y_shift,
+                    );
+                    let _ = seg.shaped.paint_background(
+                        seg_origin,
+                        seg_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let _ = seg.shaped.paint(
+                        seg_origin,
+                        seg_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        } else if let Some(ref first) = prepaint.snapshot.first_line {
             let first_bounds = Bounds::new(
                 point(bounds.left() + indent, bounds.top()),
                 size((bounds.size.width - indent).max(px(16.0)), lh),
@@ -1707,56 +1960,472 @@ impl gpui::Element for DocParagraphElement {
     }
 }
 
-// ==================== 首行缩进二段式 GPUI DirectWrite 整形辅助 ====================
+// ==================== 多 Run 富文本与混排字号 DirectWrite 整形辅助 ====================
 
-/// 构造段落对应的 `TextRun`（支持 IME 组合态下划线与段落自身下划线）。
-fn build_para_runs(
-    text: &str,
+/// 判断段落内是否存在异字号或上下标/位置偏移，从而切换至逐片段底基线对齐混排引擎。
+#[inline]
+fn needs_mixed_size_layout(runs: &[DocRenderRun], base_font_size: Pixels) -> bool {
+    runs.iter().any(|r| {
+        (f32::from(r.font_size) - f32::from(base_font_size)).abs() > 0.35
+            || f32::from(r.y_shift).abs() > 0.35
+    })
+}
+
+/// 将任意字节偏移映射到指定混排视觉行内的局部 X 坐标。
+fn mixed_x_in_line(line: &MixedVisualLine, byte_offset: usize, line_x0: Pixels) -> Pixels {
+    for seg in &line.segments {
+        if byte_offset <= seg.byte_end {
+            let rel = byte_offset
+                .saturating_sub(seg.byte_start)
+                .min(seg.shaped.len());
+            return line_x0 + seg.x_in_line + seg.shaped.x_for_index(rel);
+        }
+    }
+    line_x0 + line.total_width
+}
+
+/// 将多 Run 样式列表投影到指定切片 `[slice_origin .. slice_origin + slice_text.len()]` 上，并叠加中文 IME 组合下划线。
+fn build_slice_text_runs(
+    slice_text: &str,
+    slice_origin: usize,
+    runs: &[DocRenderRun],
     marked: Option<&Range<usize>>,
-    style: &TextStyle,
+    fallback: &TextStyle,
 ) -> Vec<TextRun> {
-    let base_run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: style.color,
-        background_color: style.background_color,
-        underline: style.underline,
-        strikethrough: style.strikethrough,
+    let slice_len = slice_text.len();
+    if slice_len == 0 {
+        return Vec::new();
+    }
+    let slice_end = slice_origin + slice_len;
+    let fallback_run = TextRun {
+        len: slice_len,
+        font: fallback.font(),
+        color: fallback.color,
+        background_color: fallback.background_color,
+        underline: fallback.underline,
+        strikethrough: fallback.strikethrough,
     };
+
+    let mut base_runs: Vec<TextRun> = Vec::with_capacity(runs.len().max(1));
+    let mut covered = slice_origin;
+
+    for r in runs {
+        if r.byte_end <= covered {
+            continue;
+        }
+        if r.byte_start >= slice_end {
+            break;
+        }
+        if r.byte_start > covered {
+            let gap = r.byte_start.min(slice_end) - covered;
+            if gap > 0 {
+                base_runs.push(TextRun {
+                    len: gap,
+                    ..fallback_run.clone()
+                });
+                covered += gap;
+            }
+        }
+        let seg_end = r.byte_end.min(slice_end);
+        if seg_end > covered {
+            base_runs.push(TextRun {
+                len: seg_end - covered,
+                font: r.font.clone(),
+                color: r.color,
+                background_color: r.background_color,
+                underline: r.underline,
+                strikethrough: r.strikethrough,
+            });
+            covered = seg_end;
+        }
+    }
+
+    if covered < slice_end {
+        let tail_template = base_runs.last().cloned().unwrap_or(fallback_run);
+        base_runs.push(TextRun {
+            len: slice_end - covered,
+            ..tail_template
+        });
+    }
+
+    if let Some(m) = marked {
+        let ms = clamp_char_boundary(slice_text, m.start);
+        let me = clamp_char_boundary(slice_text, m.end).max(ms);
+        if ms < me {
+            let mut with_ime = Vec::with_capacity(base_runs.len() + 2);
+            let mut pos = 0usize;
+            for r in base_runs {
+                let r_end = pos + r.len;
+                if r_end <= ms || pos >= me {
+                    with_ime.push(r);
+                } else {
+                    if ms > pos {
+                        with_ime.push(TextRun {
+                            len: ms - pos,
+                            ..r.clone()
+                        });
+                    }
+                    let ov_s = pos.max(ms);
+                    let ov_e = r_end.min(me);
+                    if ov_e > ov_s {
+                        with_ime.push(TextRun {
+                            len: ov_e - ov_s,
+                            underline: Some(UnderlineStyle {
+                                color: Some(r.color),
+                                thickness: px(1.2),
+                                wavy: false,
+                            }),
+                            ..r.clone()
+                        });
+                    }
+                    if r_end > me {
+                        with_ime.push(TextRun {
+                            len: r_end - me,
+                            ..r
+                        });
+                    }
+                }
+                pos = r_end;
+            }
+            return with_ime;
+        }
+    }
+
+    base_runs
+}
+
+/// 对包含异字号或上下标/位置偏移的多 Run 段落执行逐片段 DirectWrite 整形、自动折行与底基线对齐排版。
+#[allow(clippy::too_many_arguments)]
+fn shape_mixed_lines(
+    text: &SharedString,
+    runs: &[DocRenderRun],
+    marked: Option<&Range<usize>>,
+    fallback: &TextStyle,
+    base_font_size: Pixels,
+    base_line_height: Pixels,
+    line_spacing_mult: f32,
+    exact_line_height: Option<Pixels>,
+    width: Pixels,
+    first_indent: Pixels,
+    window: &Window,
+) -> Vec<MixedVisualLine> {
+    let total_len = text.len();
+    if total_len == 0 {
+        return Vec::new();
+    }
+
+    // 1. 构造覆盖整段 `[0..total_len]` 的标准化片段列表（含 IME 组合下划线叠加）
+    struct RawPiece {
+        byte_start: usize,
+        byte_end: usize,
+        font_size: Pixels,
+        y_shift: Pixels,
+        run: TextRun,
+    }
+
+    let mut pieces: Vec<RawPiece> = Vec::with_capacity(runs.len().max(1) + 2);
+    let mut covered = 0usize;
+    let fallback_run = TextRun {
+        len: total_len,
+        font: fallback.font(),
+        color: fallback.color,
+        background_color: fallback.background_color,
+        underline: fallback.underline,
+        strikethrough: fallback.strikethrough,
+    };
+
+    for r in runs {
+        if r.byte_end <= covered {
+            continue;
+        }
+        if r.byte_start >= total_len {
+            break;
+        }
+        if r.byte_start > covered {
+            let e = clamp_char_boundary(text, r.byte_start.min(total_len));
+            if e > covered {
+                pieces.push(RawPiece {
+                    byte_start: covered,
+                    byte_end: e,
+                    font_size: base_font_size,
+                    y_shift: px(0.0),
+                    run: TextRun {
+                        len: e - covered,
+                        ..fallback_run.clone()
+                    },
+                });
+                covered = e;
+            }
+        }
+        let e = clamp_char_boundary(text, r.byte_end.min(total_len));
+        if e > covered {
+            pieces.push(RawPiece {
+                byte_start: covered,
+                byte_end: e,
+                font_size: r.font_size,
+                y_shift: r.y_shift,
+                run: TextRun {
+                    len: e - covered,
+                    font: r.font.clone(),
+                    color: r.color,
+                    background_color: r.background_color,
+                    underline: r.underline,
+                    strikethrough: r.strikethrough,
+                },
+            });
+            covered = e;
+        }
+    }
+    if covered < total_len {
+        let tmpl = pieces.last().map(|p| (p.font_size, p.y_shift, p.run.clone()));
+        let (fs, ys, r) = tmpl.unwrap_or((base_font_size, px(0.0), fallback_run));
+        pieces.push(RawPiece {
+            byte_start: covered,
+            byte_end: total_len,
+            font_size: fs,
+            y_shift: ys,
+            run: TextRun {
+                len: total_len - covered,
+                ..r
+            },
+        });
+    }
+
     if let Some(m) = marked {
         let ms = clamp_char_boundary(text, m.start);
         let me = clamp_char_boundary(text, m.end).max(ms);
-        vec![
-            TextRun {
-                len: ms,
-                ..base_run.clone()
-            },
-            TextRun {
-                len: me - ms,
-                underline: Some(UnderlineStyle {
-                    color: Some(base_run.color),
-                    thickness: px(1.2),
-                    wavy: false,
-                }),
-                ..base_run.clone()
-            },
-            TextRun {
-                len: text.len().saturating_sub(me),
-                ..base_run
-            },
-        ]
-        .into_iter()
-        .filter(|r| r.len > 0)
-        .collect()
-    } else {
-        vec![base_run]
+        if ms < me {
+            let mut split_pieces = Vec::with_capacity(pieces.len() + 2);
+            for p in pieces {
+                if p.byte_end <= ms || p.byte_start >= me {
+                    split_pieces.push(p);
+                } else {
+                    if ms > p.byte_start {
+                        split_pieces.push(RawPiece {
+                            byte_start: p.byte_start,
+                            byte_end: ms,
+                            font_size: p.font_size,
+                            y_shift: p.y_shift,
+                            run: TextRun {
+                                len: ms - p.byte_start,
+                                ..p.run.clone()
+                            },
+                        });
+                    }
+                    let ov_s = p.byte_start.max(ms);
+                    let ov_e = p.byte_end.min(me);
+                    if ov_e > ov_s {
+                        split_pieces.push(RawPiece {
+                            byte_start: ov_s,
+                            byte_end: ov_e,
+                            font_size: p.font_size,
+                            y_shift: p.y_shift,
+                            run: TextRun {
+                                len: ov_e - ov_s,
+                                underline: Some(UnderlineStyle {
+                                    color: Some(p.run.color),
+                                    thickness: px(1.2),
+                                    wavy: false,
+                                }),
+                                ..p.run.clone()
+                            },
+                        });
+                    }
+                    if p.byte_end > me {
+                        split_pieces.push(RawPiece {
+                            byte_start: me,
+                            byte_end: p.byte_end,
+                            font_size: p.font_size,
+                            y_shift: p.y_shift,
+                            run: TextRun {
+                                len: p.byte_end - me,
+                                ..p.run
+                            },
+                        });
+                    }
+                }
+            }
+            pieces = split_pieces;
+        }
     }
+
+    // 2. 逐片段整形并通过 `ShapedLine::split_at` 按可用行宽自动断行与底基线汇总
+    let mut lines: Vec<MixedVisualLine> = Vec::new();
+    let mut cur_segments: Vec<MixedSegment> = Vec::new();
+    let mut cur_x = px(0.0);
+    let mut running_y = px(0.0);
+    let mult = line_spacing_mult.max(1.0);
+
+    let finalize_line = |segs: &mut Vec<MixedSegment>,
+                         lines: &mut Vec<MixedVisualLine>,
+                         running_y: &mut Pixels| {
+        if segs.is_empty() {
+            return;
+        }
+        let taken = std::mem::take(segs);
+        let byte_start = taken.first().map(|s| s.byte_start).unwrap_or(0);
+        let byte_end = taken.last().map(|s| s.byte_end).unwrap_or(byte_start);
+        let mut max_ascent = px(0.0);
+        let mut max_descent = px(0.0);
+        let mut max_font = px(0.0);
+        let mut total_w = px(0.0);
+        for s in &taken {
+            max_ascent = max_ascent.max(s.shaped.ascent);
+            max_descent = max_descent.max(s.shaped.descent);
+            max_font = max_font.max(s.shaped.font_size);
+            total_w = total_w.max(s.x_in_line + s.shaped.width());
+        }
+        let natural_h = (max_font * mult)
+            .max(max_ascent + max_descent + px(4.0))
+            .max(base_line_height);
+        let lh = exact_line_height
+            .map(|ex| ex.max(max_ascent + max_descent + px(2.0)))
+            .unwrap_or(natural_h);
+        let y_top = *running_y;
+        *running_y += lh;
+        lines.push(MixedVisualLine {
+            byte_start,
+            byte_end,
+            y_top,
+            line_height: lh,
+            max_ascent,
+            max_descent,
+            total_width: total_w,
+            is_first_line: lines.is_empty(),
+            segments: taken,
+        });
+    };
+
+    for piece in pieces {
+        let piece_str: SharedString = text[piece.byte_start..piece.byte_end].to_string().into();
+        let mut rem_shaped =
+            window
+                .text_system()
+                .shape_line(piece_str, piece.font_size, &[piece.run], None);
+        let mut rem_start = piece.byte_start;
+        let piece_end = piece.byte_end;
+
+        while rem_start < piece_end {
+            let is_first = lines.is_empty();
+            let avail = if is_first && width > first_indent + px(28.0) {
+                (width - first_indent).max(px(24.0))
+            } else {
+                width.max(px(24.0))
+            };
+            let rem_w = (avail - cur_x).max(px(0.0));
+            let shaped_w = rem_shaped.width();
+
+            if shaped_w <= rem_w + px(0.5) {
+                cur_segments.push(MixedSegment {
+                    byte_start: rem_start,
+                    byte_end: piece_end,
+                    x_in_line: cur_x,
+                    y_shift: piece.y_shift,
+                    shaped: Rc::new(rem_shaped),
+                });
+                cur_x += shaped_w;
+                break;
+            }
+
+            let rem_slice = &text[rem_start..piece_end];
+            let raw_idx = rem_shaped.index_for_x(rem_w).unwrap_or_else(|| {
+                let mut guess = rem_shaped.closest_index_for_x(rem_w);
+                while guess > 0 && rem_shaped.x_for_index(guess) > rem_w {
+                    guess = prev_char_boundary(rem_slice, guess);
+                }
+                guess
+            });
+            let mut cut = clamp_char_boundary(rem_slice, raw_idx);
+            while cut > 0 && rem_shaped.x_for_index(cut) > rem_w + px(0.5) {
+                cut = prev_char_boundary(rem_slice, cut);
+            }
+
+            // 尽量避免从英文单词中间切断
+            if cut > 0
+                && cut < rem_slice.len()
+                && rem_slice[cut..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && rem_slice[..cut]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                let mut wb = cut;
+                while wb > 0
+                    && rem_slice[..wb]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    wb = prev_char_boundary(rem_slice, wb);
+                }
+                if wb > 0 {
+                    cut = wb;
+                }
+            }
+
+            if cut == 0 {
+                if !cur_segments.is_empty() {
+                    finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+                    cur_x = px(0.0);
+                    continue;
+                }
+                // 极窄容器保底推进 1 个字符，杜绝死循环
+                cut = rem_slice
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(rem_slice.len());
+            }
+
+            if cut >= rem_slice.len() {
+                cur_segments.push(MixedSegment {
+                    byte_start: rem_start,
+                    byte_end: piece_end,
+                    x_in_line: cur_x,
+                    y_shift: piece.y_shift,
+                    shaped: Rc::new(rem_shaped),
+                });
+                cur_x += shaped_w;
+                break;
+            }
+
+            let (head_shaped, tail_shaped) = rem_shaped.split_at(cut);
+            cur_segments.push(MixedSegment {
+                byte_start: rem_start,
+                byte_end: rem_start + cut,
+                x_in_line: cur_x,
+                y_shift: piece.y_shift,
+                shaped: Rc::new(head_shaped),
+            });
+            finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+            cur_x = px(0.0);
+            rem_start += cut;
+            rem_shaped = tail_shaped;
+        }
+    }
+
+    finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+    lines
 }
 
-/// 测算含首行缩进的段落总视觉高度（用于 `request_measured_layout`）。
+/// 退回至指定字节偏移之前的上一个合法 UTF-8 字符边界。
+#[inline]
+fn prev_char_boundary(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len()).saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 测算含首行缩进的多 Run 同字号段落总视觉高度（用于 `request_measured_layout`）。
 #[allow(clippy::too_many_arguments)]
 fn shape_paragraph_with_indent(
     text: &SharedString,
+    runs: &[DocRenderRun],
     marked: Option<&Range<usize>>,
     style: &TextStyle,
     font_size: Pixels,
@@ -1767,6 +2436,7 @@ fn shape_paragraph_with_indent(
 ) -> (Option<WrappedLine>, Option<WrappedLine>, Pixels) {
     let (fl, _, rl) = shape_paragraph_with_indent_parts(
         text,
+        runs,
         marked,
         style,
         font_size,
@@ -1783,9 +2453,11 @@ fn shape_paragraph_with_indent(
     (fl, rl, total_h)
 }
 
-/// 对带首行缩进的段落执行二段式 DirectWrite 折行：首行按 `width - first_indent` 断行，后续行按满宽 `width` 断行。
+/// 对带首行缩进的多 Run 段落执行二段式 DirectWrite 折行：首行按 `width - first_indent` 断行，后续行按满宽 `width` 断行。
+#[allow(clippy::too_many_arguments)]
 fn shape_paragraph_with_indent_parts(
     text: &SharedString,
+    runs: &[DocRenderRun],
     marked: Option<&Range<usize>>,
     style: &TextStyle,
     font_size: Pixels,
@@ -1793,7 +2465,7 @@ fn shape_paragraph_with_indent_parts(
     first_indent: Pixels,
     window: &Window,
 ) -> (Option<WrappedLine>, usize, Option<WrappedLine>) {
-    let full_runs = build_para_runs(text, marked, style);
+    let full_runs = build_slice_text_runs(text, 0, runs, marked, style);
     if f32::from(first_indent) < 1.0 || width <= first_indent + px(28.0) {
         let wl = window
             .text_system()
@@ -1814,7 +2486,6 @@ fn shape_paragraph_with_indent_parts(
         return (None, 0, None);
     };
     let Some(first_wrap) = probed.wrap_boundaries.first() else {
-        // 整段不足一行，直接带首行缩进绘制
         return (None, 0, Some(probed));
     };
 
@@ -1843,8 +2514,8 @@ fn shape_paragraph_with_indent_parts(
         (s < e).then_some(s..e)
     });
 
-    let head_runs = build_para_runs(&head_str, head_marked.as_ref(), style);
-    let tail_runs = build_para_runs(&tail_str, tail_marked.as_ref(), style);
+    let head_runs = build_slice_text_runs(&head_str, 0, runs, head_marked.as_ref(), style);
+    let tail_runs = build_slice_text_runs(&tail_str, split, runs, tail_marked.as_ref(), style);
 
     let fl = window
         .text_system()

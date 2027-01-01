@@ -209,10 +209,7 @@ impl PlumeWorkspace {
                         .as_ref()
                         .map(|p| p.style)
                         .unwrap_or(ParagraphStyleKind::Normal);
-                    let cur_sz = cur_para
-                        .as_ref()
-                        .map(|p| p.font_size_tenth_pt)
-                        .unwrap_or(105);
+                    let cur_sz = self.active_doc_font_at_selection(cx).font_size_tenth_pt;
 
                     let style_presets: &[(ParagraphStyleKind, &str, &str, f32, bool)] = &[
                         (ParagraphStyleKind::Normal, "正文", "宋体 · 五号 10.5pt", 12.0, false),
@@ -348,8 +345,9 @@ impl PlumeWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                move |st, p| st.set_paragraph_font_size(p, sz),
+                                            this.apply_doc_char_format_to_selection(
+                                                "设置字号",
+                                                move |f| f.font_size_tenth_pt = sz,
                                                 w,
                                                 cx,
                                             );

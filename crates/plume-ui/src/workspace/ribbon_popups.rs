@@ -208,8 +208,11 @@ impl PlumeWorkspace {
             }
             Some(DocumentTab::Doc(_)) => {
                 let fam_clone = family.clone();
-                self.apply_doc_format_to_selection(
-                    move |st, p| st.set_paragraph_font_family(p, &fam_clone),
+                self.apply_doc_char_format_to_selection(
+                    "切换字体",
+                    move |f| {
+                        f.east_asia_font = fam_clone.clone();
+                    },
                     window,
                     cx,
                 );
@@ -239,8 +242,11 @@ impl PlumeWorkspace {
                 window.focus(&self.workspace_focus, cx);
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(
-                    move |st, p| st.set_paragraph_font_size(p, tenth_pt),
+                self.apply_doc_char_format_to_selection(
+                    "设置字号",
+                    move |f| {
+                        f.font_size_tenth_pt = tenth_pt;
+                    },
                     window,
                     cx,
                 );
@@ -266,14 +272,11 @@ impl PlumeWorkspace {
                 window.focus(&self.workspace_focus, cx);
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(
-                    move |st, p| {
-                        let cur = st
-                            .paragraph_view(p)
-                            .map(|v| v.font_size_tenth_pt as i16)
-                            .unwrap_or(105);
-                        let next = (cur + delta_tenth_pt).clamp(50, 720) as u16;
-                        st.set_paragraph_font_size(p, next);
+                self.apply_doc_char_format_to_selection(
+                    "调整字号",
+                    move |f| {
+                        let next = (f.font_size_tenth_pt as i16 + delta_tenth_pt).clamp(50, 720) as u16;
+                        f.font_size_tenth_pt = next;
                     },
                     window,
                     cx,
@@ -325,8 +328,11 @@ impl PlumeWorkspace {
                 window.focus(&self.workspace_focus, cx);
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(
-                    move |st, p| st.set_paragraph_text_color(p, color),
+                self.apply_doc_char_format_to_selection(
+                    "设置文字颜色",
+                    move |f| {
+                        f.text_color = color;
+                    },
                     window,
                     cx,
                 );
@@ -736,11 +742,7 @@ impl PlumeWorkspace {
     ) -> AnyElement {
         let current_font = match self.current_tab() {
             Some(DocumentTab::Sheet(s)) => s.active_cell_style().font_family,
-            Some(DocumentTab::Doc(d)) => d
-                .state
-                .paragraph_view(d.active_paragraph)
-                .map(|p| p.font_family)
-                .unwrap_or_else(|| "SimSun".to_string()),
+            Some(DocumentTab::Doc(_)) => self.active_doc_font_at_selection(cx).east_asia_font,
             None => "SimSun".to_string(),
         };
 
@@ -948,11 +950,7 @@ impl PlumeWorkspace {
         let is_doc = matches!(self.current_tab(), Some(DocumentTab::Doc(_)));
         let cur_size = match self.current_tab() {
             Some(DocumentTab::Sheet(s)) => s.active_cell_style().font_size_tenth_pt,
-            Some(DocumentTab::Doc(d)) => d
-                .state
-                .paragraph_view(d.active_paragraph)
-                .map(|p| p.font_size_tenth_pt)
-                .unwrap_or(105),
+            Some(DocumentTab::Doc(_)) => self.active_doc_font_at_selection(cx).font_size_tenth_pt,
             None => 110,
         };
 

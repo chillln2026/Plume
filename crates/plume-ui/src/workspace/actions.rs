@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use gpui::{ClipboardItem, Context, Focusable, Pixels, Point, TextAlign, Window, rgb};
-use plume_doc::{DocCursor, DocRange, WordDocument, WordState};
+use plume_doc::{DocCursor, DocFontSettings, DocRange, DocUnderlineKind, WordDocument, WordState};
 use plume_io::DocumentFormat;
 use plume_sheet::{SheetDocument, lookup_formula_function, normalize_formula_on_commit};
 
@@ -149,7 +149,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 快捷键 `Ctrl+B` 切换加粗（支持表格选区与 Word 跨段选区）。
+    /// 快捷键 `Ctrl+B` 切换加粗（表格作用于选区；Word 严格仅作用于选中字符或无选区时的当前段）。
     pub(super) fn toggle_bold_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
             Some(DocumentTab::Sheet(_)) => {
@@ -158,7 +158,7 @@ impl PlumeWorkspace {
                 }
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), window, cx);
+                self.toggle_doc_bold_action(window, cx);
                 return;
             }
             None => return,
@@ -166,7 +166,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 快捷键 `Ctrl+I` 切换斜体（支持表格选区与 Word 跨段选区）。
+    /// 快捷键 `Ctrl+I` 切换斜体（表格作用于选区；Word 严格仅作用于选中字符或无选区时的当前段）。
     pub(super) fn toggle_italic_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
             Some(DocumentTab::Sheet(_)) => {
@@ -175,11 +175,7 @@ impl PlumeWorkspace {
                 }
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(
-                    |st, p| st.toggle_paragraph_italic(p),
-                    window,
-                    cx,
-                );
+                self.toggle_doc_italic_action(window, cx);
                 return;
             }
             None => return,
@@ -187,7 +183,7 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 快捷键 `Ctrl+U` 切换下划线（支持表格选区与 Word 跨段选区）。
+    /// 快捷键 `Ctrl+U` 切换下划线（表格作用于选区；Word 严格仅作用于选中字符或无选区时的当前段）。
     pub(super) fn toggle_underline_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
             Some(DocumentTab::Sheet(_)) => {
@@ -196,14 +192,105 @@ impl PlumeWorkspace {
                 }
             }
             Some(DocumentTab::Doc(_)) => {
-                self.apply_doc_format_to_selection(
-                    |st, p| st.toggle_paragraph_underline(p),
-                    window,
-                    cx,
-                );
+                self.toggle_doc_underline_action(window, cx);
                 return;
             }
             None => return,
+        }
+        cx.notify();
+    }
+
+    /// 查询当前 Word 选区起点（或光标处）的精确字符级字体设置（供功能区、迷你工具栏与「字体」对话框实时回显）。
+    pub(super) fn active_doc_font_at_selection(&self, cx: &Context<Self>) -> DocFontSettings {
+        let sel = self.doc_editor.read(cx).selection();
+        match self.current_tab() {
+            Some(DocumentTab::Doc(doc)) => doc.font_at_range(sel),
+            _ => DocFontSettings::default(),
+        }
+    }
+
+    /// 仅对当前 Word 选区（局部文字或跨段局部选区；若选区折叠则作用于光标所在段）应用字符级格式修改，保留选区与焦点以便连续叠加多项样式。
+    pub(super) fn apply_doc_char_format_to_selection(
+        &mut self,
+        label: &str,
+        f: impl FnMut(&mut DocFontSettings),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.doc_editor.read(cx).selection();
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+            doc.apply_char_format_to_range(label, sel, f);
+        }
+        self.focus_doc_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Word 切换加粗（以选区起点状态统一翻转整个选区，复刻 WPS/Word 选区加粗语义）。
+    pub(super) fn toggle_doc_bold_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.active_doc_font_at_selection(cx).bold;
+        self.apply_doc_char_format_to_selection("设置加粗", |f| f.bold = next, window, cx);
+    }
+
+    /// Word 切换斜体（以选区起点状态统一翻转整个选区）。
+    pub(super) fn toggle_doc_italic_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.active_doc_font_at_selection(cx).italic;
+        self.apply_doc_char_format_to_selection("设置斜体", |f| f.italic = next, window, cx);
+    }
+
+    /// Word 切换下划线（以选区起点状态统一翻转整个选区）。
+    pub(super) fn toggle_doc_underline_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if self.active_doc_font_at_selection(cx).underline_kind == DocUnderlineKind::None
+        {
+            DocUnderlineKind::Single
+        } else {
+            DocUnderlineKind::None
+        };
+        self.apply_doc_char_format_to_selection(
+            "设置下划线",
+            |f| f.underline_kind = next,
+            window,
+            cx,
+        );
+    }
+
+    /// Word 切换删除线（以选区起点状态统一翻转整个选区）。
+    pub(super) fn toggle_doc_strikethrough_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.active_doc_font_at_selection(cx).strikethrough;
+        self.apply_doc_char_format_to_selection(
+            "设置删除线",
+            |f| {
+                f.strikethrough = next;
+                if !next {
+                    f.double_strikethrough = false;
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Word 清除格式：有文本选区时仅还原选中字符的字体格式，无选区时还原整段格式（均支持 Ctrl+Z 撤销）。
+    pub(super) fn clear_doc_format_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.doc_editor.read(cx).selection();
+        if !sel.is_empty() {
+            self.apply_doc_char_format_to_selection(
+                "清除选中格式",
+                |f| *f = DocFontSettings::default(),
+                window,
+                cx,
+            );
+            self.status_hint = "已清除选中文字的字符格式（Ctrl+Z 可撤销）".to_string();
+        } else {
+            self.apply_doc_format_to_selection(|st, p| st.clear_paragraph_format(p), window, cx);
+            self.status_hint = "已清除当前段落自定义格式（Ctrl+Z 可撤销）".to_string();
         }
         cx.notify();
     }
@@ -460,9 +547,16 @@ impl PlumeWorkspace {
             } => {
                 self.doc_mini_toolbar = None;
                 let mut next_cursor = None;
+                let saved_ime = self.doc_ime_saved_runs.take();
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     if let Some((base_p, base_txt)) = restore_ime_base {
-                        let _ = doc.state.set_paragraph_text(base_p, &base_txt);
+                        if let Some((sp, sruns, sfallback)) = saved_ime
+                            && sp == base_p
+                        {
+                            doc.state.restore_paragraph_runs(sp, &sruns, &sfallback);
+                        } else {
+                            let _ = doc.state.set_paragraph_text(base_p, &base_txt);
+                        }
                     }
                     match doc.replace_doc_range(range, &text) {
                         Ok(cur) => {
@@ -491,9 +585,23 @@ impl PlumeWorkspace {
                 cx.notify();
             }
             DocEditorEvent::ImePreview { para, text } => {
+                let need_save = self.doc_ime_saved_runs.is_none();
+                let mut captured = None;
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    if need_save {
+                        let runs = doc.state.capture_paragraph_runs(para);
+                        let fallback = doc
+                            .state
+                            .paragraph_view(para)
+                            .map(|v| v.to_font_settings())
+                            .unwrap_or_default();
+                        captured = Some((para, runs, fallback));
+                    }
                     let _ = doc.state.set_paragraph_text(para, &text);
                     doc.active_paragraph = para;
+                }
+                if let Some(snap) = captured {
+                    self.doc_ime_saved_runs = Some(snap);
                 }
                 cx.notify();
             }
@@ -501,8 +609,15 @@ impl PlumeWorkspace {
                 para,
                 original_text,
             } => {
+                let saved_ime = self.doc_ime_saved_runs.take();
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
-                    let _ = doc.state.set_paragraph_text(para, &original_text);
+                    if let Some((sp, sruns, sfallback)) = saved_ime
+                        && sp == para
+                    {
+                        doc.state.restore_paragraph_runs(sp, &sruns, &sfallback);
+                    } else {
+                        let _ = doc.state.set_paragraph_text(para, &original_text);
+                    }
                 }
                 cx.notify();
             }
@@ -523,17 +638,13 @@ impl PlumeWorkspace {
             DocEditorEvent::Undo => self.undo_action(window, cx),
             DocEditorEvent::Redo => self.redo_action(window, cx),
             DocEditorEvent::ToggleBold => {
-                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), window, cx);
+                self.toggle_doc_bold_action(window, cx);
             }
             DocEditorEvent::ToggleItalic => {
-                self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_italic(p), window, cx);
+                self.toggle_doc_italic_action(window, cx);
             }
             DocEditorEvent::ToggleUnderline => {
-                self.apply_doc_format_to_selection(
-                    |st, p| st.toggle_paragraph_underline(p),
-                    window,
-                    cx,
-                );
+                self.toggle_doc_underline_action(window, cx);
             }
             DocEditorEvent::Save { save_as } => self.save_action(save_as, cx),
             DocEditorEvent::OpenFind { focus_replace } => {
@@ -709,16 +820,7 @@ impl PlumeWorkspace {
                 self.doc_editor.update(cx, |ed, cx| {
                     ed.handle_mouse_down(position, click_count, shift, window, cx);
                 });
-                if let Some(snap) = self.doc_format_painter.take() {
-                    let span = self.doc_editor.read(cx).selected_para_span();
-                    if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
-                        doc.apply_to_para_span_labeled("文字格式刷", span, |st, p| {
-                            st.restore_paragraph_format(p, &snap);
-                        });
-                    }
-                    self.status_hint = "已套用文字格式刷（Ctrl+Z 可撤销）".to_string();
-                    cx.notify();
-                } else if click_count >= 2 {
+                if self.doc_format_painter.is_none() && click_count >= 2 {
                     self.show_doc_mini_toolbar_for_selection(cx);
                     cx.notify();
                 }
@@ -730,7 +832,26 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::BodyMouseUp => {
                 self.doc_editor.update(cx, |ed, _| ed.handle_mouse_up());
-                self.show_doc_mini_toolbar_for_selection(cx);
+                if let Some(snap) = self.doc_format_painter.take() {
+                    let sel = self.doc_editor.read(cx).selection();
+                    if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                        if !sel.is_empty() {
+                            // 拖选局部文字刷格式：严格仅套用字符级字体格式，不误改整段
+                            let brush_font = snap.font.clone();
+                            doc.apply_char_format_to_range("文字格式刷", sel, |f| {
+                                *f = brush_font.clone();
+                            });
+                        } else {
+                            let p = sel.head.para;
+                            doc.apply_to_para_span_labeled("文字格式刷", (p, p), |st, idx| {
+                                st.restore_paragraph_format(idx, &snap);
+                            });
+                        }
+                    }
+                    self.status_hint = "已套用文字格式刷（Ctrl+Z 可撤销）".to_string();
+                } else {
+                    self.show_doc_mini_toolbar_for_selection(cx);
+                }
                 cx.notify();
             }
             DocCanvasAction::BodyContextMenu(position) => {

@@ -365,6 +365,8 @@ pub struct PlumeWorkspace {
     font_dialog_sz_scroll: ScrollHandle,
     /// Word 格式刷采集的完整段落与字体格式快照。
     doc_format_painter: Option<ParagraphFormatSnapshot>,
+    /// Word 中文 IME 拼音组合前暂存的段落原始多 Run 快照（确保组合输入不破坏段内其他局部格式）。
+    doc_ime_saved_runs: Option<(usize, Vec<(String, plume_doc::DocFontSettings)>, plume_doc::DocFontSettings)>,
     /// Word 荧光笔最近使用的突出显示颜色（默认黄色）。
     last_doc_highlight: DocHighlightColor,
     /// 未保存关闭标签页 / 退出程序确认模态框状态。
@@ -954,6 +956,7 @@ impl PlumeWorkspace {
             font_dialog_cn_scroll: ScrollHandle::new(),
             font_dialog_sz_scroll: ScrollHandle::new(),
             doc_format_painter: None,
+            doc_ime_saved_runs: None,
             last_doc_highlight: DocHighlightColor::Yellow,
             close_prompt: None,
             force_close_confirmed: false,

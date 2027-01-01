@@ -3,14 +3,14 @@
 use gpui::{
     AnyElement, App, Entity, FontStyle, FontWeight, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, StrikethroughStyle, TextAlign, UnderlineStyle, Window, div,
-    prelude::*, px, rgb, rgba,
+    font, prelude::*, px, rgb, rgba,
 };
 use plume_doc::{
-    A4_HEIGHT_PX, A4_WIDTH_PX, DocHighlightColor, DocPage, DocUnderlineKind, FindMatch, PageBlock,
-    PageMargins, ParagraphView, TableView, TextAlignKind, WordDocument, paragraph_metrics_px,
+    A4_HEIGHT_PX, A4_WIDTH_PX, DocFontSettings, DocHighlightColor, DocPage, DocUnderlineKind,
+    FindMatch, PageBlock, PageMargins, ParagraphView, TableView, TextAlignKind, WordDocument,
 };
 
-use crate::doc_editor::{DocParagraphElement, PlumeDocEditor};
+use crate::doc_editor::{DocParagraphElement, DocRenderRun, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::text_input::PlumeTextInput;
 use crate::theme::OfficeTheme;
@@ -460,39 +460,39 @@ fn render_single_a4_page(
         )
 }
 
-/// 渲染统一实时可编辑段落（所有段落同源 DirectWrite 排版：保留首行缩进、倍距行高、字体样式、跨段选区、实时光标与查找高亮）。
-fn render_live_paragraph(
-    para: &ParagraphView,
-    doc_editor: &Entity<PlumeDocEditor>,
-    match_count: usize,
-    is_focused_match: bool,
+/// 将单个字符级 [`DocFontSettings`] 转换为 DirectWrite 渲染片段 [`DocRenderRun`]。
+fn build_doc_render_run(
+    byte_start: usize,
+    byte_end: usize,
+    f: &DocFontSettings,
     zoom: f32,
     theme: OfficeTheme,
-) -> gpui::Div {
-    let (base_font_px, base_line_h) = paragraph_metrics_px(para);
-    let script_scale = if para.superscript || para.subscript {
-        0.76
+) -> DocRenderRun {
+    let base_pt = (f.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
+    let base_px = (base_pt * 1.333).clamp(10.0, 96.0);
+    let script_scale = if f.superscript || f.subscript {
+        0.72
     } else {
         1.0
     };
-    let font_px = (base_font_px * zoom * script_scale).clamp(9.0, 56.0);
-    let line_h = (base_line_h * zoom).max(font_px + 4.0);
-    let first_indent_px = (para.first_line_indent_pt * 1.333 * zoom).max(0.0);
-    let text_align = match para.alignment {
-        TextAlignKind::Center => TextAlign::Center,
-        TextAlignKind::Right => TextAlign::Right,
-        _ => TextAlign::Left,
-    };
+    let font_px = (base_px * zoom * script_scale).clamp(8.0, 96.0);
 
-    let ink_color = theme.adapt_ink_color(para.text_color, false);
-    let mut final_ink = ink_color;
-    if para.hidden {
-        final_ink.a = 0.35;
+    // 垂直偏移：上标上浮、下标下沉、字符位置提升/降低（正值提升对应负向 Y 偏移）
+    let mut y_shift = -f.char_position_pt * 1.333 * zoom;
+    if f.superscript {
+        y_shift -= base_px * zoom * 0.28;
+    } else if f.subscript {
+        y_shift += base_px * zoom * 0.16;
     }
 
-    let highlight_bg: Option<Hsla> = para.highlight_color.to_rgb().map(|c| {
+    let mut ink = theme.adapt_ink_color(f.text_color, false);
+    if f.hidden {
+        ink.a = 0.35;
+    }
+
+    let background_color: Option<Hsla> = f.highlight_color.to_rgb().map(|c| {
         if theme.appearance.is_dark() {
-            // 夜间模式自动柔化荧光笔亮度，保证白字高可读性
+            // 夜间模式自动柔化荧光笔亮度，保证浅色文字高可读性
             gpui::Rgba {
                 r: c.r as f32 / 255.0 * 0.55,
                 g: c.g as f32 / 255.0 * 0.55,
@@ -511,37 +511,109 @@ fn render_live_paragraph(
         }
     });
 
-    let underline_style = match para.underline_kind {
-        DocUnderlineKind::None if !para.underline => None,
+    let underline = match f.underline_kind {
+        DocUnderlineKind::None => None,
         DocUnderlineKind::Wave => Some(UnderlineStyle {
-            color: Some(final_ink),
+            color: Some(ink),
             thickness: px(1.2),
             wavy: true,
         }),
         DocUnderlineKind::Thick | DocUnderlineKind::Double => Some(UnderlineStyle {
-            color: Some(final_ink),
+            color: Some(ink),
             thickness: px(1.9),
             wavy: false,
         }),
         _ => Some(UnderlineStyle {
-            color: Some(final_ink),
+            color: Some(ink),
             thickness: px(1.0),
             wavy: false,
         }),
     };
 
-    let strikethrough_style = if para.double_strikethrough {
+    let strikethrough = if f.double_strikethrough {
         Some(StrikethroughStyle {
-            color: Some(final_ink),
+            color: Some(ink),
             thickness: px(2.0),
         })
-    } else if para.strikethrough {
+    } else if f.strikethrough {
         Some(StrikethroughStyle {
-            color: Some(final_ink),
+            color: Some(ink),
             thickness: px(1.1),
         })
     } else {
         None
+    };
+
+    let family = if f.east_asia_font.trim().is_empty() {
+        "SimSun".to_string()
+    } else {
+        f.east_asia_font.clone()
+    };
+    let mut gpui_font = font(family);
+    if f.bold {
+        gpui_font.weight = FontWeight::BOLD;
+    }
+    if f.italic {
+        gpui_font.style = FontStyle::Italic;
+    }
+
+    DocRenderRun {
+        byte_start,
+        byte_end,
+        font: gpui_font,
+        font_size: px(font_px),
+        color: ink,
+        background_color,
+        underline,
+        strikethrough,
+        y_shift: px(y_shift),
+    }
+}
+
+/// 渲染统一实时可编辑段落（所有段落同源 DirectWrite 多 Run 排版：支持段内局部粗斜/字号/颜色/荧光笔/上下标混排、首行缩进、跨段选区与实时光标）。
+fn render_live_paragraph(
+    para: &ParagraphView,
+    doc_editor: &Entity<PlumeDocEditor>,
+    match_count: usize,
+    is_focused_match: bool,
+    zoom: f32,
+    theme: OfficeTheme,
+) -> gpui::Div {
+    let base_pt = (para.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
+    let base_font_px = (base_pt * 1.333 * zoom).clamp(9.0, 96.0);
+    let line_spacing_mult = if para.line_spacing_multiple > 0.5 {
+        para.line_spacing_multiple
+    } else {
+        1.5
+    };
+    let exact_line_height = para
+        .line_spacing_exact_pt
+        .map(|pt| px((pt * 1.333 * zoom).clamp(base_font_px + 2.0, 180.0)));
+    let line_h = exact_line_height
+        .map(f32::from)
+        .unwrap_or_else(|| (base_font_px * line_spacing_mult).max(base_font_px + 4.0));
+    let first_indent_px = (para.first_line_indent_pt * 1.333 * zoom).max(0.0);
+    let text_align = match para.alignment {
+        TextAlignKind::Center => TextAlign::Center,
+        TextAlignKind::Right => TextAlign::Right,
+        _ => TextAlign::Left,
+    };
+
+    let mut final_ink = theme.adapt_ink_color(para.text_color, false);
+    if para.hidden {
+        final_ink.a = 0.35;
+    }
+
+    let render_runs: Vec<DocRenderRun> = if !para.runs.is_empty() {
+        para.runs
+            .iter()
+            .map(|r| build_doc_render_run(r.byte_start, r.byte_end, &r.font, zoom, theme))
+            .collect()
+    } else if !para.text.is_empty() {
+        let f = para.to_font_settings();
+        vec![build_doc_render_run(0, para.text.len(), &f, zoom, theme)]
+    } else {
+        Vec::new()
     };
 
     let mut container = div()
@@ -552,7 +624,7 @@ fn render_live_paragraph(
         .rounded(px(2.0))
         .cursor_text()
         .font_family(para.font_family.clone())
-        .text_size(px(font_px))
+        .text_size(px(base_font_px))
         .line_height(px(line_h))
         .text_color(final_ink);
 
@@ -585,13 +657,13 @@ fn render_live_paragraph(
         editor: doc_editor.clone(),
         para_index: para.index,
         text: para.text.clone().into(),
-        font_size: px(font_px),
+        font_size: px(base_font_px),
         line_height: px(line_h),
+        line_spacing_mult,
+        exact_line_height,
         text_align,
         first_indent_px: px(first_indent_px),
-        highlight_bg,
-        underline_style,
-        strikethrough_style,
+        runs: render_runs,
     });
 
     if match_count > 0 {
@@ -616,7 +688,6 @@ fn render_live_paragraph(
         );
     }
 
-    let _ = FontStyle::Normal;
     container
 }
 

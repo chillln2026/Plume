@@ -147,19 +147,16 @@ const DIALOG_FONT_COLORS: &[(&str, Option<u32>)] = &[
 ];
 
 impl PlumeWorkspace {
-    /// 打开 WPS Word「字体」设置对话框（支持 `Ctrl+D`、右键「字体(F)...」与功能区入口）。
+    /// 打开 WPS Word「字体」设置对话框（支持 `Ctrl+D`、右键「字体(F)...」与功能区入口，精准回显当前选中文字的字符格式）。
     pub(super) fn open_doc_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ed_sel_para = self.doc_editor.read(cx).selection().head.para;
+        let sel = self.doc_editor.read(cx).selection();
         let selected = self.doc_editor.read(cx).selected_text();
         let Some(DocumentTab::Doc(doc)) = self.current_tab() else {
             return;
         };
-        let para_idx = ed_sel_para.min(doc.state.paragraph_count().saturating_sub(1));
+        let para_idx = sel.head.para.min(doc.state.paragraph_count().saturating_sub(1));
         let para_view = doc.state.paragraph_view(para_idx);
-        let settings = para_view
-            .as_ref()
-            .map(|v| v.to_font_settings())
-            .unwrap_or_default();
+        let settings = doc.font_at_range(sel);
         let raw_preview = if !selected.trim().is_empty() {
             selected.replace(['\r', '\n'], " ")
         } else if let Some(ref v) = para_view
@@ -213,16 +210,16 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 提交 WPS「字体」对话框配置至当前选区覆盖的所有段落（写入原子撤销栈）。
+    /// 提交 WPS「字体」对话框配置：有选区时严格仅作用于选中字符，无选区时作用于当前段落（写入原子撤销栈）。
     pub(super) fn commit_doc_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dlg) = self.doc_font_dialog.take() else {
             return;
         };
         let settings = dlg.settings;
-        let span = self.doc_editor.read(cx).selected_para_span();
+        let sel = self.doc_editor.read(cx).selection();
         if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
-            doc.apply_to_para_span_labeled("字体格式设置", span, |st, p| {
-                st.apply_font_settings(p, &settings);
+            doc.apply_char_format_to_range("字体格式设置", sel, |f| {
+                *f = settings.clone();
             });
         }
         self.recent_fonts
@@ -293,17 +290,22 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 切换 Word 格式刷（采集当前活动段落完整字体与段落格式，下次点击段落一键套用）。
+    /// 切换 Word 格式刷（采集当前选区/光标处的字符级字体格式与所在段落排版格式；拖选目标文字仅刷字符，单击刷整段）。
     pub(super) fn toggle_doc_format_painter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.doc_format_painter.is_some() {
             self.doc_format_painter = None;
             self.status_hint = "已退出文字格式刷".to_string();
-        } else if let Some(DocumentTab::Doc(doc)) = self.current_tab() {
-            let p = doc.active_paragraph;
-            if let Some(snap) = doc.state.capture_paragraph_format(p) {
-                self.doc_format_painter = Some(snap);
-                self.status_hint =
-                    "文字格式刷已开启：点击或框选目标段落即可套用相同格式（Esc 退出）".to_string();
+        } else {
+            let sel = self.doc_editor.read(cx).selection();
+            if let Some(DocumentTab::Doc(doc)) = self.current_tab() {
+                let p = sel.head.para.min(doc.state.paragraph_count().saturating_sub(1));
+                if let Some(mut snap) = doc.state.capture_paragraph_format(p) {
+                    snap.font = doc.font_at_range(sel);
+                    self.doc_format_painter = Some(snap);
+                    self.status_hint =
+                        "文字格式刷已开启：拖选目标文字仅套用字体格式，单击段落套用整段格式（Esc 退出）"
+                            .to_string();
+                }
             }
         }
         self.focus_doc_editor(window, cx);
@@ -335,27 +337,43 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 在 Word 当前光标/选区处插入超链接占位文本（`Ctrl+K` / 右键「超链接(H)...」）。
+    /// 在 Word 当前光标/选区处插入超链接占位文本，并仅对新插入的超链接区间应用蓝色下划线样式（`Ctrl+K` / 右键「超链接(H)...」）。
     pub(super) fn insert_doc_hyperlink_action(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sel = self.doc_editor.read(cx).selection();
         let sel_text = self.doc_editor.read(cx).selected_text();
         let snippet = if sel_text.trim().is_empty() {
             "https://plume.office".to_string()
         } else {
             format!("{} (https://)", sel_text.trim())
         };
-        self.insert_text_into_doc(&snippet, window, cx);
-        self.apply_doc_format_to_selection(
-            |st, p| {
-                st.set_paragraph_text_color(p, Some(ColorRgb::from_u32_rgb(0x2563EB)));
+        let start = sel.ordered().0;
+        let next_cursor = match self.current_tab_mut() {
+            Some(DocumentTab::Doc(doc)) => match doc.replace_doc_range(sel, &snippet) {
+                Ok(end) => {
+                    let link_range = plume_doc::DocRange::new(start, end);
+                    doc.apply_char_format_to_range("超链接样式", link_range, |f| {
+                        f.text_color = Some(ColorRgb::from_u32_rgb(0x2563EB));
+                        f.underline_kind = DocUnderlineKind::Single;
+                    });
+                    Some(end)
+                }
+                Err(_) => None,
             },
-            window,
-            cx,
-        );
-        self.status_hint = "已插入超链接文本（Ctrl+Z 可撤销）".to_string();
+            _ => None,
+        };
+        if let Some(cursor) = next_cursor {
+            self.sync_doc_editor_from_active_doc(
+                Some(plume_doc::DocRange::collapsed(cursor)),
+                Some(window),
+                cx,
+            );
+            self.focus_doc_editor(window, cx);
+        }
+        self.status_hint = "已插入超链接文本（仅超链接文字设为蓝字下划线，Ctrl+Z 可撤销）".to_string();
         cx.notify();
     }
 
@@ -430,14 +448,12 @@ impl PlumeWorkspace {
             Some(DocumentTab::Doc(d)) => d.state.paragraph_view(d.active_paragraph),
             _ => return div().into_any_element(),
         };
-        let cur_font = para
-            .as_ref()
-            .map(|p| p.font_family.as_str())
-            .unwrap_or("SimSun");
-        let cur_size = para.as_ref().map(|p| p.font_size_tenth_pt).unwrap_or(105);
-        let cur_bold = para.as_ref().is_some_and(|p| p.bold);
-        let cur_italic = para.as_ref().is_some_and(|p| p.italic);
-        let cur_underline = para.as_ref().is_some_and(|p| p.underline);
+        let sel_font = self.active_doc_font_at_selection(cx);
+        let cur_font = sel_font.east_asia_font.as_str();
+        let cur_size = sel_font.font_size_tenth_pt;
+        let cur_bold = sel_font.bold;
+        let cur_italic = sel_font.italic;
+        let cur_underline = sel_font.underline_kind != DocUnderlineKind::None;
         let cur_align = para.as_ref().map(|p| p.alignment).unwrap_or(TextAlignKind::Left);
         let painter_on = self.doc_format_painter.is_some();
 
@@ -640,8 +656,9 @@ impl PlumeWorkspace {
                             cx.stop_propagation();
                             w.prevent_default();
                             let color = this.last_doc_highlight;
-                            this.apply_doc_format_to_selection(
-                                |st, p| st.set_paragraph_highlight(p, color),
+                            this.apply_doc_char_format_to_selection(
+                                "设置突出显示",
+                                |f| f.highlight_color = color,
                                 w,
                                 cx,
                             );
@@ -918,7 +935,7 @@ impl PlumeWorkspace {
                     LucideIcon::Bold,
                     cur_bold,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), w, cx);
+                        this.toggle_doc_bold_action(w, cx);
                     }),
                     cx,
                 ))
@@ -927,11 +944,7 @@ impl PlumeWorkspace {
                     LucideIcon::Italic,
                     cur_italic,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(
-                            |st, p| st.toggle_paragraph_italic(p),
-                            w,
-                            cx,
-                        );
+                        this.toggle_doc_italic_action(w, cx);
                     }),
                     cx,
                 ))
@@ -940,11 +953,7 @@ impl PlumeWorkspace {
                     LucideIcon::Underline,
                     cur_underline,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(
-                            |st, p| st.toggle_paragraph_underline(p),
-                            w,
-                            cx,
-                        );
+                        this.toggle_doc_underline_action(w, cx);
                     }),
                     cx,
                 ))
@@ -976,7 +985,7 @@ impl PlumeWorkspace {
                     LucideIcon::Bold,
                     cur_bold,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), w, cx);
+                        this.toggle_doc_bold_action(w, cx);
                     }),
                     cx,
                 ))
@@ -985,11 +994,7 @@ impl PlumeWorkspace {
                     LucideIcon::Italic,
                     cur_italic,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(
-                            |st, p| st.toggle_paragraph_italic(p),
-                            w,
-                            cx,
-                        );
+                        this.toggle_doc_italic_action(w, cx);
                     }),
                     cx,
                 ))
@@ -998,11 +1003,7 @@ impl PlumeWorkspace {
                     LucideIcon::Underline,
                     cur_underline,
                     Box::new(|this, w, cx| {
-                        this.apply_doc_format_to_selection(
-                            |st, p| st.toggle_paragraph_underline(p),
-                            w,
-                            cx,
-                        );
+                        this.toggle_doc_underline_action(w, cx);
                     }),
                     cx,
                 ))
@@ -1082,8 +1083,9 @@ impl PlumeWorkspace {
                                         if hl != DocHighlightColor::None {
                                             this.last_doc_highlight = hl;
                                         }
-                                        this.apply_doc_format_to_selection(
-                                            |st, p| st.set_paragraph_highlight(p, hl),
+                                        this.apply_doc_char_format_to_selection(
+                                            "设置突出显示",
+                                            |f| f.highlight_color = hl,
                                             w,
                                             cx,
                                         );

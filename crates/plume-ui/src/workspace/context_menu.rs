@@ -721,8 +721,7 @@ impl PlumeWorkspace {
                 }),
                 MenuEntry::Separator,
                 item("cm-doc-clear-fmt", LucideIcon::Eraser, "清除格式", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(|st, p| st.clear_paragraph_format(p), w, cx);
-                    this.status_hint = "已清除当前段落自定义格式（Ctrl+Z 可撤销）".to_string();
+                    this.clear_doc_format_action(w, cx);
                 }),
                 item("cm-doc-selall", LucideIcon::ListTree, "全选文档", "Ctrl+A", false, |this, w, cx| {
                     this.doc_editor.update(cx, |ed, cx| ed.select_all_document(w, cx));

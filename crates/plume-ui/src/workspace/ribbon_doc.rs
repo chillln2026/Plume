@@ -22,6 +22,7 @@ impl PlumeWorkspace {
             _ => return div().into_any_element(),
         };
 
+        let sel_font = self.active_doc_font_at_selection(cx);
         let cur_style = active_para_view
             .as_ref()
             .map(|p| p.style)
@@ -30,21 +31,13 @@ impl PlumeWorkspace {
             .as_ref()
             .map(|p| p.alignment)
             .unwrap_or(TextAlignKind::Left);
-        let cur_font = active_para_view
-            .as_ref()
-            .map(|p| p.font_family.as_str())
-            .unwrap_or("SimSun");
-        let cur_size = active_para_view
-            .as_ref()
-            .map(|p| p.font_size_tenth_pt)
-            .unwrap_or(105);
-        let cur_bold = active_para_view.as_ref().is_some_and(|p| p.bold);
-        let cur_italic = active_para_view.as_ref().is_some_and(|p| p.italic);
-        let cur_underline = active_para_view.as_ref().is_some_and(|p| p.underline);
-        let cur_strike = active_para_view.as_ref().is_some_and(|p| p.strikethrough);
-        let cur_highlight = active_para_view
-            .as_ref()
-            .is_some_and(|p| p.highlight_color != plume_doc::DocHighlightColor::None);
+        let cur_font = sel_font.east_asia_font.as_str();
+        let cur_size = sel_font.font_size_tenth_pt;
+        let cur_bold = sel_font.bold;
+        let cur_italic = sel_font.italic;
+        let cur_underline = sel_font.underline_kind != plume_doc::DocUnderlineKind::None;
+        let cur_strike = sel_font.strikethrough || sel_font.double_strikethrough;
+        let cur_highlight = sel_font.highlight_color != plume_doc::DocHighlightColor::None;
         let cur_line_sp = active_para_view
             .as_ref()
             .map(|p| p.line_spacing_multiple)
@@ -900,15 +893,7 @@ impl PlumeWorkspace {
                             LucideIcon::Eraser,
                             "清除格式",
                             theme,
-                            |this, w, cx| {
-                                this.apply_doc_format_to_selection(
-                                    |st, p| st.clear_paragraph_format(p),
-                                    w,
-                                    cx,
-                                );
-                                this.status_hint = "已清除当前段落自定义格式（Ctrl+Z 可撤销）".to_string();
-                                cx.notify();
-                            },
+                            |this, w, cx| this.clear_doc_format_action(w, cx),
                             cx,
                         ))
                         .child(Self::ribbon_tall_toggle_btn(
@@ -1217,17 +1202,7 @@ impl PlumeWorkspace {
                                                 "清格式",
                                                 false,
                                                 theme,
-                                                |this, w, cx| {
-                                                    this.apply_doc_format_to_selection(
-                                                        |st, p| st.clear_paragraph_format(p),
-                                                        w,
-                                                        cx,
-                                                    );
-                                                    this.status_hint =
-                                                        "已恢复默认正文格式（Ctrl+Z 可撤销）"
-                                                            .to_string();
-                                                    cx.notify();
-                                                },
+                                                |this, w, cx| this.clear_doc_format_action(w, cx),
                                                 cx,
                                             )),
                                     ),
@@ -1289,13 +1264,7 @@ impl PlumeWorkspace {
                                         "",
                                         cur_bold,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.toggle_paragraph_bold(p),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.toggle_doc_bold_action(w, cx),
                                         cx,
                                     ))
                                     .child(Self::ribbon_icon_btn(
@@ -1304,13 +1273,7 @@ impl PlumeWorkspace {
                                         "",
                                         cur_italic,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.toggle_paragraph_italic(p),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.toggle_doc_italic_action(w, cx),
                                         cx,
                                     ))
                                     .child(Self::ribbon_icon_btn(
@@ -1319,13 +1282,7 @@ impl PlumeWorkspace {
                                         "",
                                         cur_underline,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.toggle_paragraph_underline(p),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.toggle_doc_underline_action(w, cx),
                                         cx,
                                     ))
                                     .child(Self::ribbon_icon_btn(
@@ -1334,13 +1291,7 @@ impl PlumeWorkspace {
                                         "",
                                         cur_strike,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.toggle_paragraph_strikethrough(p),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.toggle_doc_strikethrough_action(w, cx),
                                         cx,
                                     ))
                                     .child(
@@ -1362,8 +1313,9 @@ impl PlumeWorkspace {
                                             } else {
                                                 this.last_doc_highlight
                                             };
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_highlight(p, next),
+                                            this.apply_doc_char_format_to_selection(
+                                                "设置突出显示",
+                                                |f| f.highlight_color = next,
                                                 w,
                                                 cx,
                                             );

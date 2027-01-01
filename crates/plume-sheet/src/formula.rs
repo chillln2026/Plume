@@ -111,8 +111,9 @@ pub struct ActiveFormulaCall {
     pub active_param_index: Option<usize>,
 }
 
-/// WPS「常用函数」默认推荐列表（按使用频次排列）。
+/// WPS「常用函数」默认推荐列表（按使用频次排列，包含 WPS 高频表达式求值函数 `EVALUATE`）。
 pub const COMMON_FUNCTION_NAMES: &[&str] = &[
+    "EVALUATE",
     "SUM",
     "AVERAGE",
     "IF",
@@ -135,6 +136,20 @@ pub const COMMON_FUNCTION_NAMES: &[&str] = &[
 /// 完整分类 Excel / IronCalc 函数目录（覆盖 WPS 全部 10 个分类）。
 pub const FORMULA_CATALOG: &[FormulaSuggestion] = &[
     // ==================== 数学和三角 ====================
+    FormulaSuggestion {
+        name: "EVALUATE",
+        category: FunctionCategory::MathTrig,
+        params: &["公式文本"],
+        signature: "EVALUATE(公式文本)",
+        description: "对文本形式的数学算式或公式求值并返回结果（兼容 WPS EVALUATE）",
+    },
+    FormulaSuggestion {
+        name: "NUMBERSTRING",
+        category: FunctionCategory::Text,
+        params: &["数值", "类型"],
+        signature: "NUMBERSTRING(数值, 类型)",
+        description: "将非负整数转换为中文小写(1)、财务大写(2)或逐位汉字(3)",
+    },
     FormulaSuggestion {
         name: "SUM",
         category: FunctionCategory::MathTrig,

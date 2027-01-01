@@ -20,6 +20,7 @@ use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 
 use crate::cf::{CellCfDecoration, ConditionalFormatRule, eval_three_color_scale};
+use crate::evaluate_ext::{evaluate_model_with_extensions, has_extended_formulas};
 use crate::types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, SelectionStats, SheetMetaInfo,
@@ -262,7 +263,12 @@ impl WorkbookState {
     }
 
     /// 从已加载的 IronCalc 模型构造工作簿状态并同步视图扩展信息。
-    fn from_model(model: Model<'static>) -> Self {
+    fn from_model(mut model: Model<'static>) -> Self {
+        // 若导入工作簿含 EVALUATE / NUMBERSTRING 等扩展函数，立即按扩展引擎刷新以确保结果准确
+        // （即便原工作簿携带 fullCalcOnLoad="1" 导致标准引擎将其重算为 0 / #NAME? 也可即刻修正）
+        if has_extended_formulas(&model) {
+            evaluate_model_with_extensions(&mut model);
+        }
         let count = model.workbook.worksheets.len().max(1);
         let mut sheet_exts = Vec::with_capacity(count);
         for sheet_idx in 0..count {
@@ -319,9 +325,9 @@ impl WorkbookState {
         IronCalcCodec::new().save_bytes(&self.model)
     }
 
-    /// 触发 IronCalc 依赖图重算。
+    /// 触发 IronCalc 依赖图重算（完整兼容 WPS `EVALUATE` 与 `NUMBERSTRING` 扩展函数）。
     pub fn evaluate(&mut self) {
-        self.model.evaluate();
+        evaluate_model_with_extensions(&mut self.model);
     }
 
     /// 写入单元格用户输入但不立即求值，用于批量装载。
@@ -340,7 +346,7 @@ impl WorkbookState {
             .map_err(PlumeError::Formula)
     }
 
-    /// 写入单元格用户输入并立即驱动 IronCalc 重新计算所有依赖公式。
+    /// 写入单元格用户输入并立即驱动依赖图重算（自动同步更新 `EVALUATE` 等扩展公式及下游汇总）。
     pub fn set_cell_input(
         &mut self,
         sheet: usize,
@@ -349,7 +355,7 @@ impl WorkbookState {
         input: &str,
     ) -> PlumeResult<()> {
         self.set_cell_input_no_eval(sheet, row, col, input)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 
@@ -661,7 +667,7 @@ impl WorkbookState {
         self.model
             .merge_cells_center(&area)
             .map_err(PlumeError::Document)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 
@@ -1333,7 +1339,7 @@ impl WorkbookState {
         self.model
             .insert_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 
@@ -1342,7 +1348,7 @@ impl WorkbookState {
         self.model
             .delete_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 
@@ -1351,7 +1357,7 @@ impl WorkbookState {
         self.model
             .insert_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 
@@ -1360,7 +1366,7 @@ impl WorkbookState {
         self.model
             .delete_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
-        self.model.evaluate();
+        self.evaluate();
         Ok(())
     }
 

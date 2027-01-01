@@ -2,6 +2,7 @@
 
 pub mod cf;
 pub mod commands;
+pub mod evaluate_ext;
 pub mod formula;
 pub mod types;
 pub mod workbook;
@@ -363,5 +364,103 @@ mod tests {
         assert_eq!(doc.cell_render_data(2, 0).text, "20");
         doc.show_formulas = true;
         assert_eq!(doc.cell_render_data(2, 0).text, "=AVERAGE(A1:A2)");
+    }
+
+    #[test]
+    fn evaluate_and_numberstring_recalculate_live_and_roundtrip_xlsx() {
+        let mut doc = SheetDocument::new_blank("扩展公式测试.xlsx").unwrap();
+
+        // 模拟经典 WPS 报销算式列与 =@IFERROR(evaluate(C...),0) 公式列
+        doc.commit_cell_edit(CellCoord::new(0, 2), "10+14+134*0.7").unwrap();
+        doc.commit_cell_edit(CellCoord::new(1, 2), "14+86*0.7").unwrap();
+        doc.commit_cell_edit(CellCoord::new(2, 2), "15").unwrap();
+        doc.commit_cell_edit(CellCoord::new(3, 2), "8+13+80+42+403*0.7").unwrap();
+        doc.commit_cell_edit(CellCoord::new(4, 2), "无效算式").unwrap();
+        doc.commit_cell_edit(CellCoord::new(5, 2), "10/0").unwrap();
+        // C7 留空
+
+        for row in 0..7 {
+            let r1 = row + 1;
+            doc.commit_cell_edit(
+                CellCoord::new(row, 3),
+                format!("=@IFERROR(evaluate(C{r1}),0)"),
+            )
+            .unwrap();
+        }
+        // 下游汇总依赖 EVALUATE 列与另一列
+        doc.commit_cell_edit(CellCoord::new(3, 4), "100").unwrap();
+        doc.commit_cell_edit(CellCoord::new(7, 3), "=SUM(D1:D7)+SUM(E1:E7)")
+            .unwrap();
+
+        assert!((doc.state.get_cell_number(0, 0, 3).unwrap() - 117.8).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 1, 3).unwrap() - 74.2).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 2, 3).unwrap() - 15.0).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 3, 3).unwrap() - 425.1).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 4, 3).unwrap() - 0.0).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 5, 3).unwrap() - 0.0).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 6, 3).unwrap() - 0.0).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 7, 3).unwrap() - 732.1).abs() < 1e-6);
+
+        // 编辑算式文本（+20），验证 EVALUATE 单元格与下游 SUM 同步实时重算，且原公式不丢失
+        doc.commit_cell_edit(CellCoord::new(3, 2), "8+13+80+42+403*0.7+20")
+            .unwrap();
+        assert!((doc.state.get_cell_number(0, 3, 3).unwrap() - 445.1).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 7, 3).unwrap() - 752.1).abs() < 1e-6);
+        let kept_formula = doc.state.get_cell_input(0, 3, 3);
+        assert!(
+            kept_formula.to_ascii_lowercase().contains("evaluate(c4)"),
+            "原公式应无损保留，实际: {kept_formula}"
+        );
+
+        // 撤销后恢复为 425.1 / 732.1，重做后回到 445.1 / 752.1
+        doc.undo().unwrap();
+        assert!((doc.state.get_cell_number(0, 3, 3).unwrap() - 425.1).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 7, 3).unwrap() - 732.1).abs() < 1e-6);
+        doc.redo().unwrap();
+        assert!((doc.state.get_cell_number(0, 3, 3).unwrap() - 445.1).abs() < 1e-6);
+        assert!((doc.state.get_cell_number(0, 7, 3).unwrap() - 752.1).abs() < 1e-6);
+
+        // 复杂参数表达式（SUBSTITUTE / 字符串拼接 / 内含公式）与 NUMBERSTRING
+        doc.commit_cell_edit(CellCoord::new(8, 2), "12×5+3").unwrap();
+        doc.commit_cell_edit(
+            CellCoord::new(8, 3),
+            r#"=EVALUATE(SUBSTITUTE(C9,"×","*"))"#,
+        )
+        .unwrap();
+        assert!((doc.state.get_cell_number(0, 8, 3).unwrap() - 63.0).abs() < 1e-6);
+
+        doc.commit_cell_edit(CellCoord::new(9, 3), r#"=EVALUATE(C3&"+5")"#)
+            .unwrap();
+        assert!((doc.state.get_cell_number(0, 9, 3).unwrap() - 20.0).abs() < 1e-6);
+
+        doc.commit_cell_edit(CellCoord::new(10, 3), r#"=EVALUATE("SUM(D1:D3)")"#)
+            .unwrap();
+        assert!((doc.state.get_cell_number(0, 10, 3).unwrap() - 207.0).abs() < 1e-6);
+
+        doc.commit_cell_edit(CellCoord::new(11, 3), "=NUMBERSTRING(1234, 1)")
+            .unwrap();
+        assert_eq!(doc.cell_render_data(11, 3).text, "一千二百三十四");
+        doc.commit_cell_edit(CellCoord::new(12, 3), "=NUMBERSTRING(1234, 2)")
+            .unwrap();
+        assert_eq!(doc.cell_render_data(12, 3).text, "壹仟贰佰叁拾肆");
+
+        // .xlsx 保存并回读，验证原始 EVALUATE 公式与最新计算值均可无损往返且再次重算正常
+        let bytes = doc.state.save_bytes().unwrap();
+        let mut reloaded = WorkbookState::open_bytes(&bytes, "扩展公式测试.xlsx").unwrap();
+        assert!((reloaded.get_cell_number(0, 3, 3).unwrap() - 445.1).abs() < 1e-6);
+        assert!((reloaded.get_cell_number(0, 7, 3).unwrap() - 752.1).abs() < 1e-6);
+        reloaded.evaluate();
+        assert!((reloaded.get_cell_number(0, 3, 3).unwrap() - 445.1).abs() < 1e-6);
+        assert!(
+            reloaded
+                .get_cell_input(0, 3, 3)
+                .to_ascii_lowercase()
+                .contains("evaluate(c4)")
+        );
+
+        // 光标参数提示也能识别 evaluate(...)
+        let call = active_formula_call_at_cursor("=@IFERROR(evaluate(C7),0)", 20).unwrap();
+        assert_eq!(call.func.name, "EVALUATE");
+        assert_eq!(call.active_param_index, Some(0));
     }
 }

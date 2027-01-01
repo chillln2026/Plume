@@ -10,8 +10,8 @@ pub use coords::{
 };
 pub use excel::{CalamineImporter, IronCalcCodec};
 pub use traits::{
-    DocumentFormat, ImportedCell, ImportedCellValue, ImportedSheet, ImportedWorkbook,
-    LegacySpreadsheetImporter, SpreadsheetCodec, WordCodec,
+    DocumentFormat, ImportedCell, ImportedCellValue, ImportedMergeRegion, ImportedSheet,
+    ImportedWorkbook, LegacySpreadsheetImporter, SpreadsheetCodec, WordCodec,
 };
 pub use word::RdocxCodec;
 
@@ -74,5 +74,25 @@ mod tests {
         assert_eq!(paras.len(), 2);
         assert_eq!(paras[0], "Plume Office 需求评审文档");
         assert_eq!(paras[1], "支持无损保留复杂 OOXML 节点与中文排版。");
+    }
+
+    #[test]
+    fn legacy_formula_translators_clean_biff8_xlfn_and_ods_openformula() {
+        assert_eq!(
+            excel::clean_biff8_xlfn_wrappers_for_test("User(_xlfn.COUNTIFS,$A$3:$A$20,A3)"),
+            "COUNTIFS($A$3:$A$20,A3)"
+        );
+        assert_eq!(
+            excel::translate_ods_openformula_for_test(r#"of:=CONCATENATE("a";"b")"#),
+            r#"CONCATENATE("a","b")"#
+        );
+        assert_eq!(
+            excel::translate_ods_openformula_for_test("of:=[.A1]>[.A2]"),
+            "A1>A2"
+        );
+        assert_eq!(
+            excel::translate_ods_openformula_for_test("of:=SUM(['Sheet 1'.$A$1:.A10])"),
+            "SUM('Sheet 1'!$A$1:A10)"
+        );
     }
 }

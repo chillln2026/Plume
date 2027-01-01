@@ -1,16 +1,22 @@
 //! 电子表格文件 I/O 适配器：基于 `ironcalc` 处理 `.xlsx` 读写，基于 `calamine` 兼容旧版 `.xls`/`.ods` 只读导入。
 
 use std::fs::File;
-use std::io::{BufWriter, Cursor};
+use std::io::{BufReader, BufWriter, Cursor, Read};
 use std::path::Path;
 
-use calamine::{Data, Reader, open_workbook_auto};
-use ironcalc::base::Model;
+use calamine::{Data, Reader, Sheets, open_workbook_auto};
+use ironcalc::base::expressions::types::Area as IcArea;
+use ironcalc::base::types::CellType as IcCellType;
+use ironcalc::base::{DefinedNameEntry, Model};
 use plume_core::{PlumeError, PlumeResult};
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event as XmlEvent;
+use rustc_hash::FxHashMap;
+use zip::ZipArchive;
 
 use crate::traits::{
-    DocumentFormat, ImportedCell, ImportedCellValue, ImportedSheet, ImportedWorkbook,
-    LegacySpreadsheetImporter, SpreadsheetCodec,
+    DocumentFormat, ImportedCell, ImportedCellValue, ImportedMergeRegion, ImportedSheet,
+    ImportedWorkbook, LegacySpreadsheetImporter, SpreadsheetCodec,
 };
 
 /// 基于 `calamine` 的旧版电子表格（`.xls`/`.ods`/`.xlsb`）只读导入器。
@@ -21,54 +27,110 @@ impl LegacySpreadsheetImporter for CalamineImporter {
     fn import_file(&self, path: &Path) -> PlumeResult<ImportedWorkbook> {
         let mut wb = open_workbook_auto(path)
             .map_err(|e| PlumeError::Ooxml(format!("calamine 打开表格失败: {e}")))?;
+        let fmt = DocumentFormat::from_path(path).unwrap_or(DocumentFormat::Xls);
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Workbook")
             .to_string();
 
+        let defined_names: Vec<(String, String)> = wb
+            .defined_names()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
         let sheet_names = wb.sheet_names();
+        let ods_merges_by_sheet = if fmt == DocumentFormat::Ods {
+            extract_ods_merges(path).unwrap_or_default()
+        } else {
+            FxHashMap::default()
+        };
         let mut sheets = Vec::with_capacity(sheet_names.len());
 
         for sheet_name in sheet_names {
-            let mut cells = Vec::new();
             let formulas = wb.worksheet_formula(&sheet_name).ok();
+            // 使用绝对坐标 `(abs_row, abs_col)` 汇总值与公式，修复 `used_cells()` 相对 `range.start()` 导致整表平移错行的缺陷
+            let mut cell_map: FxHashMap<(u32, u32), (ImportedCellValue, Option<String>)> =
+                FxHashMap::default();
 
             if let Ok(range) = wb.worksheet_range(&sheet_name) {
+                let (start_r, start_c) = range.start().unwrap_or((0, 0));
                 for (r, c, data) in range.used_cells() {
-                    let row = r as u32;
-                    let col = c as u32;
-                    let formula = formulas
-                        .as_ref()
-                        .and_then(|f| f.get_value((row, col)))
-                        .filter(|s| !s.is_empty())
-                        .cloned();
+                    let abs_row = start_r + r as u32;
+                    let abs_col = start_c + c as u32;
                     let value = match data {
                         Data::Empty => ImportedCellValue::Empty,
                         Data::Int(i) => ImportedCellValue::Number(*i as f64),
                         Data::Float(f) => ImportedCellValue::Number(*f),
                         Data::String(s) => ImportedCellValue::Text(s.clone()),
                         Data::Bool(b) => ImportedCellValue::Bool(*b),
-                        Data::DateTime(dt) => ImportedCellValue::Number(dt.as_f64()),
+                        Data::DateTime(dt) => ImportedCellValue::DateTime(dt.as_f64()),
                         Data::DateTimeIso(s) | Data::DurationIso(s) => {
                             ImportedCellValue::Text(s.clone())
                         }
                         Data::Error(err) => ImportedCellValue::Error(format!("{err:?}")),
                     };
-                    if value != ImportedCellValue::Empty || formula.is_some() {
-                        cells.push(ImportedCell {
-                            row,
-                            col,
-                            value,
-                            formula,
+                    if value != ImportedCellValue::Empty {
+                        cell_map.insert((abs_row, abs_col), (value, None));
+                    }
+                }
+            }
+
+            if let Some(ref f_range) = formulas {
+                let (f_start_r, f_start_c) = f_range.start().unwrap_or((0, 0));
+                for (r, c, f_text) in f_range.used_cells() {
+                    if f_text.is_empty() {
+                        continue;
+                    }
+                    let abs_row = f_start_r + r as u32;
+                    let abs_col = f_start_c + c as u32;
+                    let normalized = normalize_legacy_formula(f_text, fmt);
+                    let entry = cell_map
+                        .entry((abs_row, abs_col))
+                        .or_insert_with(|| (ImportedCellValue::Empty, None));
+                    entry.1 = Some(normalized);
+                }
+            }
+
+            let mut cells: Vec<ImportedCell> = cell_map
+                .into_iter()
+                .map(|((row, col), (value, formula))| ImportedCell {
+                    row,
+                    col,
+                    value,
+                    formula,
+                })
+                .collect();
+            cells.sort_unstable_by_key(|c| (c.row, c.col));
+
+            // 提取旧版 `.xls` 与 `.ods` 合并单元格区域
+            let mut merges = Vec::new();
+            if let Sheets::Xls(ref xls) = wb
+                && let Ok(dims) = xls.merge_cells_by_sheet_name(&sheet_name)
+            {
+                for d in dims {
+                    let (sr, sc) = d.start;
+                    let (er, ec) = d.end;
+                    if er >= sr && ec >= sc && (er > sr || ec > sc) {
+                        merges.push(ImportedMergeRegion {
+                            start_row: sr,
+                            start_col: sc,
+                            end_row: er,
+                            end_col: ec,
                         });
                     }
                 }
+            } else if fmt == DocumentFormat::Ods
+                && let Some(ods_list) = ods_merges_by_sheet.get(&sheet_name)
+            {
+                merges.extend_from_slice(ods_list);
             }
 
             sheets.push(ImportedSheet {
                 name: sheet_name,
                 cells,
+                merges,
             });
         }
 
@@ -76,10 +138,241 @@ impl LegacySpreadsheetImporter for CalamineImporter {
             sheets.push(ImportedSheet {
                 name: "Sheet1".to_string(),
                 cells: Vec::new(),
+                merges: Vec::new(),
             });
         }
 
-        Ok(ImportedWorkbook { name, sheets })
+        Ok(ImportedWorkbook {
+            name,
+            sheets,
+            defined_names,
+        })
+    }
+}
+
+/// 从 `.ods` 压缩包的 `content.xml` 解析各工作表的合并单元格区域（`table:number-rows-spanned` / `table:number-columns-spanned`）。
+fn extract_ods_merges(path: &Path) -> Option<FxHashMap<String, Vec<ImportedMergeRegion>>> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
+    let mut content = String::new();
+    archive
+        .by_name("content.xml")
+        .ok()?
+        .read_to_string(&mut content)
+        .ok()?;
+
+    let mut reader = XmlReader::from_str(&content);
+    let mut result: FxHashMap<String, Vec<ImportedMergeRegion>> = FxHashMap::default();
+    let mut cur_sheet: Option<String> = None;
+    let mut cur_row: u32 = 0;
+    let mut cur_col: u32 = 0;
+    let mut row_repeat: u32 = 1;
+
+    let parse_attr_u32 = |e: &quick_xml::events::BytesStart<'_>, target: &str| -> Option<u32> {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == target {
+                return attr.value.parse::<u32>().ok();
+            }
+        }
+        None
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(ref e)) => match e.name().as_ref() {
+                "table:table" => {
+                    cur_sheet = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == "table:name").then(|| a.value.into_owned())
+                    });
+                    cur_row = 0;
+                }
+                "table:table-row" => {
+                    cur_col = 0;
+                    row_repeat = parse_attr_u32(e, "table:number-rows-repeated")
+                        .unwrap_or(1)
+                        .min(100_000);
+                }
+                "table:table-cell" | "table:covered-table-cell" => {
+                    let col_rep = parse_attr_u32(e, "table:number-columns-repeated")
+                        .unwrap_or(1)
+                        .min(16_384);
+                    if e.name().as_ref() == "table:table-cell" {
+                        let r_span = parse_attr_u32(e, "table:number-rows-spanned").unwrap_or(1);
+                        let c_span = parse_attr_u32(e, "table:number-columns-spanned").unwrap_or(1);
+                        if (r_span > 1 || c_span > 1)
+                            && let Some(ref sname) = cur_sheet
+                        {
+                            result.entry(sname.clone()).or_default().push(
+                                ImportedMergeRegion {
+                                    start_row: cur_row,
+                                    start_col: cur_col,
+                                    end_row: cur_row.saturating_add(r_span.saturating_sub(1)),
+                                    end_col: cur_col.saturating_add(c_span.saturating_sub(1)),
+                                },
+                            );
+                        }
+                    }
+                    cur_col = cur_col.saturating_add(col_rep);
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::Empty(ref e)) => match e.name().as_ref() {
+                "table:table-row" => {
+                    let rep = parse_attr_u32(e, "table:number-rows-repeated")
+                        .unwrap_or(1)
+                        .min(100_000);
+                    cur_row = cur_row.saturating_add(rep);
+                }
+                "table:table-cell" | "table:covered-table-cell" => {
+                    let col_rep = parse_attr_u32(e, "table:number-columns-repeated")
+                        .unwrap_or(1)
+                        .min(16_384);
+                    if e.name().as_ref() == "table:table-cell" {
+                        let r_span = parse_attr_u32(e, "table:number-rows-spanned").unwrap_or(1);
+                        let c_span = parse_attr_u32(e, "table:number-columns-spanned").unwrap_or(1);
+                        if (r_span > 1 || c_span > 1)
+                            && let Some(ref sname) = cur_sheet
+                        {
+                            result.entry(sname.clone()).or_default().push(
+                                ImportedMergeRegion {
+                                    start_row: cur_row,
+                                    start_col: cur_col,
+                                    end_row: cur_row.saturating_add(r_span.saturating_sub(1)),
+                                    end_col: cur_col.saturating_add(c_span.saturating_sub(1)),
+                                },
+                            );
+                        }
+                    }
+                    cur_col = cur_col.saturating_add(col_rep);
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::End(ref e)) => {
+                if e.name().as_ref() == "table:table-row" {
+                    cur_row = cur_row.saturating_add(row_repeat);
+                    row_repeat = 1;
+                } else if e.name().as_ref() == "table:table" {
+                    cur_sheet = None;
+                }
+            }
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
+/// 清洗旧版 `.xls` BIFF8 与 `.ods` OpenFormula 公式语法，转换为标准 Excel 公式表达式。
+fn normalize_legacy_formula(raw: &str, fmt: DocumentFormat) -> String {
+    let trimmed = raw.trim();
+    if fmt == DocumentFormat::Ods || trimmed.starts_with("of:=") || trimmed.starts_with("oooc:=") {
+        return translate_ods_openformula(trimmed);
+    }
+    let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    clean_biff8_xlfn_wrappers(body)
+}
+
+#[cfg(test)]
+pub(crate) fn clean_biff8_xlfn_wrappers_for_test(expr: &str) -> String {
+    clean_biff8_xlfn_wrappers(expr)
+}
+
+#[cfg(test)]
+pub(crate) fn translate_ods_openformula_for_test(raw: &str) -> String {
+    translate_ods_openformula(raw)
+}
+
+/// 清洗 calamine BIFF8 反编译产生的 `User(_xlfn.COUNTIFS, arg1, ...)` 包装函数为标准 `COUNTIFS(arg1, ...)`。
+fn clean_biff8_xlfn_wrappers(expr: &str) -> String {
+    let mut out = expr.to_string();
+    loop {
+        let Some(pos) = out.find("User(_xlfn.") else {
+            break;
+        };
+        let after_prefix = &out[pos + "User(_xlfn.".len()..];
+        // 提取函数名直至 `,` 或 `)`
+        let fn_end = after_prefix
+            .find([',', ')'])
+            .unwrap_or(after_prefix.len());
+        let fn_name = after_prefix[..fn_end].trim();
+        let rest_start = pos + "User(_xlfn.".len() + fn_end;
+        let rest = &out[rest_start..];
+        let rebuilt = if let Some(after_comma) = rest.strip_prefix(',') {
+            format!("{}{}({}", &out[..pos], fn_name, after_comma.trim_start())
+        } else {
+            format!("{}{}({}", &out[..pos], fn_name, rest)
+        };
+        out = rebuilt;
+    }
+    // 兼容独立 `_xlfn.` 前缀（如 `_xlfn.IFERROR(...)` -> `IFERROR(...)`）
+    out.replace("_xlfn.", "")
+}
+
+/// 将 ODS OpenFormula（`of:=CONCATENATE("a";"b")`、`of:=[.A1]>[.A2]`、`['Sheet 1'.A1:.B2]`）转换为标准 Excel 公式。
+fn translate_ods_openformula(raw: &str) -> String {
+    let s = raw
+        .strip_prefix("of:=")
+        .or_else(|| raw.strip_prefix("oooc:="))
+        .or_else(|| raw.strip_prefix('='))
+        .unwrap_or(raw)
+        .trim();
+
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quotes && b == b';' {
+            out.push(',');
+            i += 1;
+            continue;
+        }
+        if !in_quotes && b == b'[' {
+            if let Some(rel_end) = s[i + 1..].find(']') {
+                let inner = &s[i + 1..i + 1 + rel_end];
+                out.push_str(&convert_ods_ref(inner));
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 将单个 ODS 单元格或区域引用（如 `.A1`、`$Sheet1.A1:.B3`、`'$Sheet 1'.$A$1`）转为 Excel 引用。
+fn convert_ods_ref(inner: &str) -> String {
+    if let Some((lhs, rhs)) = inner.split_once(':') {
+        format!("{}:{}", convert_ods_single_ref(lhs), convert_ods_single_ref(rhs))
+    } else {
+        convert_ods_single_ref(inner)
+    }
+}
+
+fn convert_ods_single_ref(part: &str) -> String {
+    let trimmed = part.trim();
+    if let Some(rest) = trimmed.strip_prefix('.') {
+        return rest.to_string();
+    }
+    if let Some((sheet_raw, cell)) = trimmed.rsplit_once('.') {
+        let sheet = sheet_raw.trim_start_matches('$');
+        if sheet.is_empty() {
+            cell.to_string()
+        } else {
+            format!("{sheet}!{cell}")
+        }
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -110,6 +403,48 @@ impl IronCalcCodec {
         Self::default()
     }
 
+    /// 校验已加载 `.xlsx` 模型有效性、补算缺失 `<v>` 缓存的公式并刷新条件格式缓存。
+    fn finalize_loaded_xlsx_model(mut model: Model<'static>) -> PlumeResult<Model<'static>> {
+        if model.workbook.worksheets.is_empty() {
+            return Err(PlumeError::Ooxml(
+                "工作簿不包含任何有效工作表（文件可能已损坏）".to_string(),
+            ));
+        }
+
+        // 检测因 `.xlsx` 缺少 `<v>` 缓存节点而被 IronCalc 标记为 `#ERROR!` 的公式（如 `03_small_book1.xlsx`），
+        // 仅在发现此类缺失缓存公式时触发重算，以免冲掉含 `EVALUATE` 等外部缓存值的工作簿
+        let mut needs_eval = false;
+        let mut has_cf = false;
+        for (s_idx, ws) in model.workbook.worksheets.iter().enumerate() {
+            if !ws.conditional_formatting.is_empty() {
+                has_cf = true;
+            }
+            if !needs_eval {
+                for (r, c, cell) in ws.sheet_data.cells() {
+                    if cell.has_formula()
+                        && matches!(cell.get_type(), IcCellType::ErrorValue)
+                        && model
+                            .get_formatted_cell_value(s_idx as u32, r, c)
+                            .ok()
+                            .as_deref()
+                            == Some("#ERROR!")
+                    {
+                        needs_eval = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if needs_eval {
+            model.evaluate();
+        }
+        if has_cf {
+            model.evaluate_conditional_formatting();
+        }
+        Ok(model)
+    }
+
     /// 将 `calamine` 导入的旧版工作簿快照加载到 IronCalc 计算模型中。
     fn build_model_from_snapshot(&self, snap: ImportedWorkbook) -> PlumeResult<Model<'static>> {
         let mut model = Model::new_empty("Imported", self.locale, self.timezone, self.language)
@@ -125,43 +460,122 @@ impl IronCalcCodec {
                 new_idx
             };
 
+            // 暂存本工作表公式单元格与缓存值，待全部工作表与定义名称就绪后再写入公式，避免跨表引用报错
             for cell in &sheet.cells {
+                if cell.formula.is_some() {
+                    continue;
+                }
                 let row_1 = (cell.row + 1) as i32;
                 let col_1 = (cell.col + 1) as i32;
-                if let Some(ref f) = cell.formula {
-                    let expr = if f.starts_with('=') {
-                        f.clone()
-                    } else {
-                        format!("={f}")
-                    };
-                    let _ = model.set_user_input(sheet_idx, row_1, col_1, expr);
+                write_legacy_literal_cell(&mut model, sheet_idx, row_1, col_1, &cell.value);
+            }
+        }
+
+        // 先导入工作簿级定义名称（如 `ExpenseTypesList`），确保依赖定义名称的公式可正常解析
+        for (name, formula) in &snap.defined_names {
+            let cleaned_formula = clean_biff8_xlfn_wrappers(formula.trim().trim_start_matches('='));
+            if name.trim().is_empty() || cleaned_formula.is_empty() {
+                continue;
+            }
+            let _ = model.new_defined_name(DefinedNameEntry {
+                name: name.clone(),
+                scope: None,
+                formula: cleaned_formula,
+                hidden: false,
+                comment: String::new(),
+            });
+        }
+
+        // 写入公式单元格，并记录原始缓存值以兜底旧版 BIFF8 隐式交集/不支持语法
+        let mut formula_fallbacks: Vec<(u32, i32, i32, ImportedCellValue)> = Vec::new();
+        for (idx, sheet) in snap.sheets.iter().enumerate() {
+            let sheet_idx = idx as u32;
+            for cell in &sheet.cells {
+                let Some(ref f) = cell.formula else {
+                    continue;
+                };
+                let row_1 = (cell.row + 1) as i32;
+                let col_1 = (cell.col + 1) as i32;
+                let expr = if f.starts_with('=') {
+                    f.clone()
                 } else {
-                    match &cell.value {
-                        ImportedCellValue::Empty => {}
-                        ImportedCellValue::Number(n) => {
-                            let _ = model.set_user_input(sheet_idx, row_1, col_1, n.to_string());
-                        }
-                        ImportedCellValue::Text(t) => {
-                            let _ = model.set_user_input(sheet_idx, row_1, col_1, t.clone());
-                        }
-                        ImportedCellValue::Bool(b) => {
-                            let _ = model.set_user_input(
-                                sheet_idx,
-                                row_1,
-                                col_1,
-                                if *b { "TRUE" } else { "FALSE" }.to_string(),
-                            );
-                        }
-                        ImportedCellValue::Error(e) => {
-                            let _ = model.set_user_input(sheet_idx, row_1, col_1, e.clone());
-                        }
-                    }
+                    format!("={f}")
+                };
+                let _ = model.set_user_input(sheet_idx, row_1, col_1, expr);
+                if cell.value != ImportedCellValue::Empty
+                    && !matches!(cell.value, ImportedCellValue::Error(_))
+                {
+                    formula_fallbacks.push((sheet_idx, row_1, col_1, cell.value.clone()));
                 }
+            }
+
+            // 恢复旧版工作表合并单元格区域
+            for m in &sheet.merges {
+                let area = IcArea {
+                    sheet: sheet_idx,
+                    row: (m.start_row + 1) as i32,
+                    column: (m.start_col + 1) as i32,
+                    width: (m.end_col - m.start_col + 1) as i32,
+                    height: (m.end_row - m.start_row + 1) as i32,
+                };
+                let _ = model.merge_cells(&area);
             }
         }
 
         model.evaluate();
+
+        // 若旧版 `.xls` 存在动态数组 `#SPILL!`（旧版隐式交集 CSE 公式如 `=A1:A3*2`）或不支持的扩展宏函数，
+        // 且原文件携带有效非错误缓存值，则回填缓存值确保显示与 WPS/Excel 一致
+        let mut patched = false;
+        for (sheet_idx, row_1, col_1, cached) in formula_fallbacks {
+            if let Ok(val) = model.get_formatted_cell_value(sheet_idx, row_1, col_1)
+                && matches!(val.as_str(), "#SPILL!" | "#ERROR!" | "#NAME?")
+            {
+                write_legacy_literal_cell(&mut model, sheet_idx, row_1, col_1, &cached);
+                patched = true;
+            }
+        }
+        if patched {
+            model.evaluate();
+        }
         Ok(model)
+    }
+}
+
+/// 以精确类型将旧版字面量值写入 IronCalc，防止 `-`/`+`/`=` 开头的纯文本被误当公式解析，并为日期序列号附带日期格式。
+fn write_legacy_literal_cell(
+    model: &mut Model<'static>,
+    sheet_idx: u32,
+    row_1: i32,
+    col_1: i32,
+    value: &ImportedCellValue,
+) {
+    match value {
+        ImportedCellValue::Empty => {}
+        ImportedCellValue::Number(n) => {
+            let _ = model.update_cell_with_number(sheet_idx, row_1, col_1, *n);
+        }
+        ImportedCellValue::DateTime(serial) => {
+            let _ = model.update_cell_with_number(sheet_idx, row_1, col_1, *serial);
+            if let Ok(mut style) = model.get_style_for_cell(sheet_idx, row_1, col_1) {
+                let has_time = (serial.fract()).abs() > 1e-6;
+                style.num_fmt = if has_time {
+                    "yyyy-mm-dd hh:mm:ss".to_string()
+                } else {
+                    "yyyy-mm-dd".to_string()
+                };
+                let _ = model.set_cell_style(sheet_idx, row_1, col_1, &style);
+            }
+        }
+        ImportedCellValue::Text(t) => {
+            let _ = model.update_cell_with_text(sheet_idx, row_1, col_1, t);
+        }
+        ImportedCellValue::Bool(b) => {
+            let _ = model.update_cell_with_bool(sheet_idx, row_1, col_1, *b);
+        }
+        ImportedCellValue::Error(e) => {
+            let _ = model.set_user_input(sheet_idx, row_1, col_1, e.clone());
+        }
     }
 }
 
@@ -173,7 +587,6 @@ impl SpreadsheetCodec for IronCalcCodec {
         match fmt {
             DocumentFormat::Xlsx => {
                 let path_str = path.to_string_lossy();
-                // IronCalc 导入已遵循工作簿 fullCalcOnLoad 标志并保留 Excel/WPS 缓存公式结果（含 EVALUATE 等扩展函数），不强制全量重算以免冲掉缓存值
                 let model = ironcalc::import::load_from_xlsx(
                     &path_str,
                     self.locale,
@@ -181,7 +594,7 @@ impl SpreadsheetCodec for IronCalcCodec {
                     self.language,
                 )
                 .map_err(|e| PlumeError::Ooxml(format!("IronCalc 读取 XLSX 失败: {e:?}")))?;
-                Ok(model)
+                Self::finalize_loaded_xlsx_model(model)
             }
             DocumentFormat::Xls | DocumentFormat::Ods | DocumentFormat::Xlsb => {
                 let snapshot = CalamineImporter.import_file(path)?;
@@ -202,7 +615,7 @@ impl SpreadsheetCodec for IronCalcCodec {
             self.language,
         )
         .map_err(|e| PlumeError::Ooxml(format!("IronCalc 解析 XLSX 字节流失败: {e:?}")))?;
-        Ok(model)
+        Self::finalize_loaded_xlsx_model(model)
     }
 
     fn save_file(&self, model: &Self::Model, path: &Path) -> PlumeResult<()> {

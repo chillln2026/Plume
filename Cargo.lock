@@ -3916,9 +3916,11 @@ dependencies = [
  "calamine",
  "ironcalc",
  "plume-core",
+ "quick-xml 0.42.0",
  "rdocx",
  "rustc-hash 2.1.5",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

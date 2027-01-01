@@ -51,12 +51,23 @@ pub enum ImportedCellValue {
     Empty,
     /// 数值。
     Number(f64),
+    /// Excel 序列日期时间数值（导入后自动附加日期显示格式）。
+    DateTime(f64),
     /// 文本。
     Text(String),
     /// 布尔值。
     Bool(bool),
     /// 错误码文本。
     Error(String),
+}
+
+/// 引擎无关的导入合并单元格区域（0 起始闭区间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedMergeRegion {
+    pub start_row: u32,
+    pub start_col: u32,
+    pub end_row: u32,
+    pub end_col: u32,
 }
 
 /// 引擎无关的导入单元格记录。
@@ -79,6 +90,8 @@ pub struct ImportedSheet {
     pub name: String,
     /// 非空单元格稀疏集合。
     pub cells: Vec<ImportedCell>,
+    /// 合并单元格区域列表。
+    pub merges: Vec<ImportedMergeRegion>,
 }
 
 /// 引擎无关的导入工作簿快照。
@@ -88,6 +101,8 @@ pub struct ImportedWorkbook {
     pub name: String,
     /// 工作表列表。
     pub sheets: Vec<ImportedSheet>,
+    /// 工作簿级定义名称 `(名称, 引用公式)`。
+    pub defined_names: Vec<(String, String)>,
 }
 
 /// 旧版电子表格（`.xls` / `.ods` / `.xlsb`）只读导入接口。

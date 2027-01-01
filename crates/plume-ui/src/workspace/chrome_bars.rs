@@ -30,7 +30,7 @@ impl PlumeWorkspace {
             .items_end()
             .gap(px(3.0))
             .overflow_hidden()
-            .pl_2();
+            .when(!home_active, |d| d.pl_2());
 
         // 最左侧固定「首页」标签（不可关闭，随时可一键返回新建/打开/最近文档工作台）
         tabs_row = tabs_row.child(
@@ -247,113 +247,115 @@ impl PlumeWorkspace {
             .flex()
             .flex_row()
             .items_center()
-            // 左侧固定快捷工具栏：保存 / 撤销 / 重做（Lucide 矢量图标）
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .pr_2()
-                    .border_r_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .id("qat-save")
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(3.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_primary)
-                            .hover(move |s| s.bg(theme.hover_bg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, w, cx| {
-                                    w.prevent_default();
-                                    this.flush_pending_inline_edits(w, cx);
-                                    this.save_action(false, cx);
-                                    this.restore_primary_focus(w, cx);
-                                }),
-                            )
-                            .child(lucide_icon(LucideIcon::Save, 13.0, theme.accent))
-                            .child("保存"),
-                    )
-                    .child(
-                        div()
-                            .id("qat-undo")
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(3.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .when(can_undo, |d| {
-                                d.cursor_pointer()
-                                    .text_color(theme.text_primary)
-                                    .hover(move |s| s.bg(theme.hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, w, cx| {
-                                            w.prevent_default();
-                                            this.undo_action(w, cx);
-                                        }),
-                                    )
-                            })
-                            .when(!can_undo, |d| d.text_color(theme.text_muted))
-                            .child(lucide_icon(
-                                LucideIcon::Undo2,
-                                13.0,
-                                if can_undo {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                },
-                            ))
-                            .child("撤销"),
-                    )
-                    .child(
-                        div()
-                            .id("qat-redo")
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(3.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .when(can_redo, |d| {
-                                d.cursor_pointer()
-                                    .text_color(theme.text_primary)
-                                    .hover(move |s| s.bg(theme.hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, w, cx| {
-                                            w.prevent_default();
-                                            this.redo_action(w, cx);
-                                        }),
-                                    )
-                            })
-                            .when(!can_redo, |d| d.text_color(theme.text_muted))
-                            .child(lucide_icon(
-                                LucideIcon::Redo2,
-                                13.0,
-                                if can_redo {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                },
-                            ))
-                            .child("重做"),
-                    ),
-            )
+            // 仅在编辑具体表格或文档标签时显示左侧快捷工具栏（首页工作台隐藏保存/撤销/重做）
+            .when(!home_active, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .pr_2()
+                        .border_r_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .id("qat-save")
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .hover(move |s| s.bg(theme.hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        w.prevent_default();
+                                        this.flush_pending_inline_edits(w, cx);
+                                        this.save_action(false, cx);
+                                        this.restore_primary_focus(w, cx);
+                                    }),
+                                )
+                                .child(lucide_icon(LucideIcon::Save, 13.0, theme.accent))
+                                .child("保存"),
+                        )
+                        .child(
+                            div()
+                                .id("qat-undo")
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.5))
+                                .when(can_undo, |d| {
+                                    d.cursor_pointer()
+                                        .text_color(theme.text_primary)
+                                        .hover(move |s| s.bg(theme.hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, w, cx| {
+                                                w.prevent_default();
+                                                this.undo_action(w, cx);
+                                            }),
+                                        )
+                                })
+                                .when(!can_undo, |d| d.text_color(theme.text_muted))
+                                .child(lucide_icon(
+                                    LucideIcon::Undo2,
+                                    13.0,
+                                    if can_undo {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    },
+                                ))
+                                .child("撤销"),
+                        )
+                        .child(
+                            div()
+                                .id("qat-redo")
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.5))
+                                .when(can_redo, |d| {
+                                    d.cursor_pointer()
+                                        .text_color(theme.text_primary)
+                                        .hover(move |s| s.bg(theme.hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, w, cx| {
+                                                w.prevent_default();
+                                                this.redo_action(w, cx);
+                                            }),
+                                        )
+                                })
+                                .when(!can_redo, |d| d.text_color(theme.text_muted))
+                                .child(lucide_icon(
+                                    LucideIcon::Redo2,
+                                    13.0,
+                                    if can_redo {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    },
+                                ))
+                                .child("重做"),
+                        ),
+                )
+            })
             .child(tabs_row)
     }
 

@@ -350,6 +350,7 @@ impl PlumeWorkspace {
                 )
         };
 
+        let has_active_doc = self.current_tab().is_some();
         let menu_card = div()
             .absolute()
             .top(px(32.0))
@@ -369,15 +370,17 @@ impl PlumeWorkspace {
                 cx.stop_propagation();
                 w.prevent_default();
             })
-            .child(menu_item(
-                "menu-go-home",
-                LucideIcon::Home,
-                theme.accent,
-                "返回首页工作台",
-                "",
-                Box::new(|this, w, cx| this.switch_to_home(w, cx)),
-            ))
-            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
+            .when(has_active_doc, |d| {
+                d.child(menu_item(
+                    "menu-go-home",
+                    LucideIcon::Home,
+                    theme.accent,
+                    "返回首页工作台",
+                    "",
+                    Box::new(|this, w, cx| this.switch_to_home(w, cx)),
+                ))
+                .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
+            })
             .child(menu_item(
                 "menu-new-sheet",
                 LucideIcon::FileSpreadsheet,
@@ -411,22 +414,24 @@ impl PlumeWorkspace {
                 "Ctrl+O",
                 Box::new(|this, w, cx| this.open_file_action(w, cx)),
             ))
-            .child(menu_item(
-                "menu-save",
-                LucideIcon::Save,
-                theme.text_secondary,
-                "保存",
-                "Ctrl+S",
-                Box::new(|this, _, cx| this.save_action(false, cx)),
-            ))
-            .child(menu_item(
-                "menu-save-as",
-                LucideIcon::SaveAll,
-                theme.text_secondary,
-                "另存为...",
-                "Ctrl+Shift+S",
-                Box::new(|this, _, cx| this.save_action(true, cx)),
-            ))
+            .when(has_active_doc, |d| {
+                d.child(menu_item(
+                    "menu-save",
+                    LucideIcon::Save,
+                    theme.text_secondary,
+                    "保存",
+                    "Ctrl+S",
+                    Box::new(|this, _, cx| this.save_action(false, cx)),
+                ))
+                .child(menu_item(
+                    "menu-save-as",
+                    LucideIcon::SaveAll,
+                    theme.text_secondary,
+                    "另存为...",
+                    "Ctrl+Shift+S",
+                    Box::new(|this, _, cx| this.save_action(true, cx)),
+                ))
+            })
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
             .child(menu_item(
                 "menu-exit",

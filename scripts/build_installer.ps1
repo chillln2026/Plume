@@ -26,6 +26,8 @@ if (-not $SkipAppBuild) {
 
 $AppExe = Join-Path $RepoRoot "target\release\plume-app.exe"
 $IconFile = Join-Path $RepoRoot "assets\brand\plume-office.ico"
+$SheetIconFile = Join-Path $RepoRoot "assets\brand\plume-sheet-doc.ico"
+$WordIconFile = Join-Path $RepoRoot "assets\brand\plume-word-doc.ico"
 if (-not (Test-Path $AppExe)) { throw "未找到主程序产物: $AppExe" }
 
 Write-Host "=== [3/4] 压缩安装载荷与绿色便携包 ===" -ForegroundColor Cyan
@@ -38,6 +40,8 @@ New-Item -ItemType Directory -Force -Path $StageDir, $PayloadDir, $DistDir | Out
 
 Copy-Item $AppExe (Join-Path $StageDir "PlumeOffice.exe")
 Copy-Item $IconFile (Join-Path $StageDir "plume-office.ico")
+Copy-Item $SheetIconFile (Join-Path $StageDir "plume-sheet-doc.ico")
+Copy-Item $WordIconFile (Join-Path $StageDir "plume-word-doc.ico")
 
 $ReadmeText = @"
 Plume Office $Version (Windows x64 原生高性能办公套件)

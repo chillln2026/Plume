@@ -284,6 +284,8 @@ pub fn perform_install(
 
     let main_exe = opts.install_dir.join("PlumeOffice.exe");
     let icon_path = opts.install_dir.join("plume-office.ico");
+    let sheet_icon_path = opts.install_dir.join("plume-sheet-doc.ico");
+    let word_icon_path = opts.install_dir.join("plume-word-doc.ico");
     let uninstall_exe = opts.install_dir.join("uninstall.exe");
 
     // 2. 将安装程序自身复制为卸载程序 `uninstall.exe`
@@ -334,10 +336,20 @@ pub fn perform_install(
         )?;
     }
 
-    // 4. 注册 HKCU .xlsx / .docx 文件关联与打开方式
+    // 4. 注册 .xlsx / .xls / .ods 与 .docx 独立文件类型图标及打开方式
     if opts.register_file_assoc {
-        on_progress(92, "正在注册 .xlsx / .docx 文件关联...");
-        register_file_associations(&main_exe, &icon_path)?;
+        on_progress(92, "正在注册 .xlsx / .docx 独立图标与文件关联...");
+        let eff_sheet_icon = if sheet_icon_path.exists() {
+            sheet_icon_path.as_path()
+        } else {
+            icon_path.as_path()
+        };
+        let eff_word_icon = if word_icon_path.exists() {
+            word_icon_path.as_path()
+        } else {
+            icon_path.as_path()
+        };
+        register_file_associations(&main_exe, eff_sheet_icon, eff_word_icon)?;
     }
 
     // 5. 注册 Windows「设置 -> 应用 -> 已安装的应用」卸载条目
@@ -379,6 +391,8 @@ pub fn perform_uninstall() -> Result<PathBuf, String> {
     // 3. 删除主程序及附属文件，若自身位于安装目录内则通过延迟命令完成自清理
     let _ = fs::remove_file(install_dir.join("PlumeOffice.exe"));
     let _ = fs::remove_file(install_dir.join("plume-office.ico"));
+    let _ = fs::remove_file(install_dir.join("plume-sheet-doc.ico"));
+    let _ = fs::remove_file(install_dir.join("plume-word-doc.ico"));
     let _ = fs::remove_file(install_dir.join("使用说明.txt"));
 
     let self_exe = std::env::current_exe().ok();
@@ -454,23 +468,44 @@ fn create_windows_shortcut(
     }
 }
 
-/// 注册 `.xlsx` / `.docx` 文件关联与右键打开命令（管理员下优先写入 `HKEY_LOCAL_MACHINE`，自动兜底 `HKEY_CURRENT_USER`）。
-fn register_file_associations(main_exe: &Path, icon_path: &Path) -> Result<(), String> {
-    if register_file_associations_in(HKEY_LOCAL_MACHINE, main_exe, icon_path).is_ok() {
+/// 注册 `.xlsx` / `.xls` / `.ods` 与 `.docx` 独立文件类型图标及右键打开命令（管理员下优先写入 `HKEY_LOCAL_MACHINE` 并清理旧版 `HKCU` 残留覆盖项，无权限时自动兜底 `HKEY_CURRENT_USER`）。
+fn register_file_associations(
+    main_exe: &Path,
+    sheet_icon_path: &Path,
+    word_icon_path: &Path,
+) -> Result<(), String> {
+    if register_file_associations_in(
+        HKEY_LOCAL_MACHINE,
+        main_exe,
+        sheet_icon_path,
+        word_icon_path,
+    )
+    .is_ok()
+    {
+        // 清理早期用户级安装遗留在 HKCU 的同名 ProgID，避免在 HKCR 合并视图中覆盖新图标
+        delete_registry_tree(HKEY_CURRENT_USER, r"Software\Classes\PlumeOffice.Sheet");
+        delete_registry_tree(HKEY_CURRENT_USER, r"Software\Classes\PlumeOffice.Doc");
         return Ok(());
     }
-    register_file_associations_in(HKEY_CURRENT_USER, main_exe, icon_path)
+    register_file_associations_in(
+        HKEY_CURRENT_USER,
+        main_exe,
+        sheet_icon_path,
+        word_icon_path,
+    )
 }
 
 fn register_file_associations_in(
     root: HKEY,
     main_exe: &Path,
-    icon_path: &Path,
+    sheet_icon_path: &Path,
+    word_icon_path: &Path,
 ) -> Result<(), String> {
     let cmd = format!("\"{}\" \"%1\"", main_exe.display());
-    let icon = format!("\"{}\",0", icon_path.display());
+    let sheet_icon = format!("\"{}\",0", sheet_icon_path.display());
+    let word_icon = format!("\"{}\",0", word_icon_path.display());
 
-    // 表格 ProgID
+    // 表格 ProgID（独立翡翠绿 X 电子表格文档图标）
     set_registry_sz(
         root,
         r"Software\Classes\PlumeOffice.Sheet",
@@ -481,7 +516,7 @@ fn register_file_associations_in(
         root,
         r"Software\Classes\PlumeOffice.Sheet\DefaultIcon",
         "",
-        &icon,
+        &sheet_icon,
     )?;
     set_registry_sz(
         root,
@@ -495,14 +530,16 @@ fn register_file_associations_in(
         "",
         &cmd,
     )?;
-    set_registry_sz(
-        root,
-        r"Software\Classes\.xlsx\OpenWithProgids",
-        "PlumeOffice.Sheet",
-        "",
-    )?;
+    for ext in [".xlsx", ".xls", ".ods"] {
+        set_registry_sz(
+            root,
+            &format!(r"Software\Classes\{ext}\OpenWithProgids"),
+            "PlumeOffice.Sheet",
+            "",
+        )?;
+    }
 
-    // 文字文档 ProgID
+    // 文字文档 ProgID（独立钴蓝 W 文字文档图标）
     set_registry_sz(
         root,
         r"Software\Classes\PlumeOffice.Doc",
@@ -513,7 +550,7 @@ fn register_file_associations_in(
         root,
         r"Software\Classes\PlumeOffice.Doc\DefaultIcon",
         "",
-        &icon,
+        &word_icon,
     )?;
     set_registry_sz(
         root,
@@ -552,6 +589,8 @@ fn register_uninstall_entry(
     )
     .is_ok()
     {
+        // 清理早期用户级安装遗留在 HKCU 的重复卸载条目
+        delete_registry_tree(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY);
         return Ok(());
     }
     register_uninstall_entry_in(

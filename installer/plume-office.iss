@@ -49,6 +49,8 @@ Name: "assoc_docx"; Description: "将 .docx 文字文档关联到 Plume Office";
 [Files]
 Source: "..\target\release\plume-app.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\assets\brand\plume-office.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\brand\plume-sheet-doc.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\brand\plume-word-doc.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\requirements.md"; DestDir: "{app}"; DestName: "使用说明.md"; Flags: ignoreversion
 
 [Icons]
@@ -58,13 +60,15 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Sheet"; ValueType: string; ValueData: "Plume Office 电子表格"; Flags: uninsdeletekey; Tasks: assoc_xlsx
-Root: HKA; Subkey: "Software\Classes\PlumeOffice.Sheet\DefaultIcon"; ValueType: string; ValueData: """{app}\plume-office.ico"",0"; Tasks: assoc_xlsx
+Root: HKA; Subkey: "Software\Classes\PlumeOffice.Sheet\DefaultIcon"; ValueType: string; ValueData: """{app}\plume-sheet-doc.ico"",0"; Tasks: assoc_xlsx
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Sheet\shell\open"; ValueType: string; ValueData: "使用 Plume Office 打开"; Tasks: assoc_xlsx
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Sheet\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_xlsx
 Root: HKA; Subkey: "Software\Classes\.xlsx\OpenWithProgids"; ValueType: string; ValueName: "PlumeOffice.Sheet"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assoc_xlsx
+Root: HKA; Subkey: "Software\Classes\.xls\OpenWithProgids"; ValueType: string; ValueName: "PlumeOffice.Sheet"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assoc_xlsx
+Root: HKA; Subkey: "Software\Classes\.ods\OpenWithProgids"; ValueType: string; ValueName: "PlumeOffice.Sheet"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assoc_xlsx
 
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Doc"; ValueType: string; ValueData: "Plume Office 文字文档"; Flags: uninsdeletekey; Tasks: assoc_docx
-Root: HKA; Subkey: "Software\Classes\PlumeOffice.Doc\DefaultIcon"; ValueType: string; ValueData: """{app}\plume-office.ico"",0"; Tasks: assoc_docx
+Root: HKA; Subkey: "Software\Classes\PlumeOffice.Doc\DefaultIcon"; ValueType: string; ValueData: """{app}\plume-word-doc.ico"",0"; Tasks: assoc_docx
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Doc\shell\open"; ValueType: string; ValueData: "使用 Plume Office 打开"; Tasks: assoc_docx
 Root: HKA; Subkey: "Software\Classes\PlumeOffice.Doc\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_docx
 Root: HKA; Subkey: "Software\Classes\.docx\OpenWithProgids"; ValueType: string; ValueName: "PlumeOffice.Doc"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assoc_docx

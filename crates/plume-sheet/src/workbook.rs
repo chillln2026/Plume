@@ -24,6 +24,10 @@ use rustc_hash::FxHashMap;
 
 use crate::cf::{CellCfDecoration, ConditionalFormatRule, eval_three_color_scale};
 use crate::evaluate_ext::{evaluate_model_with_extensions, has_extended_formulas};
+use crate::ooxml_aux::{
+    SheetDrawingItem, SheetTableRegion, WorkbookAuxAssets, load_workbook_aux_from_path,
+    load_xlsx_aux_from_bytes,
+};
 use crate::types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, SelectionStats, SheetMetaInfo,
@@ -67,6 +71,10 @@ pub struct SheetViewExt {
     pub used_bounds: (u32, u32),
     /// 缓存 `row_heights_px` 中的最大行号，避免大表每帧遍历数十万自定义行高键。
     pub max_custom_row_height_idx: u32,
+    /// 工作表内嵌浮动图片与图表列表（`.xlsx` drawing / richData 与 `.ods` draw:frame）。
+    pub drawings: Vec<SheetDrawingItem>,
+    /// 工作表超级表（Table）与数据透视表（PivotTable）样式区域列表。
+    pub tables: Vec<SheetTableRegion>,
 }
 
 impl Default for SheetViewExt {
@@ -89,6 +97,8 @@ impl Default for SheetViewExt {
             max_merge_row_span: 0,
             used_bounds: (0, 0),
             max_custom_row_height_idx: 0,
+            drawings: Vec::new(),
+            tables: Vec::new(),
         }
     }
 }
@@ -113,6 +123,8 @@ pub struct WorkbookState {
     model: Model<'static>,
     /// 与各工作表一一对应的轻量 UI 视图扩展状态。
     sheet_exts: Vec<SheetViewExt>,
+    /// 初始打开时应默认激活的工作表索引（来自 `.xlsx` `activeTab` 或首个非隐藏工作表）。
+    initial_active_sheet: usize,
     /// 工作簿数据修订版本号（每次内容/筛选/行列变更递增，用于上层 $O(1)$ 选区统计缓存命中）。
     revision: u64,
 }
@@ -423,8 +435,51 @@ impl WorkbookState {
         Self {
             model,
             sheet_exts,
+            initial_active_sheet: 0,
             revision: 1,
         }
+    }
+
+    /// 装载并合并工作簿辅助资源（初始活跃表、浮动图片/图表与超级表/数据透视表样式区域）。
+    fn apply_aux_assets(&mut self, aux: WorkbookAuxAssets) {
+        let count = self.sheet_exts.len();
+        if count > 0 {
+            self.initial_active_sheet = aux.initial_active_sheet.min(count - 1);
+        }
+        for (idx, drawings) in aux.sheet_drawings.into_iter().enumerate() {
+            if let Some(ext) = self.sheet_exts.get_mut(idx) {
+                ext.drawings = drawings;
+            }
+        }
+        for (idx, tables) in aux.sheet_tables.into_iter().enumerate() {
+            if let Some(ext) = self.sheet_exts.get_mut(idx) {
+                ext.tables = tables;
+            }
+        }
+    }
+
+    /// 返回工作簿初始打开时应激活的工作表索引。
+    #[inline]
+    pub fn initial_active_sheet(&self) -> usize {
+        self.initial_active_sheet
+    }
+
+    /// 返回指定工作表的浮动图片与图表列表。
+    #[inline]
+    pub fn sheet_drawings(&self, sheet: usize) -> &[SheetDrawingItem] {
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.drawings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 返回指定工作表的超级表与数据透视表样式区域列表。
+    #[inline]
+    pub fn sheet_tables(&self, sheet: usize) -> &[SheetTableRegion] {
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.tables.as_slice())
+            .unwrap_or(&[])
     }
 
     /// 返回当前工作簿数据修订版本号（供上层 UI 缓存选区统计等派生指标）。
@@ -436,13 +491,19 @@ impl WorkbookState {
     /// 通过 `plume-io` 适配层打开 `.xlsx` / `.xls` / `.ods` 文件。
     pub fn open_file(path: &Path) -> PlumeResult<Self> {
         let model = IronCalcCodec::new().open_file(path)?;
-        Ok(Self::from_model(model))
+        let aux = load_workbook_aux_from_path(path, &model);
+        let mut state = Self::from_model(model);
+        state.apply_aux_assets(aux);
+        Ok(state)
     }
 
     /// 通过 `plume-io` 适配层从内存 `.xlsx` 字节流打开工作簿。
     pub fn open_bytes(bytes: &[u8], name: &str) -> PlumeResult<Self> {
         let model = IronCalcCodec::new().open_bytes(bytes, name)?;
-        Ok(Self::from_model(model))
+        let aux = load_xlsx_aux_from_bytes(bytes, &model);
+        let mut state = Self::from_model(model);
+        state.apply_aux_assets(aux);
+        Ok(state)
     }
 
     /// 通过 `plume-io` 适配层保存工作簿到 `.xlsx` 文件。
@@ -706,6 +767,12 @@ impl WorkbookState {
             .sheet_exts
             .get(sheet)
             .is_some_and(|e| !e.cf_rules.is_empty());
+        let tables_slice = self.sheet_tables(sheet);
+        let matched_table = if tables_slice.is_empty() {
+            None
+        } else {
+            tables_slice.iter().find(|t| t.contains(row, col))
+        };
 
         // 快速路径：无 IronCalc 条件格式且无本地条件格式时，按 `style_index` 复用帧级样式缓存
         if !has_ic_cf && !has_local_cf {
@@ -713,7 +780,7 @@ impl WorkbookState {
                 Some(cell) => cell.get_style(),
                 None => ws_opt.map(|ws| ws.get_style(r1, c1)).unwrap_or(0),
             };
-            if cell_opt.is_none() && style_idx == 0 {
+            if cell_opt.is_none() && style_idx == 0 && matched_table.is_none() {
                 return CellRenderData::default();
             }
             let style = style_cache.entry(style_idx).or_insert_with(|| {
@@ -723,7 +790,11 @@ impl WorkbookState {
                     .unwrap_or_default();
                 ic_style_to_plume(&ic_style, &self.model.workbook.theme)
             });
-            if cell_opt.is_none() && style.fill_color.is_none() && style.borders.is_empty() {
+            if cell_opt.is_none()
+                && style.fill_color.is_none()
+                && style.borders.is_empty()
+                && matched_table.is_none()
+            {
                 return CellRenderData::default();
             }
             let (formatted, is_numeric, is_error, has_formula) = if let Some(cell) = cell_opt {
@@ -756,7 +827,7 @@ impl WorkbookState {
                 .as_deref()
                 .and_then(ColorRgb::from_hex)
                 .or(style.text_color);
-            return CellRenderData {
+            let mut rd = CellRenderData {
                 text: formatted.text,
                 is_numeric,
                 is_error,
@@ -775,6 +846,10 @@ impl WorkbookState {
                 wrap_text: style.wrap_text,
                 borders: style.borders,
             };
+            if let Some(tbl) = matched_table {
+                apply_table_region_fallback(&mut rd, tbl, row);
+            }
+            return rd;
         }
 
         let ext_style = self.model.get_extended_style_for_cell(s_idx, r1, c1).ok();
@@ -789,7 +864,7 @@ impl WorkbookState {
                     || es.style.border.bottom.is_some()
                     || es.style.border.left.is_some()
             });
-            if !has_ext_visual && !has_local_cf {
+            if !has_ext_visual && !has_local_cf && matched_table.is_none() {
                 return CellRenderData::default();
             }
         }
@@ -851,7 +926,7 @@ impl WorkbookState {
         let data_bar = cf.data_bar.or(ic_data_bar);
 
         let font_size_pt = style.font_size_pt();
-        CellRenderData {
+        let mut rd = CellRenderData {
             text: formatted.text,
             is_numeric,
             is_error,
@@ -869,7 +944,11 @@ impl WorkbookState {
             v_align: style.v_align,
             wrap_text: style.wrap_text,
             borders: style.borders,
+        };
+        if let Some(tbl) = matched_table {
+            apply_table_region_fallback(&mut rd, tbl, row);
         }
+        rd
     }
 
     /// 读取单元格格式化后的显示文本。
@@ -2552,5 +2631,63 @@ fn excel_row_height_to_px(height: f64) -> f32 {
         DEFAULT_ROW_HEIGHT_PX
     } else {
         (height * EXCEL_ROW_HEIGHT_PX_FACTOR).clamp(16.0, 600.0) as f32
+    }
+}
+
+/// 为落入 Excel 超级表（`Table`）或数据透视表（`PivotTable`）区域内的单元格叠加主题兜底样式（不覆盖单元格已有显式底色或边框）。
+fn apply_table_region_fallback(rd: &mut CellRenderData, tbl: &SheetTableRegion, row: u32) {
+    let thin_edge = BorderEdge {
+        style: BorderLineStyle::Thin,
+        color: Some(tbl.border_color),
+    };
+    let is_header = tbl.header_rows > 0 && row < tbl.start_row.saturating_add(tbl.header_rows);
+    let is_totals = tbl.has_totals_row && row == tbl.end_row && row > tbl.start_row;
+
+    if is_header {
+        if rd.fill_color.is_none() {
+            rd.fill_color = Some(tbl.header_fill);
+            let dark_header = (tbl.header_fill.r as u32 * 299
+                + tbl.header_fill.g as u32 * 587
+                + tbl.header_fill.b as u32 * 114)
+                < 130_000;
+            let is_default_dark_text = rd
+                .text_color
+                .is_none_or(|c| c.r < 64 && c.g < 64 && c.b < 64);
+            if rd.text_color.is_none() || (dark_header && is_default_dark_text) {
+                rd.text_color = Some(tbl.header_text);
+            }
+        }
+        rd.bold = true;
+        if rd.borders.top.style == BorderLineStyle::None {
+            rd.borders.top = thin_edge;
+        }
+        if rd.borders.bottom.style == BorderLineStyle::None {
+            rd.borders.bottom = thin_edge;
+        }
+    } else if is_totals {
+        if tbl.is_pivot && rd.fill_color.is_none() {
+            rd.fill_color = Some(tbl.header_fill);
+        }
+        rd.bold = true;
+        if rd.borders.top.style == BorderLineStyle::None {
+            rd.borders.top = thin_edge;
+        }
+        if rd.borders.bottom.style == BorderLineStyle::None {
+            rd.borders.bottom = BorderEdge {
+                style: BorderLineStyle::Double,
+                color: Some(tbl.border_color),
+            };
+        }
+    } else {
+        let data_idx = row.saturating_sub(tbl.start_row.saturating_add(tbl.header_rows));
+        if tbl.show_row_stripes && data_idx % 2 == 0 && rd.fill_color.is_none() {
+            rd.fill_color = Some(tbl.stripe_fill);
+        }
+        if !tbl.is_pivot && rd.borders.bottom.style == BorderLineStyle::None {
+            rd.borders.bottom = BorderEdge {
+                style: BorderLineStyle::Thin,
+                color: Some(tbl.border_color),
+            };
+        }
     }
 }

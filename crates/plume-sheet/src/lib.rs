@@ -4,6 +4,7 @@ pub mod cf;
 pub mod commands;
 pub mod evaluate_ext;
 pub mod formula;
+pub mod ooxml_aux;
 pub mod types;
 pub mod workbook;
 
@@ -17,6 +18,7 @@ pub use formula::{
     lookup_formula_function, normalize_formula_on_commit, search_formula_functions,
     suggest_formula_functions, suggest_formula_functions_at,
 };
+pub use ooxml_aux::{SheetDrawingItem, SheetImageFormat, SheetTableRegion};
 pub use types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_COLS, MAX_ROWS, MergedRegion, PageMarginPreset, PageOrientation,
@@ -534,6 +536,121 @@ mod tests {
         assert_eq!(doc.state.used_bounds(0), (7, 3));
         doc.state.delete_rows(0, 0, 5).unwrap();
         assert_eq!(doc.state.used_bounds(0), (2, 3));
+    }
+
+    #[test]
+    fn batch3_xlsx_and_ods_charts_images_active_tab_table_styles_and_durations() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap();
+        let test_dir = root.join("test");
+        if !test_dir.is_dir() {
+            return;
+        }
+
+        // 1. 03_small_book1.xlsx：2 张 OOXML 图表（圆环图 + 柱形图）+ Table1 超级表蓝色主题样式
+        let p_book1 = test_dir.join("xlsx/03_small_book1.xlsx");
+        if p_book1.is_file() {
+            let doc = SheetDocument::open(&p_book1).expect("open 03_small_book1.xlsx");
+            let drawings = doc.state.sheet_drawings(0);
+            assert_eq!(drawings.len(), 2, "03_small_book1 应提取 2 张图表");
+            assert!(drawings.iter().all(|d| d.is_chart && d.format == SheetImageFormat::Svg));
+            assert!(!doc.state.sheet_tables(0).is_empty(), "应识别 Table1 超级表");
+            let hdr = doc.cell_render_data(20, 2); // C21
+            assert!(hdr.bold && hdr.fill_color.is_some(), "Table1 表头 C21 应带蓝色底色与加粗");
+        }
+
+        // 2. 04_small_xlookup.xlsx：activeTab="3" -> 初始激活第 4 个工作表 ReturnLarger
+        let p_xlookup = test_dir.join("xlsx/04_small_xlookup.xlsx");
+        if p_xlookup.is_file() {
+            let doc = SheetDocument::open(&p_xlookup).expect("open 04_small_xlookup.xlsx");
+            assert_eq!(doc.active_sheet, 3, "应按 workbookView activeTab=3 激活 ReturnLarger");
+        }
+
+        // 3. 08_small_pivots.xlsx：数据透视表区域样式识别
+        let p_pivots = test_dir.join("xlsx/08_small_pivots.xlsx");
+        if p_pivots.is_file() {
+            let doc = SheetDocument::open(&p_pivots).expect("open 08_small_pivots.xlsx");
+            assert!(!doc.state.sheet_tables(0).is_empty(), "PivotSheet1 应提取透视表区域");
+            let p_hdr = doc.cell_render_data(2, 0); // A3
+            assert!(p_hdr.bold && p_hdr.fill_color.is_some(), "透视表表头应带浅蓝主题样式");
+        }
+
+        // 4. 11_medium_picture_richdata.xlsx：Excel 365 Place-in-Cell 图片
+        let p_rich = test_dir.join("xlsx/11_medium_picture_richdata.xlsx");
+        if p_rich.is_file() {
+            let doc = SheetDocument::open(&p_rich).expect("open 11_medium_picture_richdata.xlsx");
+            assert!(
+                !doc.state.sheet_drawings(0).is_empty(),
+                "11_medium_picture_richdata 应提取单元格内嵌图片"
+            );
+        }
+
+        // 5. 14_large_it_spend_1.4MB.xlsx：浮动 PNG Logo
+        let p_it = test_dir.join("xlsx/14_large_it_spend_1.4MB.xlsx");
+        if p_it.is_file() {
+            let doc = SheetDocument::open(&p_it).expect("open 14_large_it_spend_1.4MB.xlsx");
+            assert_eq!(doc.state.sheet_drawings(0).len(), 1);
+            assert_eq!(doc.state.sheet_drawings(0)[0].format, SheetImageFormat::Png);
+        }
+
+        // 6. 22_large_sales_marketing_8.5MB.xlsx：activeTab=3 (Info 页) + Logo 图片 + 隐藏表图表
+        let p_sales = test_dir.join("xlsx/22_large_sales_marketing_8.5MB.xlsx");
+        if p_sales.is_file() {
+            let doc = SheetDocument::open(&p_sales).expect("open 22_large_sales_marketing_8.5MB.xlsx");
+            assert_eq!(doc.active_sheet, 3, "应自动打开非隐藏的 Info 表 (activeTab=3)");
+            assert_eq!(doc.state.sheet_drawings(3).len(), 1, "Info 页应含 Obvience Logo 图片");
+        }
+
+        // 7. 04_small_date_formats.ods：ISO-8601 时长格式化（PT10H10M10S -> 10:10:10）
+        let p_ods_date = test_dir.join("ods/04_small_date_formats.ods");
+        if p_ods_date.is_file() {
+            let doc = SheetDocument::open(&p_ods_date).expect("open 04_small_date_formats.ods");
+            let mut texts = Vec::new();
+            for r in 0..10 {
+                for c in 0..4 {
+                    let t = doc.cell_render_data(r, c).text;
+                    if !t.is_empty() {
+                        texts.push(t);
+                    }
+                }
+            }
+            assert!(
+                texts.iter().all(|t| !t.starts_with("PT")),
+                "ODS 时长不应残留原始 PT... ISO 字符串: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "10:10:10"),
+                "应将 PT10H10M10S 格式化为 10:10:10: {texts:?}"
+            );
+        }
+
+        // 8. 05_medium_picture.ods & 07_medium_two_images.ods：ODS 嵌入图片
+        let p_ods_pic = test_dir.join("ods/05_medium_picture.ods");
+        if p_ods_pic.is_file() {
+            let doc = SheetDocument::open(&p_ods_pic).expect("open 05_medium_picture.ods");
+            assert_eq!(doc.state.sheet_drawings(0).len(), 1, "工作表1 应含 1 张嵌入图片");
+            assert_eq!(doc.state.sheet_drawings(1).len(), 1, "工作表2 应含 1 张嵌入图片");
+        }
+        let p_ods_two = test_dir.join("ods/07_medium_two_images.ods");
+        if p_ods_two.is_file() {
+            let doc = SheetDocument::open(&p_ods_two).expect("open 07_medium_two_images.ods");
+            assert_eq!(doc.state.sheet_drawings(0).len(), 2, "Sheet1 应含 2 张嵌入图片");
+        }
+
+        // 9. 06_medium_many_charts.ods：ODS 嵌入图表（回读单元格数值渲染 SVG）
+        let p_ods_charts = test_dir.join("ods/06_medium_many_charts.ods");
+        if p_ods_charts.is_file() {
+            let doc = SheetDocument::open(&p_ods_charts).expect("open 06_medium_many_charts.ods");
+            let charts_count: usize = (0..doc.sheets_meta().len())
+                .map(|i| doc.state.sheet_drawings(i).len())
+                .sum();
+            assert!(
+                charts_count >= 20,
+                "06_medium_many_charts.ods 应提取并渲染大量 ODS 图表，实际: {charts_count}"
+            );
+        }
     }
 
     #[test]

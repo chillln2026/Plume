@@ -276,15 +276,18 @@ impl SheetDocument {
     }
 
     fn from_state(state: WorkbookState, title: String, file_path: Option<PathBuf>) -> Self {
-        let initial_gridlines = state.show_grid_lines(0);
+        let initial_sheet = state
+            .initial_active_sheet()
+            .min(state.sheet_count().saturating_sub(1));
+        let initial_gridlines = state.show_grid_lines(initial_sheet);
         let initial_selection = state
-            .find_merge_containing(0, 0, 0)
+            .find_merge_containing(initial_sheet, 0, 0)
             .map(|m| m.to_range())
             .unwrap_or_else(|| CellRange::single(CellCoord::new(0, 0)));
         Self {
             state,
             undo_stack: UndoStack::new(500),
-            active_sheet: 0,
+            active_sheet: initial_sheet,
             active_cell: CellCoord::new(0, 0),
             selection: initial_selection,
             file_path,

@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, MouseButton, SharedString, Window, div, prelude::*,
-    px, rgb,
+    px,
 };
 use plume_core::{CHINESE_FONT_SIZES, ColorRgb, HorizontalAlign, WalRecord};
 use plume_doc::BodyBlockView;
@@ -321,7 +321,7 @@ impl PlumeWorkspace {
                                         .cursor_pointer()
                                         .text_size(px(11.5))
                                         .text_color(theme.accent)
-                                        .bg(rgb(0xEEF3FA))
+                                        .bg(theme.subtle_panel_bg)
                                         .hover(move |s| s.bg(theme.accent_tint))
                                         .on_mouse_down(
                                             MouseButton::Left,

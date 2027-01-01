@@ -289,7 +289,38 @@ impl OfficeTheme {
         }
     }
 
-    /// 夜间深色无填充底面上自动将纯黑/深灰显式文字色提升为清晰柔白，保留彩色语义色（红/蓝/绿等）原样呈现。
+    /// 将单元格显式填充色适配为当前外观下的低眩光显示底色（仅影响显示渲染，不改写原始 `.xlsx` 文件色值）。
+    ///
+    /// 返回 `(显示底色, 是否为深色表面)`：在夜间深色模式下，浅粉彩/近白表头底色会被柔化映射为保留原色相的深色质感底面，
+    /// 避免在暗黑网格上出现刺眼白条；饱和色填充则原样保留。
+    pub fn adapt_cell_fill(&self, fill: ColorRgb) -> (Hsla, bool) {
+        if !self.appearance.is_dark() {
+            return (color_rgb_to_hsla(fill), false);
+        }
+        let lum = 0.299 * (fill.r as f32) + 0.587 * (fill.g as f32) + 0.114 * (fill.b as f32);
+        if lum >= 185.0 {
+            let mean = (fill.r as f32 + fill.g as f32 + fill.b as f32) / 3.0;
+            let dr = ((fill.r as f32 - mean) * 2.0).clamp(-16.0, 22.0);
+            let dg = ((fill.g as f32 - mean) * 2.0).clamp(-16.0, 22.0);
+            let db = ((fill.b as f32 - mean) * 2.0).clamp(-16.0, 22.0);
+            let r = (38.0 + dr).clamp(20.0, 78.0) / 255.0;
+            let g = (42.0 + dg).clamp(22.0, 82.0) / 255.0;
+            let b = (48.0 + db).clamp(24.0, 88.0) / 255.0;
+            return (
+                Rgba {
+                    r,
+                    g,
+                    b,
+                    a: fill.a as f32 / 255.0,
+                }
+                .into(),
+                true,
+            );
+        }
+        (color_rgb_to_hsla(fill), lum < 135.0)
+    }
+
+    /// 夜间深色无填充底面上自动将纯黑/深灰文字提亮为柔白，并对过暗的彩色标题（如深蓝标题 `#2B579A`）平滑提亮以保持高对比度。
     pub fn adapt_ink_color(&self, explicit: Option<ColorRgb>, has_explicit_bg: bool) -> Hsla {
         match explicit {
             None => {
@@ -307,6 +338,20 @@ impl OfficeTheme {
                     let is_near_gray = max_ch.saturating_sub(min_ch) < 28;
                     if lum < 72.0 && is_near_gray {
                         return self.text_primary.into();
+                    }
+                    // 对深色纸面上亮度偏低的彩色标题/强调色（如深蓝/深绿/深红）做柔和高对比提亮
+                    if lum < 110.0 {
+                        let lift = (135.0 - lum) / 255.0;
+                        let r = (c.r as f32 / 255.0 + lift * 0.55).clamp(0.0, 1.0);
+                        let g = (c.g as f32 / 255.0 + lift * 0.72).clamp(0.0, 1.0);
+                        let b = (c.b as f32 / 255.0 + lift * 0.85).clamp(0.0, 1.0);
+                        return Rgba {
+                            r,
+                            g,
+                            b,
+                            a: c.a as f32 / 255.0,
+                        }
+                        .into();
                     }
                 }
                 color_rgb_to_hsla(c)

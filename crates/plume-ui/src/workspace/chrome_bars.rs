@@ -81,8 +81,20 @@ impl PlumeWorkspace {
             let active = self.active_tab == Some(idx);
             let tab_mode = tab.mode();
             let badge_color = match tab_mode {
-                OfficeMode::Sheet => rgb(0x1D6F42),
-                OfficeMode::Doc => rgb(0x2B579A),
+                OfficeMode::Sheet => {
+                    if theme.appearance.is_dark() {
+                        rgb(0x38B872)
+                    } else {
+                        rgb(0x1D6F42)
+                    }
+                }
+                OfficeMode::Doc => {
+                    if theme.appearance.is_dark() {
+                        rgb(0x5B9BF0)
+                    } else {
+                        rgb(0x2B579A)
+                    }
+                }
                 OfficeMode::Home => theme.accent,
             };
             let badge_icon = match tab_mode {
@@ -752,7 +764,13 @@ impl PlumeWorkspace {
                                 .cursor_pointer()
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)
-                                .hover(|s| s.bg(rgb(0xFDECEA)).text_color(rgb(0xC62828)))
+                                .hover(move |s| {
+                                    if theme.appearance.is_dark() {
+                                        s.bg(gpui::rgba(0xEF444428)).text_color(rgb(0xFCA5A5))
+                                    } else {
+                                        s.bg(rgb(0xFDECEA)).text_color(rgb(0xC62828))
+                                    }
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, w, cx| {
@@ -1073,7 +1091,7 @@ impl PlumeWorkspace {
                                     .w_full()
                                     .h(px(3.0))
                                     .rounded(px(2.0))
-                                    .bg(rgb(0xD3DAE4))
+                                    .bg(theme.border_subtle)
                                     .child(
                                         div()
                                             .w(px(slider_thumb_x + 5.0))

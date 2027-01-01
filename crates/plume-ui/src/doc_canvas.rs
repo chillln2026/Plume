@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, TextAlign, Window, div, prelude::*, px, rgb,
+    Pixels, Point, TextAlign, Window, div, prelude::*, px, rgb, rgba,
 };
 use plume_doc::{
     A4_HEIGHT_PX, A4_WIDTH_PX, DocPage, FindMatch, PageBlock, PageMargins, ParagraphView,
@@ -276,9 +276,10 @@ pub fn render_doc_canvas(
     div()
         .id("doc-workspace-scroll")
         .flex_1()
+        .min_w_0()
         .size_full()
         .bg(theme.doc_desk_bg)
-        .overflow_y_scroll()
+        .overflow_scroll()
         .flex()
         .flex_col()
         .items_center()
@@ -482,11 +483,19 @@ fn render_live_paragraph(
 
     if is_focused_match {
         container = container
-            .bg(rgb(0xFEF08A))
+            .bg(if theme.appearance.is_dark() {
+                rgba(0xF59E0B38)
+            } else {
+                rgb(0xFEF08A)
+            })
             .border_l_2()
             .border_color(rgb(0xD97706));
     } else if match_count > 0 {
-        container = container.bg(rgb(0xFEF9C3));
+        container = container.bg(if theme.appearance.is_dark() {
+            rgba(0xF59E0B20)
+        } else {
+            rgb(0xFEF9C3)
+        });
     }
 
     container = container.child(DocParagraphElement {
@@ -504,15 +513,18 @@ fn render_live_paragraph(
             div()
                 .absolute()
                 .top(px(2.0))
-                .right(px(4.0))
+                .right(px(-42.0))
                 .px(px(5.0))
+                .py(px(1.0))
                 .rounded(px(8.0))
                 .bg(if is_focused_match {
                     rgb(0xD97706)
                 } else {
                     rgb(0xF59E0B)
                 })
+                .whitespace_nowrap()
                 .text_size(px(9.5))
+                .line_height(px(13.0))
                 .text_color(gpui::white())
                 .child(format!("命中 {match_count}")),
         );
@@ -544,9 +556,18 @@ fn render_embedded_table(
     let micro_btn =
         |id: (&'static str, usize), icon: LucideIcon, label: &'static str, danger: bool| {
             let icon_color = if danger {
-                rgb(0xC62828)
+                if theme.appearance.is_dark() {
+                    rgb(0xF87171)
+                } else {
+                    rgb(0xC62828)
+                }
             } else {
                 theme.text_secondary
+            };
+            let danger_hover = if theme.appearance.is_dark() {
+                gpui::rgba(0xEF444428)
+            } else {
+                rgb(0xFDECEA)
             };
             div()
                 .id(id)
@@ -562,7 +583,7 @@ fn render_embedded_table(
                 .text_color(icon_color)
                 .hover(move |s| {
                     s.bg(if danger {
-                        rgb(0xFDECEA)
+                        danger_hover
                     } else {
                         theme.hover_bg
                     })
@@ -661,8 +682,8 @@ fn render_embedded_table(
             .flex()
             .flex_row()
             .items_stretch()
-            .when(r_idx > 0, |d| d.border_t_1().border_color(rgb(0xCBD5E1)))
-            .when(is_header, |d| d.bg(rgb(0xEEF3FA)));
+            .when(r_idx > 0, |d| d.border_t_1().border_color(theme.border_subtle))
+            .when(is_header, |d| d.bg(theme.subtle_panel_bg));
 
         for (c_idx, cell_text) in row.iter().enumerate() {
             let is_cell_editing = editing_cell == Some((t_idx, r_idx, c_idx));
@@ -677,7 +698,7 @@ fn render_embedded_table(
                 .min_h(px(28.0 * zoom))
                 .px(px(8.0 * zoom))
                 .py(px(5.0 * zoom))
-                .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(0xCBD5E1)))
+                .when(c_idx > 0, |d| d.border_l_1().border_color(theme.border_subtle))
                 .flex()
                 .items_center()
                 .text_size(px((12.5 * zoom).clamp(10.0, 22.0)))

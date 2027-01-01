@@ -142,13 +142,23 @@ impl PlumeWorkspace {
                     danger,
                     handler,
                 } => {
-                    let fg: Rgba = if danger {
+                    let danger_fg: Rgba = if theme.appearance.is_dark() {
+                        rgb(0xF87171)
+                    } else {
                         rgb(0xC62828)
+                    };
+                    let danger_hover = if theme.appearance.is_dark() {
+                        rgba(0xF8717126)
+                    } else {
+                        rgb(0xFDECEA)
+                    };
+                    let fg: Rgba = if danger {
+                        danger_fg
                     } else {
                         theme.text_primary
                     };
                     let icon_fg: Rgba = if danger {
-                        rgb(0xC62828)
+                        danger_fg
                     } else {
                         theme.text_secondary
                     };
@@ -167,7 +177,7 @@ impl PlumeWorkspace {
                             .text_color(fg)
                             .hover(move |s| {
                                 s.bg(if danger {
-                                    rgb(0xFDECEA)
+                                    danger_hover
                                 } else {
                                     theme.hover_bg
                                 })
@@ -839,6 +849,14 @@ impl PlumeWorkspace {
             }
         };
 
+        let is_dark = theme.appearance.is_dark();
+        let warn_bg = if is_dark { rgba(0xF59E0B28) } else { rgb(0xFEF3C7) };
+        let warn_fg = if is_dark { rgb(0xFBBF24) } else { rgb(0xD97706) };
+        let discard_bg = if is_dark { rgba(0xEF444424) } else { rgb(0xFEF2F2) };
+        let discard_hover = if is_dark { rgba(0xEF44443A) } else { rgb(0xFEE2E2) };
+        let discard_border = if is_dark { rgba(0xEF444455) } else { rgb(0xFECACA) };
+        let discard_fg = if is_dark { rgb(0xFCA5A5) } else { rgb(0xB91C1C) };
+
         div()
             .id("plume-close-confirm-backdrop")
             .absolute()
@@ -885,14 +903,14 @@ impl PlumeWorkspace {
                                     .w(px(34.0))
                                     .h(px(34.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(0xFEF3C7))
+                                    .bg(warn_bg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(lucide_icon(
                                         LucideIcon::AlertTriangle,
                                         18.0,
-                                        rgb(0xD97706),
+                                        warn_fg,
                                     )),
                             )
                             .child(
@@ -950,15 +968,15 @@ impl PlumeWorkspace {
                                     .px(px(14.0))
                                     .rounded(px(5.0))
                                     .border_1()
-                                    .border_color(rgb(0xFECACA))
-                                    .bg(rgb(0xFEF2F2))
+                                    .border_color(discard_border)
+                                    .bg(discard_bg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(0xB91C1C))
-                                    .hover(|s| s.bg(rgb(0xFEE2E2)))
+                                    .text_color(discard_fg)
+                                    .hover(move |s| s.bg(discard_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, w, cx| {
@@ -973,7 +991,11 @@ impl PlumeWorkspace {
                                     .h(px(30.0))
                                     .px(px(16.0))
                                     .rounded(px(5.0))
-                                    .bg(theme.accent)
+                                    .bg(if theme.appearance.is_dark() {
+                                        rgb(0x238652)
+                                    } else {
+                                        theme.accent
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -981,7 +1003,13 @@ impl PlumeWorkspace {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
-                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .hover(move |s| {
+                                        s.bg(if theme.appearance.is_dark() {
+                                            rgb(0x2BA062)
+                                        } else {
+                                            theme.accent_hover
+                                        })
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, w, cx| {

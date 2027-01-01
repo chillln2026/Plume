@@ -1173,16 +1173,21 @@ impl Render for PlumeWorkspace {
             .child(self.render_quick_and_doc_tabs(theme, cx))
             // 4. 上下文栏（表格公式栏 / 文字水平标尺）
             .child(self.render_context_bar(theme, cx))
-            // 4b. 可选 WAL 崩溃恢复提示条（仅在启动检测到上次未归档备份记录时展示）
+            // 4b. 可选 WAL 崩溃恢复提示条（仅在启动检测到上次未归档备份记录时展示，适配浅色/护眼/夜间）
             .when(!self.pending_wal_recovery.is_empty(), |d| {
                 let count = self.pending_wal_recovery.len();
+                let (wal_bg, wal_border, wal_fg, wal_icon) = if theme.appearance.is_dark() {
+                    (rgb(0x2E271A), rgb(0x854D0E), rgb(0xFDE68A), rgb(0xFBBF24))
+                } else {
+                    (rgb(0xFFFBEB), rgb(0xFCD34D), rgb(0x92400E), rgb(0xD97706))
+                };
                 d.child(
                     div()
                         .h(px(30.0))
                         .w_full()
-                        .bg(rgb(0xFFFBEB))
+                        .bg(wal_bg)
                         .border_b_1()
-                        .border_color(rgb(0xFCD34D))
+                        .border_color(wal_border)
                         .px_3()
                         .flex()
                         .flex_row()
@@ -1195,8 +1200,8 @@ impl Render for PlumeWorkspace {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(11.5))
-                                .text_color(rgb(0x92400E))
-                                .child(lucide_icon(LucideIcon::RotateCcw, 13.5, rgb(0xD97706)))
+                                .text_color(wal_fg)
+                                .child(lucide_icon(LucideIcon::RotateCcw, 13.5, wal_icon))
                                 .child(format!(
                                     "检测到上次异常退出前的 {count} 条本地 WAL 自动备份记录，是否立即恢复？"
                                 )),

@@ -852,23 +852,16 @@ fn paint_spreadsheet(
                     rgb(0xDC2626),
                 ));
                 if p.show_comments || (cr == p.active_cell.row && cc == p.active_cell.col) {
-                    let note_w = 168.0f32;
-                    let note_h = 30.0f32;
-                    let nx = (ox + cx1 + 4.0).min(ox + bw - note_w - 6.0);
-                    let ny = (oy + ry0).max(oy + col_hdr_h + 2.0);
-                    window.paint_quad(quad(
-                        Bounds::new(point(px(nx), px(ny)), size(px(note_w), px(note_h))),
-                        px(3.0),
-                        rgb(0xFEF9C3),
-                        px(1.0),
-                        rgb(0xD97706),
-                        BorderStyle::Solid,
-                    ));
                     let preview: SharedString = format!("批注: {comment_text}").into();
+                    let (note_bg, note_border, note_fg) = if p.theme.appearance.is_dark() {
+                        (rgb(0x2F291D), rgb(0xB45309), rgb(0xFDE68A))
+                    } else {
+                        (rgb(0xFEF9C3), rgb(0xD97706), rgb(0x78350F))
+                    };
                     let run = TextRun {
                         len: preview.len(),
                         font: font("Microsoft YaHei"),
-                        color: rgb(0x78350F).into(),
+                        color: note_fg.into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -876,13 +869,25 @@ fn paint_spreadsheet(
                     let shaped = window
                         .text_system()
                         .shape_line(preview, px(10.5), &[run], None);
+                    let note_w = (f32::from(shaped.width) + 18.0).clamp(136.0, 290.0);
+                    let note_h = 28.0f32;
+                    let nx = (ox + cx1 + 4.0).min(ox + bw - note_w - 6.0);
+                    let ny = (oy + ry0).max(oy + col_hdr_h + 2.0);
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(nx), px(ny)), size(px(note_w), px(note_h))),
+                        px(4.0),
+                        note_bg,
+                        px(1.0),
+                        note_border,
+                        BorderStyle::Solid,
+                    ));
                     let note_clip = Bounds::new(
                         point(px(nx + 4.0), px(ny + 2.0)),
                         size(px(note_w - 8.0), px(note_h - 4.0)),
                     );
                     window.with_content_mask(Some(ContentMask { bounds: note_clip }), |window| {
                         let _ = shaped.paint(
-                            point(px(nx + 5.0), px(ny + 7.0)),
+                            point(px(nx + 7.0), px(ny + 6.5)),
                             px(14.0),
                             TextAlign::Left,
                             None,
@@ -1044,13 +1049,13 @@ fn paint_spreadsheet(
                     if filtered {
                         p.theme.accent
                     } else {
-                        rgb(0xE8EDF3)
+                        p.theme.subtle_panel_bg
                     },
                     px(1.0),
                     if filtered {
                         p.theme.accent
                     } else {
-                        rgb(0xC5CDD8)
+                        p.theme.border_subtle
                     },
                     BorderStyle::Solid,
                 ));
@@ -1177,7 +1182,16 @@ fn paint_quadrant(
                     continue;
                 }
                 if let Some(cell) = p.cell_map.get(&(r, c)) {
-                    paint_cell_background_and_bar(cell, ox + x0, oy + y0, x1 - x0, y1 - y0, scale, window);
+                    paint_cell_background_and_bar(
+                        cell,
+                        ox + x0,
+                        oy + y0,
+                        x1 - x0,
+                        y1 - y0,
+                        scale,
+                        p.theme,
+                        window,
+                    );
                 }
             }
         }
@@ -1260,7 +1274,16 @@ fn paint_quadrant(
                 // 先以当前纸面底色覆盖合并区域内部网格线
                 window.paint_quad(fill(rect, paper_bg));
                 if let Some(cell) = p.cell_map.get(&(m.start_row, m.start_col)) {
-                    paint_cell_background_and_bar(cell, ox + mx, oy + my, mw, mh, scale, window);
+                    paint_cell_background_and_bar(
+                        cell,
+                        ox + mx,
+                        oy + my,
+                        mw,
+                        mh,
+                        scale,
+                        p.theme,
+                        window,
+                    );
                     paint_cell_text(
                         cell,
                         ox + mx,
@@ -1290,7 +1313,8 @@ fn paint_quadrant(
     });
 }
 
-/// 绘制单元格背景填充与条件格式数据条。
+/// 绘制单元格背景填充与条件格式数据条（夜间模式自动柔化高亮度浅粉彩填充色）。
+#[allow(clippy::too_many_arguments)]
 fn paint_cell_background_and_bar(
     cell: &CellRenderData,
     x: f32,
@@ -1298,6 +1322,7 @@ fn paint_cell_background_and_bar(
     w: f32,
     h: f32,
     scale: f32,
+    theme: OfficeTheme,
     window: &mut Window,
 ) {
     if let Some(bg) = cell.fill_color {
@@ -1305,7 +1330,8 @@ fn paint_cell_background_and_bar(
             point(snap_px(x, scale), snap_px(y, scale)),
             size(px(w.max(0.0)), px(h.max(0.0))),
         );
-        window.paint_quad(fill(rect, color_rgb_to_hsla(bg)));
+        let (display_bg, _) = theme.adapt_cell_fill(bg);
+        window.paint_quad(fill(rect, display_bg));
     }
     if let Some((ratio, bar_color)) = cell.data_bar {
         let pad = 2.0;
@@ -1364,10 +1390,13 @@ fn paint_cell_text(
         f.style = FontStyle::Italic;
     }
     let _ = visual_theme;
+    let has_light_explicit_bg = cell
+        .fill_color
+        .is_some_and(|bg| !theme.adapt_cell_fill(bg).1);
     let text_color = if cell.is_error {
         rgb(0xEF4444).into()
     } else {
-        theme.adapt_ink_color(cell.text_color, cell.fill_color.is_some())
+        theme.adapt_ink_color(cell.text_color, has_light_explicit_bg)
     };
     let underline = cell.underline.then(|| UnderlineStyle {
         color: Some(text_color),

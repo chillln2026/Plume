@@ -5,9 +5,9 @@ use plume_core::format_font_size_label;
 use plume_doc::{PageMargins, ParagraphStyleKind, TextAlignKind};
 
 use crate::icons::LucideIcon;
-use crate::theme::OfficeTheme;
+use crate::theme::{AppearanceTheme, OfficeTheme};
 
-use super::{DocumentTab, PlumeWorkspace, RibbonTab, display_font_name_cn};
+use super::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind, display_font_name_cn};
 
 impl PlumeWorkspace {
     /// 文字处理模式 Ribbon 工具栏（覆盖开始 / 插入 / 页面布局 / 视图多页签、中文字号、缩进行距、表格插入与查找替换）。
@@ -378,17 +378,17 @@ impl PlumeWorkspace {
                 .items_stretch()
                 .gap(px(4.0))
                 .child(Self::ribbon_group(
-                    "页面视图选项",
+                    "显示",
                     theme,
                     div()
                         .flex()
-                        .flex_row()
-                        .gap(px(4.0))
-                        .child(Self::ribbon_icon_btn(
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(Self::ribbon_checkbox_btn(
                             "doc-view-ruler",
-                            LucideIcon::Ruler,
                             "水平标尺",
                             show_ruler,
+                            84.0,
                             theme,
                             |this, _, cx| {
                                 if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
@@ -398,22 +398,119 @@ impl PlumeWorkspace {
                             },
                             cx,
                         ))
-                        .child(Self::ribbon_small_btn(
-                            "doc-view-zoom-100",
-                            "100% 缩放",
-                            false,
+                        .child(Self::ribbon_checkbox_btn(
+                            "doc-view-task-pane",
+                            "任务窗格",
+                            self.task_pane.is_some(),
+                            84.0,
                             theme,
                             |this, _, cx| {
-                                if let Some(tab) = this.current_tab_mut() { tab.set_zoom(1.0); }
+                                this.task_pane = if this.task_pane.is_some() {
+                                    None
+                                } else {
+                                    Some(TaskPaneKind::Styles)
+                                };
                                 cx.notify();
                             },
                             cx,
                         ))
-                        .child(Self::ribbon_icon_btn(
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "全局外观",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(3.0))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "doc-theme-light",
+                            LucideIcon::Sun,
+                            "标准浅色",
+                            self.appearance == AppearanceTheme::Light,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::Light, cx),
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "doc-theme-eyecare",
+                            LucideIcon::Eye,
+                            "护眼模式",
+                            self.appearance == AppearanceTheme::EyeCare,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::EyeCare, cx),
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "doc-theme-dark",
+                            LucideIcon::Moon,
+                            "夜间模式",
+                            self.appearance == AppearanceTheme::Dark,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::Dark, cx),
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "缩放与分页",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(3.0))
+                        .child(Self::ribbon_tall_btn(
+                            "doc-view-zoom-100",
+                            LucideIcon::Search,
+                            "100%",
+                            theme,
+                            |this, _, cx| {
+                                if let Some(tab) = this.current_tab_mut() { tab.set_zoom(1.0); }
+                                this.status_hint = "显示比例已重置为 100%".to_string();
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(Self::ribbon_icon_btn(
+                                    "doc-view-zoom-in",
+                                    LucideIcon::Plus,
+                                    "放大",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let Some(tab) = this.current_tab_mut() {
+                                            let z = tab.zoom();
+                                            tab.set_zoom(z + 0.1);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::ribbon_icon_btn(
+                                    "doc-view-zoom-out",
+                                    LucideIcon::Minus,
+                                    "缩小",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        if let Some(tab) = this.current_tab_mut() {
+                                            let z = tab.zoom();
+                                            tab.set_zoom(z - 0.1);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(Self::ribbon_tall_btn(
                             "doc-view-expand-pages",
                             LucideIcon::Maximize2,
-                            "展开全部懒分页",
-                            false,
+                            "展开全部页",
                             theme,
                             |this, _, cx| {
                                 if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {

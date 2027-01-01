@@ -46,7 +46,7 @@ use crate::native_dialog::{
 };
 use crate::sheet_canvas::{GridLayoutSnapshot, ResizeGuide};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
-use crate::theme::{OfficeMode, OfficeTheme};
+use crate::theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
 use self::formula_ui::{FormulaMenuKind, FormulaMenuState};
@@ -253,6 +253,8 @@ pub struct PlumeWorkspace {
     home_recent_filter: RecentFilter,
     /// 新建文档递增编号。
     next_untitled_seq: usize,
+    /// 全局应用外观主题（浅色 / 护眼 / 夜间，同时作用于首页、表格、文字与全部工具栏浮层）。
+    appearance: AppearanceTheme,
     /// 当前 Ribbon 一级标签。
     ribbon_tab: RibbonTab,
     /// Ribbon 是否处于折叠状态。
@@ -875,6 +877,7 @@ impl PlumeWorkspace {
             recent_files,
             home_recent_filter: RecentFilter::All,
             next_untitled_seq: 1,
+            appearance: AppearanceTheme::Light,
             ribbon_tab: RibbonTab::Home,
             ribbon_collapsed: false,
             file_menu_open: false,
@@ -1070,13 +1073,35 @@ impl PlumeWorkspace {
         self.tabs.get_mut(idx)
     }
 
-    /// 返回当前模式与对应色板（无激活文档时返回 `OfficeMode::Home`）。
+    /// 返回当前模式与对应色板（无激活文档时返回 `OfficeMode::Home`，并叠加全局外观主题）。
     fn current_theme(&self) -> (OfficeMode, OfficeTheme) {
         let mode = self
             .current_tab()
             .map(DocumentTab::mode)
             .unwrap_or(OfficeMode::Home);
-        (mode, OfficeTheme::for_mode(mode))
+        (
+            mode,
+            OfficeTheme::for_mode_and_appearance(mode, self.appearance),
+        )
+    }
+
+    /// 切换全局应用外观主题（标准浅色 / 护眼模式 / 夜间模式，覆盖首页、表格、文字与全部功能区浮层）。
+    pub(super) fn set_appearance_theme(
+        &mut self,
+        next: AppearanceTheme,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance = next;
+        self.status_hint = match next {
+            AppearanceTheme::Light => "已切换全局外观为「标准浅色模式」".to_string(),
+            AppearanceTheme::EyeCare => {
+                "已开启全局「护眼模式」（低蓝光豆沙绿覆盖全部界面与文档）".to_string()
+            }
+            AppearanceTheme::Dark => {
+                "已开启全局「夜间深色模式」（覆盖全部界面、表格与文档）".to_string()
+            }
+        };
+        cx.notify();
     }
 
     /// 记录一条本地 WAL 变更日志。

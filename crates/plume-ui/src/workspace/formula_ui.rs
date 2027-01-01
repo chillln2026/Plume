@@ -1047,13 +1047,32 @@ impl PlumeWorkspace {
         let func = active_call.func;
         let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 30.0;
 
+        let (tip_bg, tip_border, tip_fg, tip_desc_fg, active_pill_fg) =
+            if theme.appearance.is_dark() {
+                (
+                    rgb(0x282E3A),
+                    theme.border_subtle,
+                    theme.text_primary,
+                    theme.text_secondary,
+                    gpui::white().into(),
+                )
+            } else {
+                (
+                    rgb(0xFFFDF2),
+                    rgb(0x9A9A86),
+                    rgb(0x1F2329),
+                    rgb(0x5B6068),
+                    rgb(0x0F172A),
+                )
+            };
+
         let mut sig_row = div()
             .flex()
             .flex_row()
             .items_center()
             .flex_wrap()
             .text_size(px(12.0))
-            .text_color(rgb(0x1F2329))
+            .text_color(tip_fg)
             .child(
                 div()
                     .when(active_call.active_param_index.is_none(), |d| {
@@ -1082,10 +1101,10 @@ impl PlumeWorkspace {
                 div()
                     .when(is_active, |d| {
                         d.font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x0F172A))
+                            .text_color(active_pill_fg)
                             .px(px(2.0))
                             .rounded(px(2.0))
-                            .bg(rgba(0x2563EB18))
+                            .bg(theme.accent_tint)
                     })
                     .child(param),
             );
@@ -1103,9 +1122,9 @@ impl PlumeWorkspace {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .px(px(10.0))
                 .py(px(5.0))
-                .bg(rgb(0xFFFDF2))
+                .bg(tip_bg)
                 .border_1()
-                .border_color(rgb(0x9A9A86))
+                .border_color(tip_border)
                 .rounded(px(4.0))
                 .shadow_md()
                 .flex()
@@ -1124,7 +1143,7 @@ impl PlumeWorkspace {
                         .justify_between()
                         .gap(px(12.0))
                         .text_size(px(10.5))
-                        .text_color(rgb(0x5B6068))
+                        .text_color(tip_desc_fg)
                         .child(func.description)
                         .child(
                             div()
@@ -1427,7 +1446,7 @@ impl PlumeWorkspace {
                             .w_full()
                             .p(px(10.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0xF8FAFC))
+                            .bg(theme.header_bg)
                             .border_1()
                             .border_color(theme.border_subtle)
                             .flex()

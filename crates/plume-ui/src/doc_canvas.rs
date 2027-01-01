@@ -12,7 +12,7 @@ use plume_doc::{
 use crate::doc_editor::{DocParagraphElement, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::text_input::PlumeTextInput;
-use crate::theme::{OfficeTheme, color_rgb_to_hsla};
+use crate::theme::OfficeTheme;
 
 /// A4 文档画布向主工作台回调的用户交互动作。
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +108,7 @@ pub fn render_horizontal_ruler(
                         .text_color(theme.text_muted)
                         .child(format!("{i}")),
                 )
-                .child(div().w(px(1.0)).h(px(4.0)).bg(rgb(0xC2CAD6))),
+                .child(div().w(px(1.0)).h(px(4.0)).bg(theme.border_subtle)),
         );
     }
 
@@ -132,7 +132,7 @@ pub fn render_horizontal_ruler(
                 .w(px(7.0))
                 .h(px(4.0))
                 .rounded_t(px(2.0))
-                .bg(rgb(0x64748B)),
+                .bg(theme.text_muted),
         );
 
     div()
@@ -148,7 +148,7 @@ pub fn render_horizontal_ruler(
             div()
                 .w(px(paper_w))
                 .h(px(18.0))
-                .bg(rgb(0xE4E9F0))
+                .bg(theme.subtle_panel_bg)
                 .border_1()
                 .border_color(theme.border_subtle)
                 .flex()
@@ -162,8 +162,14 @@ pub fn render_horizontal_ruler(
 }
 
 /// 渲染四角 WPS 经典 L 形页边距裁剪标记（精确对齐当前 `PageMargins`）。
-fn crop_mark_corner(top: bool, left: bool, margins: PageMargins, zoom: f32) -> impl IntoElement {
-    let mark_color = rgb(0xBAC3CF);
+fn crop_mark_corner(
+    top: bool,
+    left: bool,
+    margins: PageMargins,
+    zoom: f32,
+    theme: OfficeTheme,
+) -> impl IntoElement {
+    let mark_color = theme.border_subtle;
     let arm = 14.0 * zoom;
     let mut c = div().absolute().w(px(arm)).h(px(arm));
     c = if top {
@@ -405,19 +411,19 @@ fn render_single_a4_page(
         .relative()
         .w(px(paper_w))
         .min_h(px(paper_h))
-        .bg(theme.surface_white)
+        .bg(theme.paper_bg)
         .border_1()
-        .border_color(rgb(0xD5DCE6))
+        .border_color(theme.border_subtle)
         .shadow_md()
         .cursor_text()
         .pl(px(pad_l))
         .pr(px(pad_r))
         .pt(px(pad_t))
         .pb(px(pad_b))
-        .child(crop_mark_corner(true, true, margins, zoom))
-        .child(crop_mark_corner(true, false, margins, zoom))
-        .child(crop_mark_corner(false, true, margins, zoom))
-        .child(crop_mark_corner(false, false, margins, zoom))
+        .child(crop_mark_corner(true, true, margins, zoom, theme))
+        .child(crop_mark_corner(true, false, margins, zoom, theme))
+        .child(crop_mark_corner(false, true, margins, zoom, theme))
+        .child(crop_mark_corner(false, false, margins, zoom, theme))
         .child(content_col)
         .child(
             div()
@@ -462,11 +468,7 @@ fn render_live_paragraph(
         .font_family(para.font_family.clone())
         .text_size(px(font_px))
         .line_height(px(line_h))
-        .text_color(
-            para.text_color
-                .map(color_rgb_to_hsla)
-                .unwrap_or_else(|| theme.text_primary.into()),
-        );
+        .text_color(theme.adapt_ink_color(para.text_color, false));
 
     if para.bold {
         container = container.font_weight(FontWeight::BOLD);
@@ -645,7 +647,7 @@ fn render_embedded_table(
         .border_color(if is_active {
             theme.accent
         } else {
-            rgb(0xB8C2CE)
+            theme.border_subtle
         })
         .rounded(px(2.0))
         .overflow_hidden()

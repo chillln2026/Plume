@@ -58,7 +58,7 @@ impl PlumeWorkspace {
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
-                .hover(move |s| s.border_color(hover_border).bg(rgb(0xFCFDFE)))
+                .hover(move |s| s.border_color(hover_border).bg(theme.hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, w, cx| {
@@ -148,7 +148,7 @@ impl PlumeWorkspace {
                             .w(px(44.0))
                             .h(px(44.0))
                             .rounded(px(22.0))
-                            .bg(rgb(0xEEF2F6))
+                            .bg(theme.subtle_panel_bg)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -202,14 +202,14 @@ impl PlumeWorkspace {
                         .w_full()
                         .h(px(48.0))
                         .px(px(14.0))
-                        .when(row_idx > 0, |d| d.border_t_1().border_color(rgb(0xEEF2F6)))
+                        .when(row_idx > 0, |d| d.border_t_1().border_color(theme.border_subtle))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(12.0))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(0xF6F9FC)))
+                        .hover(move |s| s.bg(theme.hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
@@ -306,7 +306,7 @@ impl PlumeWorkspace {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0xE2E8F0)))
+                                        .hover(move |s| s.bg(theme.hover_bg))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, w, cx| {
@@ -421,7 +421,7 @@ impl PlumeWorkspace {
             .id("plume-home-scroll")
             .flex_1()
             .size_full()
-            .bg(rgb(0xF5F7FA))
+            .bg(theme.doc_desk_bg)
             .overflow_y_scroll()
             .flex()
             .flex_col()

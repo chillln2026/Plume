@@ -658,13 +658,9 @@ fn paint_spreadsheet(
 
     let row_hdr_w = if p.show_headers { ROW_HEADER_WIDTH } else { 0.0 };
     let col_hdr_h = if p.show_headers { COL_HEADER_HEIGHT } else { 0.0 };
-    let paper_bg = match p.visual_theme {
-        SheetVisualTheme::Default => p.theme.surface_white,
-        SheetVisualTheme::EyeCare => rgb(0xE3EDCD),
-        SheetVisualTheme::Night => rgb(0x1E2229),
-    };
+    let paper_bg = p.theme.paper_bg;
 
-    // 整体画布纸面底色（支持标准白底 / WPS 豆沙绿护眼 / 夜间模式）
+    // 整体画布纸面底色（联动全局浅色 / 护眼豆沙绿 / 夜间深色外观主题）
     window.paint_quad(fill(bounds, paper_bg));
 
     // 定义 4 个象限的裁剪矩形
@@ -761,9 +757,10 @@ fn paint_spreadsheet(
     window.with_content_mask(Some(ContentMask { bounds: data_bounds }), |window| {
         // WPS 经典阅读模式：十字聚光灯柔光高亮当前活动单元格整行与整列
         if p.reading_mode {
-            let spotlight = match p.visual_theme {
-                SheetVisualTheme::Night => rgba(0x34D39922),
-                _ => rgba(0x1D6F421A),
+            let spotlight = if p.theme.appearance.is_dark() {
+                rgba(0x38B87226)
+            } else {
+                rgba(0x1D6F421A)
             };
             if let Some(&(_, ry0, ry1)) =
                 snap.row_spans.iter().find(|(r, _, _)| *r == p.active_cell.row)
@@ -1167,11 +1164,8 @@ fn paint_quadrant(
     if f32::from(clip_bounds.size.width) <= 0.0 || f32::from(clip_bounds.size.height) <= 0.0 {
         return;
     }
-    let (paper_bg, grid_line_color) = match p.visual_theme {
-        SheetVisualTheme::Default => (p.theme.surface_white, p.theme.grid_line),
-        SheetVisualTheme::EyeCare => (rgb(0xE3EDCD), rgb(0xC7D8B6)),
-        SheetVisualTheme::Night => (rgb(0x1E2229), rgb(0x323946)),
-    };
+    let paper_bg = p.theme.paper_bg;
+    let grid_line_color = p.theme.grid_line;
     window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
         // 清除象限底色（确保冻结象限不透出下方滚动内容，同时支持护眼模式与夜间模式）
         window.paint_quad(fill(clip_bounds, paper_bg));
@@ -1369,18 +1363,11 @@ fn paint_cell_text(
     if cell.italic {
         f.style = FontStyle::Italic;
     }
-    let default_text_color: Hsla = if visual_theme == SheetVisualTheme::Night && cell.fill_color.is_none()
-    {
-        rgb(0xE2E8F0).into()
-    } else {
-        theme.text_primary.into()
-    };
+    let _ = visual_theme;
     let text_color = if cell.is_error {
         rgb(0xEF4444).into()
     } else {
-        cell.text_color
-            .map(color_rgb_to_hsla)
-            .unwrap_or(default_text_color)
+        theme.adapt_ink_color(cell.text_color, cell.fill_color.is_some())
     };
     let underline = cell.underline.then(|| UnderlineStyle {
         color: Some(text_color),

@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::icons::{LucideIcon, lucide_icon};
-use crate::theme::{OfficeMode, OfficeTheme};
+use crate::theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 
 use super::{PlumeWorkspace, RibbonTab};
 
@@ -72,7 +72,7 @@ impl PlumeWorkspace {
         div()
             .h(px(32.0))
             .w_full()
-            .bg(theme.accent)
+            .bg(theme.titlebar_bg)
             .flex()
             .flex_row()
             .items_center()
@@ -94,11 +94,11 @@ impl PlumeWorkspace {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .bg(if menu_open {
-                                theme.accent_hover
+                                theme.titlebar_hover
                             } else {
-                                theme.accent
+                                theme.titlebar_bg
                             })
-                            .hover(|s| s.bg(theme.accent_hover))
+                            .hover(|s| s.bg(theme.titlebar_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -165,13 +165,48 @@ impl PlumeWorkspace {
                             .child("— Plume Office"),
                     ),
             )
-            // 右侧：Ribbon 折叠按钮 + 原生窗口控制按钮
+            // 右侧：全局外观快速切换（浅色/护眼/夜间）+ Ribbon 折叠按钮 + 原生窗口控制按钮
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .h_full()
+                    .child({
+                        let (app_icon, app_label) = match self.appearance {
+                            AppearanceTheme::Light => (LucideIcon::Sun, "浅色"),
+                            AppearanceTheme::EyeCare => (LucideIcon::Eye, "护眼"),
+                            AppearanceTheme::Dark => (LucideIcon::Moon, "夜间"),
+                        };
+                        div()
+                            .id("titlebar-appearance-cycle")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .mr(px(4.0))
+                            .rounded(px(11.0))
+                            .bg(rgba(0xFFFFFF1C))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF2E))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xFFFFFFF0))
+                            .hover(|s| s.bg(rgba(0xFFFFFF32)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    w.prevent_default();
+                                    let next = this.appearance.next();
+                                    this.set_appearance_theme(next, cx);
+                                }),
+                            )
+                            .child(lucide_icon(app_icon, 12.0, rgba(0xFFFFFFF0)))
+                            .child(app_label)
+                    })
                     .when(mode != OfficeMode::Home, |d| {
                         d.child(
                             div()

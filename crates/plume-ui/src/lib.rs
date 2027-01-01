@@ -15,7 +15,7 @@ use gpui::App;
 pub use doc_editor::{DocEditorEvent, PlumeDocEditor, register_doc_editor_keybindings};
 pub use icons::{LucideIcon, PlumeAssets, lucide_icon};
 pub use text_input::{PlumeTextInput, TextInputEvent, register_text_input_keybindings};
-pub use theme::{OfficeMode, OfficeTheme};
+pub use theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 pub use workspace::{
     DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind, register_workspace_keybindings,
 };
@@ -44,6 +44,16 @@ mod tests {
         assert_eq!(doc_theme.accent, rgb(0x2B579A));
         assert_eq!(RibbonTab::tabs_for_mode(OfficeMode::Sheet).len(), 7);
         assert_eq!(RibbonTab::tabs_for_mode(OfficeMode::Doc).len(), 6);
+
+        // 验证全局 3 种外观主题（浅色 / 护眼 / 夜间）色板区分与夜间纯黑文字自动提亮
+        let eye = OfficeTheme::for_mode_and_appearance(OfficeMode::Doc, AppearanceTheme::EyeCare);
+        let dark = OfficeTheme::for_mode_and_appearance(OfficeMode::Sheet, AppearanceTheme::Dark);
+        assert_ne!(sheet_theme.paper_bg, eye.paper_bg);
+        assert_ne!(eye.paper_bg, dark.paper_bg);
+        assert_eq!(
+            dark.adapt_ink_color(Some(plume_core::ColorRgb::from_u32_rgb(0x000000)), false),
+            dark.text_primary.into()
+        );
     }
 
     #[test]

@@ -136,7 +136,7 @@ impl PlumeWorkspace {
                 let v_scrollbar = div()
                     .w(px(14.0))
                     .h_full()
-                    .bg(rgb(0xF1F3F7))
+                    .bg(theme.header_bg)
                     .border_l_1()
                     .border_color(theme.border_subtle)
                     .flex()
@@ -173,7 +173,7 @@ impl PlumeWorkspace {
                             .flex_1()
                             .w(px(10.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0xE8ECF2))
+                            .bg(theme.scrollbar_track)
                             .relative()
                             .cursor_pointer()
                             .on_mouse_down(
@@ -207,7 +207,7 @@ impl PlumeWorkspace {
                                     .bg(if v_dragging {
                                         theme.accent
                                     } else {
-                                        rgb(0xAAB5C4)
+                                        theme.scrollbar_thumb
                                     })
                                     .hover(|s| s.bg(rgb(0x8896A8)))
                                     .on_mouse_down(

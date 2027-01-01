@@ -15,11 +15,11 @@ use gpui::{
 use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign, format_font_size_label};
 use plume_sheet::{
     FunctionCategory, PageMarginPreset, PageOrientation, PaperSizeKind, SheetViewMode,
-    SheetVisualTheme, TableStylePreset,
+    TableStylePreset,
 };
 
 use crate::icons::{LucideIcon, lucide_icon};
-use crate::theme::{OfficeMode, OfficeTheme};
+use crate::theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 
 use super::{
     DocumentTab, FormulaMenuKind, PlumeWorkspace, RibbonTab, TaskPaneKind, display_font_name_cn,
@@ -220,6 +220,66 @@ impl PlumeWorkspace {
             .into_any_element()
     }
 
+    /// Win11 / WPS 现代极简原生矢量勾选框控件（替代生硬的系统 Emoji `☑`/`☐`，列宽对齐且完整适配浅色/护眼/夜间主题）。
+    pub(super) fn ribbon_checkbox_btn(
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        width_px: f32,
+        theme: OfficeTheme,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .w(px(width_px))
+            .h(px(23.0))
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .hover(move |s| s.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    w.prevent_default();
+                    on_click(this, w, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(3.5))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |d| {
+                        d.bg(theme.accent)
+                            .border_1()
+                            .border_color(theme.accent)
+                            .child(lucide_icon(LucideIcon::Check, 10.0, gpui::white()))
+                    })
+                    .when(!checked, |d| {
+                        d.bg(theme.surface_white)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_primary)
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
     /// 电子表格模式完整 7 页签 WPS 经典功能区。
     pub(super) fn render_sheet_ribbon(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(DocumentTab::Sheet(sheet)) = self.current_tab() else {
@@ -237,7 +297,6 @@ impl PlumeWorkspace {
         let trace_precedents = sheet.trace_precedents;
         let show_formulas = sheet.show_formulas;
         let view_mode = sheet.view_mode;
-        let visual_theme = sheet.visual_theme;
         let is_merged = sheet.is_active_merged();
         let has_filter = sheet.auto_filter().is_some();
         let is_protected = sheet.state.is_sheet_protected(sheet.active_sheet);
@@ -1478,7 +1537,7 @@ impl PlumeWorkspace {
                         .into_any_element(),
                 )),
 
-            // ==================== 7. 视图 ====================
+            // ==================== 7. 视图（现代 Win11 原生复选框 + 全局浅色/护眼/夜间外观 + 缩放与冻结） ====================
             RibbonTab::View => div()
                 .flex()
                 .flex_row()
@@ -1494,7 +1553,7 @@ impl PlumeWorkspace {
                         .child(Self::ribbon_tall_toggle_btn(
                             "view-mode-normal",
                             LucideIcon::Grid3x3,
-                            "普通",
+                            "普通视图",
                             view_mode == SheetViewMode::Normal,
                             theme,
                             |this, _, cx| {
@@ -1553,11 +1612,12 @@ impl PlumeWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(3.0))
-                                .child(Self::ribbon_small_btn(
+                                .gap(px(4.0))
+                                .child(Self::ribbon_checkbox_btn(
                                     "view-formula-bar",
-                                    if show_formula_bar { "☑ 编辑栏" } else { "☐ 编辑栏" },
+                                    "编辑栏",
                                     show_formula_bar,
+                                    76.0,
                                     theme,
                                     |this, _, cx| {
                                         if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -1567,10 +1627,11 @@ impl PlumeWorkspace {
                                     },
                                     cx,
                                 ))
-                                .child(Self::ribbon_small_btn(
+                                .child(Self::ribbon_checkbox_btn(
                                     "view-gridlines",
-                                    if show_grid { "☑ 网格线" } else { "☐ 网格线" },
+                                    "网格线",
                                     show_grid,
+                                    80.0,
                                     theme,
                                     |this, _, cx| {
                                         if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -1585,11 +1646,12 @@ impl PlumeWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(3.0))
-                                .child(Self::ribbon_small_btn(
+                                .gap(px(4.0))
+                                .child(Self::ribbon_checkbox_btn(
                                     "view-task-pane",
-                                    if task_pane_open { "☑ 任务窗格" } else { "☐ 任务窗格" },
+                                    "任务窗格",
                                     task_pane_open,
+                                    76.0,
                                     theme,
                                     |this, _, cx| {
                                         this.task_pane = if this.task_pane.is_some() {
@@ -1601,10 +1663,11 @@ impl PlumeWorkspace {
                                     },
                                     cx,
                                 ))
-                                .child(Self::ribbon_small_btn(
+                                .child(Self::ribbon_checkbox_btn(
                                     "view-headers",
-                                    if show_headers { "☑ 行号列标" } else { "☐ 行号列标" },
+                                    "行号列标",
                                     show_headers,
+                                    80.0,
                                     theme,
                                     |this, _, cx| {
                                         if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -1618,7 +1681,43 @@ impl PlumeWorkspace {
                         .into_any_element(),
                 ))
                 .child(Self::ribbon_group(
-                    "护眼与缩放",
+                    "全局外观",
+                    theme,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(3.0))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "view-theme-light",
+                            LucideIcon::Sun,
+                            "标准浅色",
+                            self.appearance == AppearanceTheme::Light,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::Light, cx),
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "view-theme-eyecare",
+                            LucideIcon::Eye,
+                            "护眼模式",
+                            self.appearance == AppearanceTheme::EyeCare,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::EyeCare, cx),
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "view-theme-dark",
+                            LucideIcon::Moon,
+                            "夜间模式",
+                            self.appearance == AppearanceTheme::Dark,
+                            theme,
+                            |this, _, cx| this.set_appearance_theme(AppearanceTheme::Dark, cx),
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(Self::ribbon_group(
+                    "显示比例",
                     theme,
                     div()
                         .flex()
@@ -1627,7 +1726,7 @@ impl PlumeWorkspace {
                         .child(Self::ribbon_tall_btn(
                             "view-zoom-100",
                             LucideIcon::Search,
-                            "100%比例",
+                            "100%",
                             theme,
                             |this, _, cx| {
                                 if let Some(tab) = this.current_tab_mut() { tab.set_zoom(1.0); }
@@ -1642,46 +1741,30 @@ impl PlumeWorkspace {
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(Self::ribbon_icon_btn(
-                                    "view-eyecare",
-                                    LucideIcon::Eye,
-                                    "护眼模式",
-                                    visual_theme == SheetVisualTheme::EyeCare,
+                                    "view-zoom-in",
+                                    LucideIcon::Plus,
+                                    "放大",
+                                    false,
                                     theme,
                                     |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            s.visual_theme = if s.visual_theme == SheetVisualTheme::EyeCare {
-                                                SheetVisualTheme::Default
-                                            } else {
-                                                SheetVisualTheme::EyeCare
-                                            };
-                                            this.status_hint = if s.visual_theme == SheetVisualTheme::EyeCare {
-                                                "已开启 WPS 经典豆沙绿护眼模式".to_string()
-                                            } else {
-                                                "已恢复标准白底主题".to_string()
-                                            };
+                                        if let Some(tab) = this.current_tab_mut() {
+                                            let z = tab.zoom();
+                                            tab.set_zoom(z + 0.1);
                                         }
                                         cx.notify();
                                     },
                                     cx,
                                 ))
                                 .child(Self::ribbon_icon_btn(
-                                    "view-night",
-                                    LucideIcon::Moon,
-                                    "夜间模式",
-                                    visual_theme == SheetVisualTheme::Night,
+                                    "view-zoom-out",
+                                    LucideIcon::Minus,
+                                    "缩小",
+                                    false,
                                     theme,
                                     |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            s.visual_theme = if s.visual_theme == SheetVisualTheme::Night {
-                                                SheetVisualTheme::Default
-                                            } else {
-                                                SheetVisualTheme::Night
-                                            };
-                                            this.status_hint = if s.visual_theme == SheetVisualTheme::Night {
-                                                "已开启低蓝光深色夜间模式".to_string()
-                                            } else {
-                                                "已恢复标准白底主题".to_string()
-                                            };
+                                        if let Some(tab) = this.current_tab_mut() {
+                                            let z = tab.zoom();
+                                            tab.set_zoom(z - 0.1);
                                         }
                                         cx.notify();
                                     },
@@ -1701,72 +1784,88 @@ impl PlumeWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(2.0))
-                                .child(Self::ribbon_small_btn(
-                                    "view-freeze-row",
-                                    "冻结首行",
-                                    frozen_rows == 1 && frozen_cols == 0,
-                                    theme,
-                                    |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            s.state.set_frozen_panes(s.active_sheet, 1, 0);
-                                            this.status_hint = "已冻结首行".to_string();
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .child(Self::ribbon_small_btn(
-                                    "view-freeze-col",
-                                    "冻结首列",
-                                    frozen_rows == 0 && frozen_cols == 1,
-                                    theme,
-                                    |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            s.state.set_frozen_panes(s.active_sheet, 0, 1);
-                                            this.status_hint = "已冻结首列".to_string();
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .child(Self::ribbon_small_btn(
+                                            "view-freeze-row",
+                                            "冻结首行",
+                                            frozen_rows == 1 && frozen_cols == 0,
+                                            theme,
+                                            |this, _, cx| {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                    s.state.set_frozen_panes(s.active_sheet, 1, 0);
+                                                    this.status_hint = "已冻结首行".to_string();
+                                                }
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .child(Self::ribbon_small_btn(
+                                            "view-freeze-col",
+                                            "冻结首列",
+                                            frozen_rows == 0 && frozen_cols == 1,
+                                            theme,
+                                            |this, _, cx| {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                    s.state.set_frozen_panes(s.active_sheet, 0, 1);
+                                                    this.status_hint = "已冻结首列".to_string();
+                                                }
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(2.0))
-                                .child(Self::ribbon_small_btn(
-                                    "view-freeze-cur",
-                                    "冻结至当前格",
-                                    frozen_rows > 0 && frozen_cols > 0,
-                                    theme,
-                                    |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            let r = s.active_cell.row;
-                                            let c = s.active_cell.col;
-                                            s.state.set_frozen_panes(s.active_sheet, r, c);
-                                            this.status_hint =
-                                                format!("已冻结前 {r} 行、前 {c} 列（4 象限裁剪）");
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .child(Self::ribbon_small_btn(
-                                    "view-freeze-none",
-                                    "取消冻结",
-                                    frozen_rows == 0 && frozen_cols == 0,
-                                    theme,
-                                    |this, _, cx| {
-                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                            s.state.set_frozen_panes(s.active_sheet, 0, 0);
-                                            this.status_hint = "已取消冻结窗格".to_string();
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .child(Self::ribbon_small_btn(
+                                            "view-freeze-cur",
+                                            "冻结当前格",
+                                            frozen_rows > 0 && frozen_cols > 0,
+                                            theme,
+                                            |this, _, cx| {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                    let r = s.active_cell.row;
+                                                    let c = s.active_cell.col;
+                                                    s.state.set_frozen_panes(s.active_sheet, r, c);
+                                                    this.status_hint =
+                                                        format!("已冻结前 {r} 行、前 {c} 列（4 象限裁剪）");
+                                                }
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .child(Self::ribbon_small_btn(
+                                            "view-freeze-none",
+                                            "取消冻结",
+                                            frozen_rows == 0 && frozen_cols == 0,
+                                            theme,
+                                            |this, _, cx| {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                    s.state.set_frozen_panes(s.active_sheet, 0, 0);
+                                                    this.status_hint = "已取消冻结窗格".to_string();
+                                                }
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                ),
                         )
                         .into_any_element(),
                 )),

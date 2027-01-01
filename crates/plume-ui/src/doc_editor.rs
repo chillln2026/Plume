@@ -9,7 +9,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, PaintQuad, Pixels, Point, SharedString, Size, Style, TextAlign, TextRun, TextStyle,
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    relative, rgba, size,
 };
 use plume_doc::{DocCursor, DocRange};
 use rustc_hash::FxHashMap;
@@ -1541,7 +1541,7 @@ impl gpui::Element for DocParagraphElement {
             let cy_pos = bounds.top() + pt.y + ((self.line_height - ch) * 0.45).max(px(0.0));
             Some(fill(
                 Bounds::new(point(cx_pos, cy_pos), size(px(1.5), ch)),
-                rgb(0x1F2329),
+                inherited.color,
             ))
         } else {
             None

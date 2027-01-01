@@ -54,9 +54,9 @@ impl PlumeWorkspace {
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!home_active, |d| {
-                    d.bg(rgb(0xE6EBF1))
+                    d.bg(theme.subtle_panel_bg)
                         .text_color(theme.text_secondary)
-                        .hover(|s| s.bg(rgb(0xECEFF4)))
+                        .hover(move |s| s.bg(theme.hover_bg))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -117,9 +117,9 @@ impl PlumeWorkspace {
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!active, |d| {
-                    d.bg(rgb(0xE6EBF1))
+                    d.bg(theme.subtle_panel_bg)
                         .text_color(theme.text_secondary)
-                        .hover(|s| s.bg(rgb(0xECEFF4)))
+                        .hover(move |s| s.bg(theme.hover_bg))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -141,7 +141,7 @@ impl PlumeWorkspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(rgb(0xD8DEE8)))
+                        .hover(move |s| s.bg(theme.hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
@@ -169,13 +169,25 @@ impl PlumeWorkspace {
                     .gap(px(3.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(rgb(0x1D6F42))
-                    .hover(|s| s.bg(rgb(0xDFECE4)))
+                    .text_color(if theme.appearance.is_dark() {
+                        rgb(0x38B872)
+                    } else {
+                        rgb(0x1D6F42)
+                    })
+                    .hover(move |s| s.bg(theme.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, w, cx| this.create_new_sheet(false, w, cx)),
                     )
-                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x1D6F42)))
+                    .child(lucide_icon(
+                        LucideIcon::Plus,
+                        11.5,
+                        if theme.appearance.is_dark() {
+                            rgb(0x38B872)
+                        } else {
+                            rgb(0x1D6F42)
+                        },
+                    ))
                     .child("表格"),
             )
             .child(
@@ -191,13 +203,25 @@ impl PlumeWorkspace {
                     .gap(px(3.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(rgb(0x2B579A))
-                    .hover(|s| s.bg(rgb(0xDEE8F7)))
+                    .text_color(if theme.appearance.is_dark() {
+                        rgb(0x5B9BF0)
+                    } else {
+                        rgb(0x2B579A)
+                    })
+                    .hover(move |s| s.bg(theme.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, w, cx| this.create_new_doc(false, w, cx)),
                     )
-                    .child(lucide_icon(LucideIcon::Plus, 11.5, rgb(0x2B579A)))
+                    .child(lucide_icon(
+                        LucideIcon::Plus,
+                        11.5,
+                        if theme.appearance.is_dark() {
+                            rgb(0x5B9BF0)
+                        } else {
+                            rgb(0x2B579A)
+                        },
+                    ))
                     .child("文档"),
             );
 
@@ -803,9 +827,9 @@ impl PlumeWorkspace {
                             .w(px(track_w))
                             .h(px(12.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0xE8ECF2))
+                            .bg(theme.scrollbar_track)
                             .border_1()
-                            .border_color(rgb(0xDCE2EA))
+                            .border_color(theme.border_subtle)
                             .relative()
                             .cursor_pointer()
                             .on_mouse_down(
@@ -841,7 +865,7 @@ impl PlumeWorkspace {
                                     .bg(if h_dragging {
                                         theme.accent
                                     } else {
-                                        rgb(0xAAB5C4)
+                                        theme.scrollbar_thumb
                                     })
                                     .hover(|s| s.bg(rgb(0x8896A8)))
                                     .on_mouse_down(

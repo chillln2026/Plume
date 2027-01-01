@@ -309,11 +309,12 @@ impl PlumeWorkspace {
                 )
         };
 
-        div()
+        let menu_card = div()
             .absolute()
             .top(px(32.0))
             .left(px(4.0))
             .w(px(236.0))
+            .occlude()
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
@@ -323,6 +324,10 @@ impl PlumeWorkspace {
             .flex()
             .flex_col()
             .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+            })
             .child(menu_item(
                 "menu-go-home",
                 LucideIcon::Home,
@@ -381,7 +386,23 @@ impl PlumeWorkspace {
                 "退出 Plume Office",
                 "Alt+F4",
                 Box::new(|this, w, cx| this.request_app_close(w, cx)),
-            ))
+            ));
+
+        div()
+            .id("brand-file-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.file_menu_open = false;
+                    this.restore_primary_focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .child(menu_card)
             .into_any_element()
     }
 }

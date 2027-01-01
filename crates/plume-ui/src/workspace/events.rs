@@ -745,8 +745,17 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放。
+    /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放（存在下拉菜单或模态弹窗时绝不穿透滚动背景画布）。
     pub(super) fn on_grid_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ribbon_popup.is_some()
+            || self.formula_menu.is_some()
+            || self.formula_dialog_open
+            || self.context_menu.is_some()
+            || self.file_menu_open
+            || self.close_prompt.is_some()
+        {
+            return;
+        }
         self.context_menu = None;
         self.ribbon_popup = None;
         self.formula_menu = None;

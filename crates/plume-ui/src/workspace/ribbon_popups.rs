@@ -1,8 +1,8 @@
 //! 经典 WPS 风格功能区下拉选择器：字体下拉（最近使用/主题字体/全部系统字体）、中英字号下拉与 10×6 主题色/标准色/自定义调色板。
 
 use gpui::{
-    AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, Window, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, ScrollHandle, Window,
+    div, point, prelude::*, px, rgb, rgba,
 };
 use plume_core::{CHINESE_FONT_SIZES, ColorRgb, format_font_size_label};
 
@@ -118,6 +118,36 @@ pub(super) fn display_font_name_cn(family: &str) -> String {
     }
 }
 
+/// 根据 `ScrollHandle` 当前滚动位置与最大可滚距离，在下拉浮层右侧绘制 WPS 风格细长圆角滚动条指示器。
+pub(super) fn render_popup_scrollbar_indicator(
+    handle: &ScrollHandle,
+    fallback_view_h: f32,
+) -> Option<AnyElement> {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 1.0 {
+        return None;
+    }
+    let view_h = f32::from(handle.bounds().size.height);
+    let effective_h = if view_h > 20.0 { view_h } else { fallback_view_h };
+    let track_h = (effective_h - 8.0).max(24.0);
+    let thumb_h = ((effective_h / (effective_h + max_y)) * track_h).clamp(24.0, track_h * 0.82);
+    let cur = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
+    let ratio = (cur / max_y).clamp(0.0, 1.0);
+    let thumb_top = 4.0 + ratio * (track_h - thumb_h);
+
+    Some(
+        div()
+            .absolute()
+            .top(px(thumb_top))
+            .right(px(2.5))
+            .w(px(5.0))
+            .h(px(thumb_h))
+            .rounded(px(3.0))
+            .bg(rgba(0x94A3B8B8))
+            .into_any_element(),
+    )
+}
+
 impl PlumeWorkspace {
     /// 打开或切换指定功能区下拉浮层（首次打开字体下拉时惰性枚举本机 Windows 已安装字体）。
     pub(super) fn toggle_ribbon_popup(
@@ -129,6 +159,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.file_menu_open = false;
+        self.formula_menu = None;
         self.context_menu = None;
         self.filter_popup_col = None;
 
@@ -143,6 +174,8 @@ impl PlumeWorkspace {
             self.system_fonts = window.text_system().all_font_names();
         }
 
+        // 每次打开新下拉浮层时将内部滚动位置归零
+        self.ribbon_popup_scroll.set_offset(point(px(0.0), px(0.0)));
         self.ribbon_popup = Some(RibbonPopupState {
             kind,
             anchor_x,
@@ -658,6 +691,11 @@ impl PlumeWorkspace {
             .id("ribbon-popup-backdrop")
             .absolute()
             .inset_0()
+            // 阻断底层表格/文档画布命中测试，防止在下拉列表滚轮滚动时穿透带动整个页面滚动
+            .occlude()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -679,6 +717,7 @@ impl PlumeWorkspace {
                     .absolute()
                     .left(px(left))
                     .top(px(top))
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                         cx.stop_propagation();
                         w.prevent_default();
@@ -709,6 +748,7 @@ impl PlumeWorkspace {
             div()
                 .w_full()
                 .h(px(24.0))
+                .flex_shrink_0()
                 .px(px(10.0))
                 .bg(rgb(0xEDF0F5))
                 .border_y_1()
@@ -734,7 +774,9 @@ impl PlumeWorkspace {
                 .id(id)
                 .w_full()
                 .h(px(28.0))
-                .px(px(10.0))
+                .flex_shrink_0()
+                .pl(px(10.0))
+                .pr(px(14.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -869,18 +911,28 @@ impl PlumeWorkspace {
             }
         }
 
-        div()
-            .id("font-family-dropdown")
+        let mut wrapper = div()
+            .relative()
             .w(px(panel_w))
-            .max_h(px(400.0))
+            .h(px(400.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
             .rounded(px(6.0))
             .shadow_lg()
-            .overflow_y_scroll()
-            .child(list)
-            .into_any_element()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("font-family-dropdown")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.ribbon_popup_scroll)
+                    .child(list),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.ribbon_popup_scroll, 400.0) {
+            wrapper = wrapper.child(sb);
+        }
+        wrapper.into_any_element()
     }
 
     /// 构造 WPS 经典字号下拉列表（Word 模式置顶中文标准初号~八号，表格模式展示数值字号 + 中文参考）。
@@ -916,7 +968,9 @@ impl PlumeWorkspace {
                     .id(("fs-opt", item_id))
                     .w_full()
                     .h(px(25.0))
-                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .pl(px(10.0))
+                    .pr(px(12.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -985,18 +1039,28 @@ impl PlumeWorkspace {
             idx += 1;
         }
 
-        div()
-            .id("font-size-dropdown")
+        let mut wrapper = div()
+            .relative()
             .w(px(panel_w))
-            .max_h(px(340.0))
+            .h(px(340.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
             .rounded(px(6.0))
             .shadow_lg()
-            .overflow_y_scroll()
-            .child(list)
-            .into_any_element()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("font-size-dropdown")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.ribbon_popup_scroll)
+                    .child(list),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.ribbon_popup_scroll, 340.0) {
+            wrapper = wrapper.child(sb);
+        }
+        wrapper.into_any_element()
     }
 
     /// 构造 100% 贴合 WPS 截图的颜色下拉面板（无填充/自动颜色 + 10×6 主题颜色 + 10 色标准色 + 可展开「其他颜色」）。

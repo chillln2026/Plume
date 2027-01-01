@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Window, div, prelude::*, px, rgb, rgba,
+    Window, div, point, prelude::*, px, rgb, rgba,
 };
 use plume_sheet::{
     COMMON_FUNCTION_NAMES, CellCoord, CellRange, FormulaSuggestion, FunctionCategory,
@@ -15,7 +15,7 @@ use crate::icons::{LucideIcon, lucide_icon};
 use crate::sheet_canvas::FORMULA_REF_PALETTE;
 use crate::theme::OfficeTheme;
 
-use super::{DocumentTab, PlumeWorkspace};
+use super::{DocumentTab, PlumeWorkspace, render_popup_scrollbar_indicator};
 
 /// 当前展开的 WPS「公式」功能区下拉菜单类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,7 @@ impl PlumeWorkspace {
             return;
         }
 
+        self.formula_menu_scroll.set_offset(point(px(0.0), px(0.0)));
         self.formula_menu = Some(FormulaMenuState {
             kind,
             anchor_x,
@@ -85,6 +86,8 @@ impl PlumeWorkspace {
         self.context_menu = None;
         self.formula_dialog_open = true;
         self.formula_dialog_category = initial_category;
+        self.formula_dialog_scroll
+            .set_offset(point(px(0.0), px(0.0)));
         self.formula_dialog_search
             .update(cx, |inp, cx| inp.set_text("", Some(window), cx));
         let list = search_formula_functions("", initial_category);
@@ -524,6 +527,10 @@ impl PlumeWorkspace {
             .id("formula-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -545,6 +552,7 @@ impl PlumeWorkspace {
                     .absolute()
                     .left(px(left))
                     .top(px(top))
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                         cx.stop_propagation();
                         w.prevent_default();
@@ -690,22 +698,18 @@ impl PlumeWorkspace {
             funcs = all_formula_functions_sorted();
         }
 
-        let mut scroll_list = div()
-            .id("fx-cat-scroll-list")
-            .w_full()
-            .max_h(px(330.0))
-            .overflow_y_scroll()
-            .py(px(3.0))
-            .flex()
-            .flex_col();
+        let mut rows_col = div().flex().flex_col().w_full().py(px(3.0));
+        let item_count = funcs.len();
 
         for (i, item) in funcs.into_iter().enumerate() {
             let fn_name = item.name;
-            scroll_list = scroll_list.child(
+            rows_col = rows_col.child(
                 div()
                     .id(("fx-cat-opt", i))
                     .h(px(27.0))
-                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .pl(px(12.0))
+                    .pr(px(14.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -740,6 +744,24 @@ impl PlumeWorkspace {
             );
         }
 
+        let list_h = ((item_count as f32) * 27.0 + 6.0).clamp(110.0, 330.0);
+        let mut scroll_wrap = div()
+            .relative()
+            .w_full()
+            .h(px(list_h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("fx-cat-scroll-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.formula_menu_scroll)
+                    .child(rows_col),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.formula_menu_scroll, list_h) {
+            scroll_wrap = scroll_wrap.child(sb);
+        }
+
         div()
             .w(px(232.0))
             .bg(theme.surface_white)
@@ -750,7 +772,7 @@ impl PlumeWorkspace {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(scroll_list)
+            .child(scroll_wrap)
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
             .child(
                 div()
@@ -840,6 +862,7 @@ impl PlumeWorkspace {
                             m.kind = FormulaMenuKind::MoreFunctions {
                                 active_sub: sub_cat,
                             };
+                            this.formula_menu_scroll.set_offset(point(px(0.0), px(0.0)));
                             cx.notify();
                         }
                     }))
@@ -880,22 +903,18 @@ impl PlumeWorkspace {
         }
 
         let funcs = functions_in_category(active_sub);
-        let mut right_scroll = div()
-            .id("fx-more-right-scroll")
-            .w_full()
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .py(px(3.0))
-            .flex()
-            .flex_col();
+        let item_count = funcs.len();
+        let mut right_rows = div().flex().flex_col().w_full().py(px(3.0));
 
         for (i, item) in funcs.into_iter().enumerate() {
             let fn_name = item.name;
-            right_scroll = right_scroll.child(
+            right_rows = right_rows.child(
                 div()
                     .id(("fx-more-item", i))
                     .h(px(27.0))
-                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .pl(px(12.0))
+                    .pr(px(14.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -930,6 +949,24 @@ impl PlumeWorkspace {
             );
         }
 
+        let right_h = ((item_count as f32) * 27.0 + 6.0).clamp(110.0, 340.0);
+        let mut right_wrap = div()
+            .relative()
+            .w_full()
+            .h(px(right_h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("fx-more-right-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.formula_menu_scroll)
+                    .child(right_rows),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.formula_menu_scroll, right_h) {
+            right_wrap = right_wrap.child(sb);
+        }
+
         let right_col = div()
             .w(px(218.0))
             .bg(theme.surface_white)
@@ -940,7 +977,7 @@ impl PlumeWorkspace {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(right_scroll)
+            .child(right_wrap)
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
             .child(
                 div()
@@ -1062,6 +1099,8 @@ impl PlumeWorkspace {
                 .top(px(top_offset))
                 .left(px(164.0))
                 .max_w(px(620.0))
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .px(px(10.0))
                 .py(px(5.0))
                 .bg(rgb(0xFFFDF2))
@@ -1188,21 +1227,10 @@ impl PlumeWorkspace {
         }
 
         // 函数结果列表
-        let mut fn_list = div()
-            .id("fxdlg-fn-list")
-            .h(px(192.0))
-            .w_full()
-            .bg(theme.surface_white)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .rounded(px(5.0))
-            .overflow_y_scroll()
-            .py(px(3.0))
-            .flex()
-            .flex_col();
+        let mut fn_rows = div().flex().flex_col().w_full().py(px(3.0));
 
         if results.is_empty() {
-            fn_list = fn_list.child(
+            fn_rows = fn_rows.child(
                 div()
                     .p_4()
                     .text_size(px(12.0))
@@ -1213,11 +1241,13 @@ impl PlumeWorkspace {
             for (i, item) in results.iter().copied().enumerate() {
                 let is_sel = selected_fn.is_some_and(|s| s.name == item.name);
                 let fn_name = item.name;
-                fn_list = fn_list.child(
+                fn_rows = fn_rows.child(
                     div()
                         .id(("fxdlg-row", i))
                         .h(px(28.0))
-                        .px(px(10.0))
+                        .flex_shrink_0()
+                        .pl(px(10.0))
+                        .pr(px(14.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1268,12 +1298,35 @@ impl PlumeWorkspace {
             }
         }
 
+        let mut fn_list = div()
+            .relative()
+            .h(px(192.0))
+            .w_full()
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("fxdlg-fn-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.formula_dialog_scroll)
+                    .child(fn_rows),
+            );
+        if let Some(sb) = render_popup_scrollbar_indicator(&self.formula_dialog_scroll, 192.0) {
+            fn_list = fn_list.child(sb);
+        }
+
         let confirm_target = selected_fn.map(|f| f.name);
 
         div()
             .id("insert-fn-dialog-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x0F172A48))
             .flex()
             .items_center()

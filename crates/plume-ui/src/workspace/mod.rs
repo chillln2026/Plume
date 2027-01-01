@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    Subscription, Window, actions, div, prelude::*, px, rgb,
+    ScrollHandle, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use plume_core::{CellStyle, ColorRgb, WalJournal, WalRecord};
 use plume_doc::WordDocument;
@@ -51,7 +51,9 @@ use crate::theme::{OfficeMode, OfficeTheme};
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
 use self::formula_ui::{FormulaMenuKind, FormulaMenuState};
 use self::home_page::RecentFilter;
-use self::ribbon_popups::{RibbonPopupState, display_font_name_cn};
+use self::ribbon_popups::{
+    RibbonPopupState, display_font_name_cn, render_popup_scrollbar_indicator,
+};
 
 actions!(
     plume_workspace,
@@ -269,8 +271,12 @@ pub struct PlumeWorkspace {
     last_text_color: ColorRgb,
     /// 调色板「其他颜色(M)...」内的自定义 HEX 输入框实体。
     custom_color_input: Entity<PlumeTextInput>,
+    /// 字体/字号下拉浮层专用滚动句柄（隔离页面滚动并绘制实时滚动条）。
+    ribbon_popup_scroll: ScrollHandle,
     /// 当前展开的 WPS「公式」页签下拉菜单（自动求和 / 分类函数 / 其他函数级联）。
     formula_menu: Option<FormulaMenuState>,
+    /// 公式分类下拉菜单专用滚动句柄。
+    formula_menu_scroll: ScrollHandle,
     /// WPS「插入函数」搜索向导弹窗是否打开。
     formula_dialog_open: bool,
     /// 「插入函数」向导当前选中的函数分类（`None` 表示「全部」）。
@@ -279,6 +285,8 @@ pub struct PlumeWorkspace {
     formula_dialog_selected: &'static str,
     /// 「插入函数」向导搜索框实体。
     formula_dialog_search: Entity<PlumeTextInput>,
+    /// 「插入函数」向导函数列表专用滚动句柄。
+    formula_dialog_scroll: ScrollHandle,
     /// 最近使用过的公式函数列表（置顶展示于「常用函数 ▾」）。
     recent_functions: Vec<&'static str>,
     /// 公式自动补全弹窗中键盘当前高亮的候选项索引。
@@ -876,11 +884,14 @@ impl PlumeWorkspace {
             last_fill_color: ColorRgb::from_u32_rgb(0xFFFF00),
             last_text_color: ColorRgb::from_u32_rgb(0xC00000),
             custom_color_input,
+            ribbon_popup_scroll: ScrollHandle::new(),
             formula_menu: None,
+            formula_menu_scroll: ScrollHandle::new(),
             formula_dialog_open: false,
             formula_dialog_category: Some(FunctionCategory::Common),
             formula_dialog_selected: "SUM",
             formula_dialog_search,
+            formula_dialog_scroll: ScrollHandle::new(),
             recent_functions: vec!["SUM", "AVERAGE", "IF", "COUNT", "MAX", "SUMIF"],
             formula_ac_index: 0,
             formula_point_anchor: None,

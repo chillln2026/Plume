@@ -207,11 +207,13 @@ impl PlumeWorkspace {
             }
         }
 
-        // 全屏透明点击捕获层：点击菜单外部任意位置即刻关闭菜单
+        // 全屏透明点击捕获层：阻断底层画布鼠标与滚轮穿透，点击菜单外部即刻关闭菜单
         div()
             .id("plume-context-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -841,6 +843,8 @@ impl PlumeWorkspace {
             .id("plume-close-confirm-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x0F172A58))
             .flex()
             .items_center()

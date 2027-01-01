@@ -709,10 +709,7 @@ impl PlumeWorkspace {
                     .map(|t| t.title().to_string())
                     .unwrap_or_else(|| "首页".to_string());
                 let engine_str = match self.current_tab() {
-                    Some(DocumentTab::Sheet(s)) => format!(
-                        "IronCalc 0.10 稀疏公式引擎 · {} 个工作表",
-                        s.sheets_meta().len()
-                    ),
+                    Some(DocumentTab::Sheet(s)) => s.state.engine_description(),
                     Some(DocumentTab::Doc(d)) => {
                         let st = d.stats();
                         format!(

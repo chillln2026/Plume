@@ -11,7 +11,7 @@ use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::DocCanvasAction;
 use crate::doc_editor::DocEditorEvent;
 use crate::native_dialog::{
-    open_office_file_dialog, record_recent_file, save_office_file_dialog,
+    open_image_file_dialog, open_office_file_dialog, record_recent_file, save_office_file_dialog,
 };
 
 use super::{ClosePrompt, ContextMenuKind, DocumentTab, PlumeWorkspace, RibbonTab, TabCloseScope};
@@ -835,6 +835,7 @@ impl PlumeWorkspace {
             } => {
                 self.context_menu = None;
                 self.doc_mini_toolbar = None;
+                self.selected_doc_image = None;
                 self.file_menu_open = false;
                 self.ribbon_popup = None;
                 if self.doc_editing_table_cell.is_some() {
@@ -892,6 +893,7 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::EditTableCell(t_idx, r, c, pos) => {
                 self.context_menu = None;
+                self.selected_doc_image = None;
                 self.begin_doc_table_cell_edit_at(t_idx, r, c, Some(pos), window, cx);
             }
             DocCanvasAction::TableCellContextMenu(t_idx, r, c, pos) => {
@@ -958,6 +960,127 @@ impl PlumeWorkspace {
                 }
                 cx.notify();
             }
+            DocCanvasAction::SelectImage(p_idx, img_idx) => {
+                self.context_menu = None;
+                self.doc_mini_toolbar = None;
+                self.file_menu_open = false;
+                self.ribbon_popup = None;
+                if self.doc_editing_table_cell.is_some() {
+                    let cur_val = self.doc_input.read(cx).text().to_string();
+                    self.commit_active_doc_editor(cur_val, window, cx);
+                }
+                self.selected_doc_image = Some((p_idx, img_idx));
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    doc.active_paragraph = p_idx;
+                    if let Some(im) = doc
+                        .state
+                        .paragraph_view(p_idx)
+                        .and_then(|p| p.images.into_iter().nth(img_idx))
+                    {
+                        self.status_hint = format!(
+                            "已选中图片（{:.0} × {:.0} px）· 支持悬浮栏缩放/对齐/替换或按 Delete 删除",
+                            im.width_px, im.height_px
+                        );
+                    }
+                }
+                window.focus(&self.workspace_focus, cx);
+                window.prevent_default();
+                cx.notify();
+            }
+            DocCanvasAction::ImageContextMenu(p_idx, img_idx, pos) => {
+                self.ribbon_popup = None;
+                self.doc_mini_toolbar = None;
+                self.selected_doc_image = Some((p_idx, img_idx));
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    doc.active_paragraph = p_idx;
+                }
+                window.focus(&self.workspace_focus, cx);
+                self.open_context_menu(
+                    ContextMenuKind::DocImage {
+                        para_idx: p_idx,
+                        img_idx,
+                    },
+                    pos,
+                    cx,
+                );
+            }
+            DocCanvasAction::ResizeImageScale(p_idx, img_idx, factor) => {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    match doc.scale_image_by_factor(p_idx, img_idx, factor) {
+                        Ok(()) => {
+                            if let Some(im) = doc
+                                .state
+                                .paragraph_view(p_idx)
+                                .and_then(|p| p.images.into_iter().nth(img_idx))
+                            {
+                                self.status_hint = format!(
+                                    "已调整图片尺寸至 {:.0} × {:.0} px（Ctrl+Z 可撤销）",
+                                    im.width_px, im.height_px
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("调整图片尺寸失败: {e}");
+                        }
+                    }
+                }
+                self.selected_doc_image = Some((p_idx, img_idx));
+                window.focus(&self.workspace_focus, cx);
+                cx.notify();
+            }
+            DocCanvasAction::ResizeImageWidthRatio(p_idx, img_idx, ratio) => {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    match doc.set_image_width_ratio(p_idx, img_idx, ratio) {
+                        Ok(()) => {
+                            self.status_hint = format!(
+                                "已将图片宽度设为页宽 {:.0}%（Ctrl+Z 可撤销）",
+                                ratio * 100.0
+                            );
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("调整图片比例失败: {e}");
+                        }
+                    }
+                }
+                self.selected_doc_image = Some((p_idx, img_idx));
+                window.focus(&self.workspace_focus, cx);
+                cx.notify();
+            }
+            DocCanvasAction::ResetImageSize(p_idx, img_idx) => {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    match doc.reset_image_original_size(p_idx, img_idx) {
+                        Ok(()) => {
+                            self.status_hint = "已恢复图片原始尺寸（Ctrl+Z 可撤销）".to_string();
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("恢复图片尺寸失败: {e}");
+                        }
+                    }
+                }
+                self.selected_doc_image = Some((p_idx, img_idx));
+                window.focus(&self.workspace_focus, cx);
+                cx.notify();
+            }
+            DocCanvasAction::AlignImage(p_idx, align) => {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                    doc.set_image_alignment(p_idx, align);
+                    let label = match align {
+                        plume_doc::TextAlignKind::Left => "左对齐",
+                        plume_doc::TextAlignKind::Center => "居中对齐",
+                        plume_doc::TextAlignKind::Right => "右对齐",
+                        plume_doc::TextAlignKind::Justify => "两端对齐",
+                    };
+                    self.status_hint = format!("已将图片设为{label}");
+                }
+                window.focus(&self.workspace_focus, cx);
+                cx.notify();
+            }
+            DocCanvasAction::ReplaceImage(p_idx, img_idx) => {
+                self.replace_doc_image_action(p_idx, img_idx, window, cx);
+            }
+            DocCanvasAction::DeleteImage(p_idx, img_idx) => {
+                self.delete_doc_image_action(p_idx, img_idx, window, cx);
+            }
             DocCanvasAction::LoadMorePages => {
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     doc.load_more_pages();
@@ -973,6 +1096,7 @@ impl PlumeWorkspace {
         self.flush_pending_inline_edits(window, cx);
         self.set_cell_editing(false, cx);
         self.doc_editing_table_cell = None;
+        self.selected_doc_image = None;
         self.doc_find_open = false;
         self.sheet_comment_open = false;
         self.context_menu = None;
@@ -1009,6 +1133,7 @@ impl PlumeWorkspace {
         self.flush_pending_inline_edits(window, cx);
         self.set_cell_editing(false, cx);
         self.doc_editing_table_cell = None;
+        self.selected_doc_image = None;
         self.doc_find_open = false;
         self.sheet_comment_open = false;
         self.context_menu = None;
@@ -1357,6 +1482,152 @@ impl PlumeWorkspace {
         self.switch_tab(idx, window, cx);
     }
 
+    /// 在 Word 文档当前光标段落后从本地选择并插入一张图片（支持 PNG/JPEG/GIF/WebP/BMP，完整支持撤销与 `.docx` 持久化）。
+    pub(super) fn insert_doc_image_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_menu_open = false;
+        self.context_menu = None;
+        self.ribbon_popup = None;
+        if !matches!(self.current_tab(), Some(DocumentTab::Doc(_))) {
+            return;
+        }
+        let Some(path) = open_image_file_dialog() else {
+            cx.notify();
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                self.status_hint = "所选图片文件为空".to_string();
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.status_hint = format!("读取图片失败: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png")
+            .to_string();
+
+        let inserted = match self.current_tab_mut() {
+            Some(DocumentTab::Doc(doc)) => doc.insert_image_at_active(bytes, &filename),
+            _ => return,
+        };
+        match inserted {
+            Ok((p_idx, img_idx)) => {
+                self.sync_doc_editor_from_active_doc(
+                    Some(DocRange::collapsed(DocCursor::new(p_idx, 0))),
+                    Some(window),
+                    cx,
+                );
+                self.selected_doc_image = Some((p_idx, img_idx));
+                self.record_wal(
+                    "insert_doc_image",
+                    serde_json::json!({ "para": p_idx, "file": filename }),
+                );
+                self.status_hint = format!(
+                    "已插入图片 {filename}（点击图片可缩放/对齐/替换，Ctrl+Z 可撤销）"
+                );
+                window.focus(&self.workspace_focus, cx);
+            }
+            Err(e) => {
+                self.status_hint = format!("插入图片失败: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 从本地选择新图片文件替换 Word 文档中的既有图片（保持当前显示宽度并按新图纵横比适配，支持撤销）。
+    pub(super) fn replace_doc_image_action(
+        &mut self,
+        para_idx: usize,
+        img_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if !matches!(self.current_tab(), Some(DocumentTab::Doc(_))) {
+            return;
+        }
+        let Some(path) = open_image_file_dialog() else {
+            cx.notify();
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                self.status_hint = "所选图片文件为空".to_string();
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.status_hint = format!("读取替换图片失败: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png")
+            .to_string();
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+            match doc.replace_image(para_idx, img_idx, bytes) {
+                Ok(()) => {
+                    self.selected_doc_image = Some((para_idx, img_idx));
+                    self.status_hint = format!("已将图片替换为 {filename}（Ctrl+Z 可撤销）");
+                    window.focus(&self.workspace_focus, cx);
+                }
+                Err(e) => {
+                    self.status_hint = format!("替换图片失败: {e}");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 删除 Word 文档中的指定图片（同步段落编辑器并支持 Ctrl+Z 撤销恢复）。
+    pub(super) fn delete_doc_image_action(
+        &mut self,
+        para_idx: usize,
+        img_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let deleted = match self.current_tab_mut() {
+            Some(DocumentTab::Doc(doc)) => doc.delete_image(para_idx, img_idx),
+            _ => return,
+        };
+        match deleted {
+            Ok(true) => {
+                self.selected_doc_image = None;
+                let active_p = match self.current_tab() {
+                    Some(DocumentTab::Doc(d)) => d.active_paragraph,
+                    _ => 0,
+                };
+                self.sync_doc_editor_from_active_doc(
+                    Some(DocRange::collapsed(DocCursor::new(active_p, 0))),
+                    Some(window),
+                    cx,
+                );
+                self.focus_doc_editor(window, cx);
+                self.status_hint = "已删除图片（Ctrl+Z 可撤销恢复）".to_string();
+            }
+            Ok(false) => {
+                self.selected_doc_image = None;
+            }
+            Err(e) => {
+                self.status_hint = format!("删除图片失败: {e}");
+            }
+        }
+        cx.notify();
+    }
+
     /// 弹出 Win32 原生打开文件对话框并加载 `.xlsx` / `.xls` / `.ods` / `.docx`。
     pub(super) fn open_file_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_menu_open = false;
@@ -1578,9 +1849,21 @@ impl PlumeWorkspace {
             self.status_hint = format!("已撤销: {label}");
             match self.current_tab() {
                 Some(DocumentTab::Sheet(_)) => self.sync_formula_bar_from_active_cell(Some(window), cx),
-                Some(DocumentTab::Doc(_)) => {
+                Some(DocumentTab::Doc(d)) => {
+                    let still_valid = self.selected_doc_image.is_some_and(|(p, i)| {
+                        d.state
+                            .paragraph_view(p)
+                            .is_some_and(|pv| i < pv.images.len())
+                    });
+                    if !still_valid {
+                        self.selected_doc_image = None;
+                    }
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
-                    self.focus_doc_editor(window, cx);
+                    if self.selected_doc_image.is_some() {
+                        window.focus(&self.workspace_focus, cx);
+                    } else {
+                        self.focus_doc_editor(window, cx);
+                    }
                 }
                 None => {}
             }
@@ -1602,9 +1885,21 @@ impl PlumeWorkspace {
             self.status_hint = format!("已重做: {label}");
             match self.current_tab() {
                 Some(DocumentTab::Sheet(_)) => self.sync_formula_bar_from_active_cell(Some(window), cx),
-                Some(DocumentTab::Doc(_)) => {
+                Some(DocumentTab::Doc(d)) => {
+                    let still_valid = self.selected_doc_image.is_some_and(|(p, i)| {
+                        d.state
+                            .paragraph_view(p)
+                            .is_some_and(|pv| i < pv.images.len())
+                    });
+                    if !still_valid {
+                        self.selected_doc_image = None;
+                    }
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
-                    self.focus_doc_editor(window, cx);
+                    if self.selected_doc_image.is_some() {
+                        window.focus(&self.workspace_focus, cx);
+                    } else {
+                        self.focus_doc_editor(window, cx);
+                    }
                 }
                 None => {}
             }

@@ -32,6 +32,8 @@ pub enum ContextMenuKind {
         row: usize,
         col: usize,
     },
+    /// Word 纸面内嵌图片右键（缩放、百分比栏宽、对齐、替换与删除）。
+    DocImage { para_idx: usize, img_idx: usize },
 }
 
 /// 当前打开的右键浮动菜单状态。
@@ -890,6 +892,9 @@ impl PlumeWorkspace {
                 item("cm-doc-selall", LucideIcon::ListTree, "全选文档", "Ctrl+A", false, |this, w, cx| {
                     this.doc_editor.update(cx, |ed, cx| ed.select_all_document(w, cx));
                 }),
+                item("cm-doc-ins-img", LucideIcon::Image, "插入图片...", "", false, |this, w, cx| {
+                    this.insert_doc_image_action(w, cx);
+                }),
                 item("cm-doc-ins-tbl", LucideIcon::Table, "插入 3×3 表格", "", false, |this, w, cx| {
                     if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let idx = d.insert_table_after_active(3, 3);
@@ -954,6 +959,73 @@ impl PlumeWorkspace {
                     }
                     this.focus_doc_editor(w, cx);
                     cx.notify();
+                }),
+            ],
+
+            ContextMenuKind::DocImage { para_idx, img_idx } => vec![
+                item("cm-img-grow", LucideIcon::Plus, "放大图片 (+15%)", "+", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageScale(para_idx, img_idx, 1.15),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-shrink", LucideIcon::Minus, "缩小图片 (-15%)", "-", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageScale(para_idx, img_idx, 0.85),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-50", LucideIcon::Maximize2, "半栏宽度 (50%)", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageWidthRatio(para_idx, img_idx, 0.50),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-100", LucideIcon::Maximize2, "适应页宽 (100%)", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageWidthRatio(para_idx, img_idx, 1.0),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-orig", LucideIcon::RotateCcw, "恢复原始尺寸", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResetImageSize(para_idx, img_idx),
+                        w,
+                        cx,
+                    );
+                }),
+                MenuEntry::Separator,
+                item("cm-img-al", LucideIcon::AlignLeft, "图片左对齐", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::AlignImage(para_idx, plume_doc::TextAlignKind::Left),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-ac", LucideIcon::AlignCenter, "图片居中对齐", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::AlignImage(para_idx, plume_doc::TextAlignKind::Center),
+                        w,
+                        cx,
+                    );
+                }),
+                item("cm-img-ar", LucideIcon::AlignRight, "图片右对齐", "", false, move |this, w, cx| {
+                    this.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::AlignImage(para_idx, plume_doc::TextAlignKind::Right),
+                        w,
+                        cx,
+                    );
+                }),
+                MenuEntry::Separator,
+                item("cm-img-replace", LucideIcon::Image, "替换图片...", "", false, move |this, w, cx| {
+                    this.replace_doc_image_action(para_idx, img_idx, w, cx);
+                }),
+                item("cm-img-delete", LucideIcon::Trash2, "删除图片", "Delete", true, move |this, w, cx| {
+                    this.delete_doc_image_action(para_idx, img_idx, w, cx);
                 }),
             ],
         }

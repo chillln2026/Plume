@@ -50,12 +50,115 @@ impl PlumeWorkspace {
             .is_some_and(|p| p.page_break_before);
 
         match self.ribbon_tab {
-            RibbonTab::Insert => div()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(4.0))
-                .child(Self::ribbon_group(
+            RibbonTab::Insert => {
+                let sel_img = self.selected_doc_image;
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(4.0))
+                    .child(Self::ribbon_group(
+                        "插图",
+                        theme,
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(3.0))
+                            .child(Self::ribbon_tall_btn(
+                                "doc-ins-image",
+                                LucideIcon::Image,
+                                "插入图片",
+                                theme,
+                                |this, w, cx| this.insert_doc_image_action(w, cx),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-img-grow",
+                                        LucideIcon::Plus,
+                                        "放大图",
+                                        sel_img.is_some(),
+                                        theme,
+                                        move |this, w, cx| {
+                                            if let Some((p, i)) = this.selected_doc_image {
+                                                this.handle_doc_canvas_action(
+                                                    crate::doc_canvas::DocCanvasAction::ResizeImageScale(p, i, 1.15),
+                                                    w,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.status_hint = "请先点击选中文档中的图片".to_string();
+                                                cx.notify();
+                                            }
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-img-shrink",
+                                        LucideIcon::Minus,
+                                        "缩小图",
+                                        sel_img.is_some(),
+                                        theme,
+                                        move |this, w, cx| {
+                                            if let Some((p, i)) = this.selected_doc_image {
+                                                this.handle_doc_canvas_action(
+                                                    crate::doc_canvas::DocCanvasAction::ResizeImageScale(p, i, 0.85),
+                                                    w,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.status_hint = "请先点击选中文档中的图片".to_string();
+                                                cx.notify();
+                                            }
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-img-replace",
+                                        LucideIcon::RefreshCw,
+                                        "替换图",
+                                        sel_img.is_some(),
+                                        theme,
+                                        move |this, w, cx| {
+                                            if let Some((p, i)) = this.selected_doc_image {
+                                                this.replace_doc_image_action(p, i, w, cx);
+                                            } else {
+                                                this.status_hint = "请先点击选中文档中的图片".to_string();
+                                                cx.notify();
+                                            }
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-img-delete",
+                                        LucideIcon::Trash2,
+                                        "删除图",
+                                        sel_img.is_some(),
+                                        theme,
+                                        move |this, w, cx| {
+                                            if let Some((p, i)) = this.selected_doc_image {
+                                                this.delete_doc_image_action(p, i, w, cx);
+                                            } else {
+                                                this.status_hint = "请先点击选中文档中的图片".to_string();
+                                                cx.notify();
+                                            }
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element(),
+                    ))
+                    .child(Self::ribbon_group(
                     "嵌入式表格",
                     theme,
                     div()
@@ -381,7 +484,8 @@ impl PlumeWorkspace {
                         ))
                         .into_any_element(),
                 ))
-                .into_any_element(),
+                .into_any_element()
+            }
 
             RibbonTab::PageLayout => div()
                 .flex()
@@ -1615,6 +1719,14 @@ impl PlumeWorkspace {
                                 "查找替换",
                                 theme,
                                 |this, w, cx| this.open_doc_find_bar(false, w, cx),
+                                cx,
+                            ))
+                            .child(Self::ribbon_tall_btn(
+                                "doc-quick-image",
+                                LucideIcon::Image,
+                                "插图片",
+                                theme,
+                                |this, w, cx| this.insert_doc_image_action(w, cx),
                                 cx,
                             ))
                             .child(Self::ribbon_tall_btn(

@@ -355,6 +355,8 @@ pub struct PlumeWorkspace {
     grid_layout: Rc<RefCell<GridLayoutSnapshot>>,
     /// 当前正在编辑的 Word 嵌入式表格单元格 `(表格序号, 行, 列)`。
     doc_editing_table_cell: Option<(usize, usize, usize)>,
+    /// 当前在 Word 纸面上选中的内嵌图片 `(段落序号, 段内图片序号)`。
+    selected_doc_image: Option<(usize, usize)>,
     /// Word / Excel 右键上下文菜单状态。
     context_menu: Option<ContextMenuState>,
     /// Word 选中文本时弹出的 WPS 浮动迷你工具栏状态。
@@ -978,6 +980,7 @@ impl PlumeWorkspace {
             renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
             doc_editing_table_cell: None,
+            selected_doc_image: None,
             context_menu: None,
             doc_mini_toolbar: None,
             doc_font_dialog: None,

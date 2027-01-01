@@ -107,8 +107,40 @@ impl PlumeWorkspace {
             self.doc_find_open = false;
             self.sheet_comment_open = false;
             self.doc_editing_table_cell = None;
+            if self.selected_doc_image.take().is_some() {
+                self.focus_doc_editor(window, cx);
+            }
             cx.notify();
             return;
+        }
+
+        // Word 图片选中态下按 Delete / Backspace 直接删除图片（Ctrl+Z 可撤销恢复），按 +/- 快捷等比缩放
+        if matches!(self.current_tab(), Some(DocumentTab::Doc(_)))
+            && let Some((p_idx, img_idx)) = self.selected_doc_image
+        {
+            match key_lower.as_str() {
+                "delete" | "backspace" => {
+                    self.delete_doc_image_action(p_idx, img_idx, window, cx);
+                    return;
+                }
+                "+" | "=" => {
+                    self.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageScale(p_idx, img_idx, 1.15),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                "-" => {
+                    self.handle_doc_canvas_action(
+                        crate::doc_canvas::DocCanvasAction::ResizeImageScale(p_idx, img_idx, 0.85),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // 以下按键仅在表格非编辑态下处理

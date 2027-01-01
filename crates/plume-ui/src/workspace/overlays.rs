@@ -361,6 +361,7 @@ impl PlumeWorkspace {
                 let opts = DocCanvasOptions {
                     doc_editor: &self.doc_editor,
                     editing_table_cell: self.doc_editing_table_cell,
+                    selected_image: self.selected_doc_image,
                     table_cell_editor: &self.doc_input,
                     find_query: &find_query,
                     find_matches: &find_matches,

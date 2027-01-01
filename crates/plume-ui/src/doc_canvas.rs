@@ -87,6 +87,22 @@ pub enum DocCanvasAction {
     AddTableCol(usize),
     /// 删除指定表格。
     DeleteTable(usize),
+    /// 左键点击选中段落内的图片 `(段落序号, 段内图片序号)`。
+    SelectImage(usize, usize),
+    /// 右键点击图片弹出图片上下文菜单 `(段落序号, 段内图片序号, 鼠标坐标)`。
+    ImageContextMenu(usize, usize, Point<Pixels>),
+    /// 按比例因子缩放图片 `(段落序号, 段内图片序号, 缩放因子)`。
+    ResizeImageScale(usize, usize, f32),
+    /// 按页面正文栏宽百分比调整图片宽度 `(段落序号, 段内图片序号, 栏宽比例 0.25..=1.0)`。
+    ResizeImageWidthRatio(usize, usize, f32),
+    /// 恢复图片原始像素尺寸 `(段落序号, 段内图片序号)`。
+    ResetImageSize(usize, usize),
+    /// 设置图片水平对齐方式 `(段落序号, 对齐方式)`。
+    AlignImage(usize, TextAlignKind),
+    /// 从本地选择新文件替换图片 `(段落序号, 段内图片序号)`。
+    ReplaceImage(usize, usize),
+    /// 删除指定图片 `(段落序号, 段内图片序号)`。
+    DeleteImage(usize, usize),
     /// 按需向后展开更多懒分页页面。
     LoadMorePages,
 }
@@ -97,6 +113,8 @@ pub struct DocCanvasOptions<'a> {
     pub doc_editor: &'a Entity<PlumeDocEditor>,
     /// 当前处于编辑态的嵌入式表格单元格 `(表格序号, 行, 列)`。
     pub editing_table_cell: Option<(usize, usize, usize)>,
+    /// 当前在纸面上高亮选中的图片 `(段落序号, 段内图片序号)`。
+    pub selected_image: Option<(usize, usize)>,
     /// 嵌入式表格单元格行内文本编辑器实体。
     pub table_cell_editor: &'a Entity<PlumeTextInput>,
     /// 当前查找关键字（非空时对命中段落高亮标注）。
@@ -543,7 +561,7 @@ fn render_blocks_column(
                     }
                 }
 
-                // 渲染段落内嵌或锚定的图片（等比缩放至当前正文栏宽并复用 GPUI 纹理缓存）
+                // 渲染段落内嵌或锚定的图片（支持单击选中、四角控制点、悬浮编辑工具条与右键菜单）
                 if !para.images.is_empty() {
                     let max_w = (col_avail_w - left_indent_px - right_indent_px).max(80.0);
                     let max_h = (setup.height_px * zoom * 0.72).max(160.0);
@@ -553,13 +571,13 @@ fn render_blocks_column(
                         .flex()
                         .flex_row()
                         .flex_wrap()
-                        .gap(px(6.0 * zoom));
+                        .gap(px(8.0 * zoom));
                     img_row = match para.alignment {
                         TextAlignKind::Center => img_row.justify_center(),
                         TextAlignKind::Right => img_row.justify_end(),
                         _ => img_row.justify_start(),
                     };
-                    for im in &para.images {
+                    for (im_idx, im) in para.images.iter().enumerate() {
                         if let Some(arc_img) = resolve_gpui_image(im) {
                             let raw_w = im.width_px * zoom;
                             let raw_h = im.height_px * zoom;
@@ -568,12 +586,106 @@ fn render_blocks_column(
                                 .min(1.0);
                             let dw = (raw_w * scale).max(16.0);
                             let dh = (raw_h * scale).max(16.0);
-                            img_row = img_row.child(
-                                img(arc_img)
-                                    .w(px(dw))
-                                    .h(px(dh))
-                                    .object_fit(ObjectFit::Contain),
-                            );
+                            let is_sel = opts.selected_image == Some((p_idx, im_idx));
+
+                            let on_sel = on_action.clone();
+                            let on_rclick = on_action.clone();
+                            let mut pic_frame = div()
+                                .id(("doc-inline-img", p_idx * 1024 + im_idx))
+                                .relative()
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if is_sel {
+                                    theme.accent
+                                } else {
+                                    gpui::transparent_black().into()
+                                })
+                                .hover(move |s| {
+                                    if is_sel {
+                                        s
+                                    } else {
+                                        s.border_color(theme.border_subtle)
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    w.prevent_default();
+                                    on_sel(DocCanvasAction::SelectImage(p_idx, im_idx), w, cx);
+                                })
+                                .on_mouse_up(MouseButton::Left, |_, w, cx| {
+                                    cx.stop_propagation();
+                                    w.prevent_default();
+                                })
+                                .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                                    cx.stop_propagation();
+                                    w.prevent_default();
+                                    on_rclick(
+                                        DocCanvasAction::ImageContextMenu(
+                                            p_idx,
+                                            im_idx,
+                                            ev.position,
+                                        ),
+                                        w,
+                                        cx,
+                                    );
+                                })
+                                .child(
+                                    img(arc_img)
+                                        .w(px(dw))
+                                        .h(px(dh))
+                                        .object_fit(ObjectFit::Contain),
+                                );
+
+                            if is_sel {
+                                let handle = |top: bool, left: bool| {
+                                    let mut h = div()
+                                        .absolute()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .bg(rgb(0xFFFFFF))
+                                        .border_1()
+                                        .border_color(theme.accent);
+                                    h = if top {
+                                        h.top(px(-4.0))
+                                    } else {
+                                        h.bottom(px(-4.0))
+                                    };
+                                    if left {
+                                        h.left(px(-4.0))
+                                    } else {
+                                        h.right(px(-4.0))
+                                    }
+                                };
+                                pic_frame = pic_frame
+                                    .child(handle(true, true))
+                                    .child(handle(true, false))
+                                    .child(handle(false, true))
+                                    .child(handle(false, false));
+
+                                let toolbar = render_selected_image_toolbar(
+                                    p_idx,
+                                    im_idx,
+                                    im.width_px,
+                                    im.height_px,
+                                    para.alignment,
+                                    theme,
+                                    on_action.clone(),
+                                );
+                                let mut wrap_col = div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(toolbar)
+                                    .child(pic_frame);
+                                wrap_col = match para.alignment {
+                                    TextAlignKind::Center => wrap_col.items_center(),
+                                    TextAlignKind::Right => wrap_col.items_end(),
+                                    _ => wrap_col.items_start(),
+                                };
+                                img_row = img_row.child(wrap_col);
+                            } else {
+                                img_row = img_row.child(pic_frame);
+                            }
                         }
                     }
                     block_wrap = block_wrap.child(img_row);
@@ -616,6 +728,209 @@ fn render_blocks_column(
     }
 
     col
+}
+
+/// 渲染选中图片上方的紧凑悬浮编辑工具条（等比缩放、栏宽百分比、原尺寸、对齐、替换与删除）。
+fn render_selected_image_toolbar(
+    p_idx: usize,
+    im_idx: usize,
+    width_px: f32,
+    height_px: f32,
+    align: TextAlignKind,
+    theme: OfficeTheme,
+    on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let key_base = p_idx * 1024 + im_idx;
+    let danger_fg = if theme.appearance.is_dark() {
+        rgb(0xF87171)
+    } else {
+        rgb(0xC62828)
+    };
+    let danger_hover = if theme.appearance.is_dark() {
+        rgba(0xEF444428)
+    } else {
+        rgb(0xFDECEA)
+    };
+
+    let text_btn = |tag: &'static str, label: &'static str, active: bool, action: DocCanvasAction| {
+        let cb = on_action.clone();
+        div()
+            .id((tag, key_base))
+            .h(px(21.0))
+            .px(px(6.0))
+            .rounded(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .text_color(if active { theme.accent } else { theme.text_primary })
+            .when(active, |d| d.bg(theme.accent_tint))
+            .hover(move |s| s.bg(theme.hover_bg))
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+                cb(action.clone(), w, cx);
+            })
+            .child(label)
+    };
+
+    let icon_btn = |tag: &'static str,
+                    icon: LucideIcon,
+                    label: &'static str,
+                    active: bool,
+                    danger: bool,
+                    action: DocCanvasAction| {
+        let cb = on_action.clone();
+        let fg = if danger {
+            danger_fg
+        } else if active {
+            theme.accent
+        } else {
+            theme.text_secondary
+        };
+        div()
+            .id((tag, key_base))
+            .h(px(21.0))
+            .px(px(5.0))
+            .rounded(px(3.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .text_color(fg)
+            .when(active, |d| d.bg(theme.accent_tint))
+            .hover(move |s| s.bg(if danger { danger_hover } else { theme.hover_bg }))
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+                cb(action.clone(), w, cx);
+            })
+            .child(lucide_icon(icon, 11.5, fg))
+            .when(!label.is_empty(), |d| d.child(label))
+    };
+
+    let sep = || div().w(px(1.0)).h(px(13.0)).mx(px(2.0)).bg(theme.border_subtle);
+
+    div()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(theme.surface_white)
+        .border_1()
+        .border_color(theme.accent)
+        .shadow_sm()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+            cx.stop_propagation();
+            w.prevent_default();
+        })
+        .on_mouse_up(MouseButton::Left, |_, w, cx| {
+            cx.stop_propagation();
+            w.prevent_default();
+        })
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.text_muted)
+                .pr(px(4.0))
+                .child(format!("{:.0}×{:.0}px", width_px, height_px)),
+        )
+        .child(icon_btn(
+            "img-tb-dec",
+            LucideIcon::Minus,
+            "",
+            false,
+            false,
+            DocCanvasAction::ResizeImageScale(p_idx, im_idx, 0.85),
+        ))
+        .child(icon_btn(
+            "img-tb-inc",
+            LucideIcon::Plus,
+            "",
+            false,
+            false,
+            DocCanvasAction::ResizeImageScale(p_idx, im_idx, 1.15),
+        ))
+        .child(text_btn(
+            "img-tb-25",
+            "25%",
+            false,
+            DocCanvasAction::ResizeImageWidthRatio(p_idx, im_idx, 0.25),
+        ))
+        .child(text_btn(
+            "img-tb-50",
+            "50%",
+            false,
+            DocCanvasAction::ResizeImageWidthRatio(p_idx, im_idx, 0.50),
+        ))
+        .child(text_btn(
+            "img-tb-75",
+            "75%",
+            false,
+            DocCanvasAction::ResizeImageWidthRatio(p_idx, im_idx, 0.75),
+        ))
+        .child(text_btn(
+            "img-tb-100",
+            "100%",
+            false,
+            DocCanvasAction::ResizeImageWidthRatio(p_idx, im_idx, 1.0),
+        ))
+        .child(text_btn(
+            "img-tb-orig",
+            "原尺寸",
+            false,
+            DocCanvasAction::ResetImageSize(p_idx, im_idx),
+        ))
+        .child(sep())
+        .child(icon_btn(
+            "img-tb-al",
+            LucideIcon::AlignLeft,
+            "",
+            align == TextAlignKind::Left,
+            false,
+            DocCanvasAction::AlignImage(p_idx, TextAlignKind::Left),
+        ))
+        .child(icon_btn(
+            "img-tb-ac",
+            LucideIcon::AlignCenter,
+            "",
+            align == TextAlignKind::Center,
+            false,
+            DocCanvasAction::AlignImage(p_idx, TextAlignKind::Center),
+        ))
+        .child(icon_btn(
+            "img-tb-ar",
+            LucideIcon::AlignRight,
+            "",
+            align == TextAlignKind::Right,
+            false,
+            DocCanvasAction::AlignImage(p_idx, TextAlignKind::Right),
+        ))
+        .child(sep())
+        .child(icon_btn(
+            "img-tb-rep",
+            LucideIcon::Image,
+            "替换",
+            false,
+            false,
+            DocCanvasAction::ReplaceImage(p_idx, im_idx),
+        ))
+        .child(icon_btn(
+            "img-tb-del",
+            LucideIcon::Trash2,
+            "删除",
+            false,
+            true,
+            DocCanvasAction::DeleteImage(p_idx, im_idx),
+        ))
+        .into_any_element()
 }
 
 /// 将 macOS / 跨平台稀有字体名映射到 Windows 视觉风格最接近的系统字体，并标记是否应启用手写斜体风格。

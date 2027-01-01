@@ -56,6 +56,60 @@ pub fn open_office_file_dialog() -> Option<PathBuf> {
     }
 }
 
+/// 弹出 Win32 原生图片文件选择对话框，用于 Word 插入图片与替换图片（支持 PNG / JPEG / GIF / WebP / BMP）。
+#[cfg(windows)]
+pub fn open_image_file_dialog() -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::core::w;
+
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr_init.is_ok();
+
+        let result = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dialog.SetTitle(w!("选择要插入的图片"));
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: w!("图片文件 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp)"),
+                    pszSpec: w!("*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp"),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: w!("PNG 图片 (*.png)"),
+                    pszSpec: w!("*.png"),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: w!("JPEG 图片 (*.jpg;*.jpeg)"),
+                    pszSpec: w!("*.jpg;*.jpeg"),
+                },
+            ];
+            let _ = dialog.SetFileTypes(&filters);
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+            }
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = path_pwstr.to_string().ok();
+            CoTaskMemFree(Some(path_pwstr.0 as *const _));
+            path_str.map(PathBuf::from)
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 /// 弹出 Win32 原生另存为对话框，根据当前模式默认筛选 `.xlsx` 或 `.docx`。
 #[cfg(windows)]
 pub fn save_office_file_dialog(default_name: &str, is_sheet: bool) -> Option<PathBuf> {
@@ -121,6 +175,11 @@ pub fn save_office_file_dialog(default_name: &str, is_sheet: bool) -> Option<Pat
 
 #[cfg(not(windows))]
 pub fn open_office_file_dialog() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn open_image_file_dialog() -> Option<PathBuf> {
     None
 }
 

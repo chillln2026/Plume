@@ -33,7 +33,7 @@ impl PlumeWorkspace {
             let active = self.ribbon_tab == tab && !self.ribbon_collapsed;
             let btn = div()
                 .id(("ribbon-nav", tab as usize))
-                .h(px(26.0))
+                .h(px(28.0))
                 .px(px(10.0))
                 .rounded_t(px(4.0))
                 .flex()
@@ -88,6 +88,7 @@ impl PlumeWorkspace {
                         div()
                             .id("brand-file-menu-btn")
                             .h_full()
+                            .when(mode != OfficeMode::Home, |d| d.pt(px(4.0)))
                             .px(px(12.0))
                             .flex()
                             .items_center()

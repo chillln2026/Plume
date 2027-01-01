@@ -252,6 +252,173 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
+    /// 在 Word 当前光标位置直接插入文本片段（支持符号、日期与模板文本，自动入撤销栈并更新光标）。
+    pub(super) fn insert_text_into_doc(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.doc_editor.read(cx).selection();
+        let next_cursor = match self.current_tab_mut() {
+            Some(DocumentTab::Doc(doc)) => doc.replace_doc_range(sel, text).ok(),
+            _ => None,
+        };
+        if let Some(cursor) = next_cursor {
+            self.sync_doc_editor_from_active_doc(
+                Some(DocRange::collapsed(cursor)),
+                Some(window),
+                cx,
+            );
+            self.focus_doc_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 在 Word 文档中按方向跳转到上一个或下一个标题段落（`delta < 0` 上一标题，`delta > 0` 下一标题）。
+    pub(super) fn jump_doc_heading(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match self.current_tab() {
+            Some(DocumentTab::Doc(doc)) => {
+                let headings: Vec<usize> = doc
+                    .paragraphs_view()
+                    .into_iter()
+                    .filter(|p| {
+                        matches!(
+                            p.style,
+                            plume_doc::ParagraphStyleKind::Heading1
+                                | plume_doc::ParagraphStyleKind::Heading2
+                                | plume_doc::ParagraphStyleKind::Heading3
+                        )
+                    })
+                    .map(|p| p.index)
+                    .collect();
+                if headings.is_empty() {
+                    None
+                } else {
+                    let cur = doc.active_paragraph;
+                    if delta < 0 {
+                        headings
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&idx| idx < cur)
+                            .or_else(|| headings.last().copied())
+                    } else {
+                        headings
+                            .iter()
+                            .copied()
+                            .find(|&idx| idx > cur)
+                            .or_else(|| headings.first().copied())
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(p_idx) = target {
+            self.begin_doc_paragraph_edit(p_idx, window, cx);
+            self.status_hint = format!("已定位至第 {} 段标题", p_idx + 1);
+        } else {
+            self.status_hint = "当前文档暂无标题 1/2/3 段落".to_string();
+        }
+        cx.notify();
+    }
+
+    /// 扫描文档全部标题层级并在当前光标后一键插入结构化目录摘要（支持 Ctrl+Z 撤销）。
+    pub(super) fn insert_doc_toc_summary(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let toc_text = match self.current_tab() {
+            Some(DocumentTab::Doc(doc)) => {
+                let mut lines = vec!["目录".to_string()];
+                for p in doc.paragraphs_view() {
+                    let indent = match p.style {
+                        plume_doc::ParagraphStyleKind::Heading1 => "",
+                        plume_doc::ParagraphStyleKind::Heading2 => "    ",
+                        plume_doc::ParagraphStyleKind::Heading3 => "        ",
+                        plume_doc::ParagraphStyleKind::Normal => continue,
+                    };
+                    let title = p.text.trim();
+                    if !title.is_empty() {
+                        lines.push(format!("{indent}· {title}"));
+                    }
+                }
+                if lines.len() <= 1 {
+                    None
+                } else {
+                    Some(lines.join("\n"))
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(toc) = toc_text {
+            self.insert_text_into_doc(&toc, window, cx);
+            self.status_hint = "已在当前位置生成文档目录摘要（Ctrl+Z 可撤销）".to_string();
+        } else {
+            self.status_hint = "文档暂无标题 1/2/3，请先为章节应用标题样式".to_string();
+            cx.notify();
+        }
+    }
+
+    /// 对 Word 当前选区或活动段落执行中文简繁互转（支持 Ctrl+Z 撤销）。
+    pub(super) fn convert_doc_trad_simp(
+        &mut self,
+        to_traditional: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.doc_editor.read(cx).selection();
+        let target_range = if sel.anchor != sel.head {
+            sel
+        } else if let Some(DocumentTab::Doc(doc)) = self.current_tab() {
+            let p = doc.active_paragraph;
+            let len = doc.state.paragraph_text(p).len();
+            DocRange::new(DocCursor::new(p, 0), DocCursor::new(p, len))
+        } else {
+            return;
+        };
+
+        let converted_opt = match self.current_tab() {
+            Some(DocumentTab::Doc(doc)) => {
+                let raw = doc.extract_range_text(target_range).replace("\r\n", "\n");
+                let conv = plume_core::convert_zh_script(&raw, to_traditional);
+                if conv != raw { Some(conv) } else { None }
+            }
+            _ => None,
+        };
+
+        if let Some(conv) = converted_opt {
+            let next_cur = match self.current_tab_mut() {
+                Some(DocumentTab::Doc(doc)) => doc.replace_doc_range(target_range, &conv).ok(),
+                _ => None,
+            };
+            if let Some(cursor) = next_cur {
+                self.sync_doc_editor_from_active_doc(
+                    Some(DocRange::collapsed(cursor)),
+                    Some(window),
+                    cx,
+                );
+                self.focus_doc_editor(window, cx);
+            }
+            self.status_hint = if to_traditional {
+                "已将当前段落/选区转换为繁体中文（Ctrl+Z 可撤销）".to_string()
+            } else {
+                "已将当前段落/选区转换为简体中文（Ctrl+Z 可撤销）".to_string()
+            };
+        } else {
+            self.status_hint = "当前内容无需简繁转换".to_string();
+        }
+        cx.notify();
+    }
+
     /// 将 Word 整篇直接编辑器光标定位到指定段落开头并聚焦（供任务窗格大纲与插入段落快捷调用）。
     pub(super) fn begin_doc_paragraph_edit(
         &mut self,

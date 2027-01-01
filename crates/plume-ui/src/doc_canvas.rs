@@ -141,11 +141,15 @@ pub fn render_horizontal_ruler(
         .bg(theme.header_bg)
         .border_b_1()
         .border_color(theme.border_subtle)
+        .px(px(24.0))
+        .overflow_hidden()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
         .child(
             div()
+                .mx_auto()
+                .flex_shrink_0()
                 .w(px(paper_w))
                 .h(px(18.0))
                 .bg(theme.subtle_panel_bg)
@@ -216,6 +220,8 @@ pub fn render_doc_canvas(
         .map(|m| m.para_index);
 
     let mut pages_stack = div()
+        .mx_auto()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .items_center()
@@ -277,12 +283,11 @@ pub fn render_doc_canvas(
         .id("doc-workspace-scroll")
         .flex_1()
         .min_w_0()
-        .size_full()
+        .h_full()
         .bg(theme.doc_desk_bg)
         .overflow_scroll()
         .flex()
         .flex_col()
-        .items_center()
         .py(px(24.0))
         .px(px(24.0))
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
@@ -375,11 +380,23 @@ fn render_single_a4_page(
                     block_wrap = block_wrap.child(
                         div()
                             .w_full()
-                            .mb(px(4.0))
-                            .text_center()
-                            .text_size(px(9.5))
-                            .text_color(theme.text_muted)
-                            .child("┈┈┈┈┈┈┈┈ 分页符 ┈┈┈┈┈┈┈┈"),
+                            .mb(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(1.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.subtle_panel_bg)
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_muted)
+                                    .child("分页符"),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle)),
                     );
                 }
 
@@ -719,6 +736,9 @@ fn render_embedded_table(
 
             let cell_el = if is_cell_editing {
                 cell_box
+                    .bg(theme.accent_tint)
+                    .border_1()
+                    .border_color(theme.accent)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         cx.stop_propagation();
                         window.prevent_default();

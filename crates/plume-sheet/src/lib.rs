@@ -654,6 +654,94 @@ mod tests {
     }
 
     #[test]
+    fn batch4_xls_biff8_styles_col_widths_borders_fills_and_active_tab() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap();
+        let xls_dir = root.join("test/xls");
+        if !xls_dir.is_dir() {
+            return;
+        }
+
+        // 1. 03_medium_readformulas.xls：BIFF8 背景填充色、边框与列宽还原
+        let p_rf = xls_dir.join("03_medium_readformulas.xls");
+        if p_rf.is_file() {
+            let doc = SheetDocument::open(&p_rf).expect("open 03_medium_readformulas.xls");
+            let mut styled_fills = 0usize;
+            let mut styled_borders = 0usize;
+            for r in 0..30 {
+                for c in 0..12 {
+                    let rd = doc.cell_render_data(r, c);
+                    if rd.fill_color.is_some() {
+                        styled_fills += 1;
+                    }
+                    if !rd.borders.is_empty() {
+                        styled_borders += 1;
+                    }
+                }
+            }
+            assert!(
+                styled_fills > 0 || styled_borders > 0,
+                "03_medium_readformulas.xls 应还原 BIFF8 填充色或边框 (fills={styled_fills}, borders={styled_borders})"
+            );
+        }
+
+        // 2. 02_small_shared_formulas.xls：WINDOW1 activeTab -> Data 工作表
+        let p_sf = xls_dir.join("02_small_shared_formulas.xls");
+        if p_sf.is_file() {
+            let doc = SheetDocument::open(&p_sf).expect("open 02_small_shared_formulas.xls");
+            let active_name = &doc.sheets_meta()[doc.active_sheet].name;
+            assert_eq!(active_name, "Data", "02_small_shared_formulas 应默认激活 Data 表");
+        }
+
+        // 3. 05_large_expense_template_2.6MB.xls：多工作表样式、activeTab 与非默认列宽行高及内嵌收据图
+        let p_exp = xls_dir.join("05_large_expense_template_2.6MB.xls");
+        if p_exp.is_file() {
+            let doc = SheetDocument::open(&p_exp).expect("open 05_large_expense_template_2.6MB.xls");
+            let has_custom_col = (0..doc.sheets_meta().len()).any(|s| {
+                (0..12).any(|c| (doc.state.col_width_px(s, c) - DEFAULT_COL_WIDTH_PX).abs() > 2.0)
+            });
+            assert!(has_custom_col, "05_large_expense_template 应还原自定义 BIFF8 列宽");
+            let mut styled = 0usize;
+            for r in 0..30 {
+                for c in 0..12 {
+                    let rd = doc.state.get_cell_render_data(0, r, c);
+                    if rd.fill_color.is_some() || rd.bold || !rd.borders.is_empty() {
+                        styled += 1;
+                    }
+                }
+            }
+            assert!(styled >= 10, "费用报销模板 Sheet0 应还原丰富 BIFF8 样式，实际 styled={styled}");
+            let total_xls_pics: usize = (0..doc.sheets_meta().len())
+                .map(|s| doc.state.sheet_drawings(s).len())
+                .sum();
+            assert!(
+                total_xls_pics >= 2,
+                "费用报销模板应提取 BIFF8 Escher 内嵌收据图片，实际 total={total_xls_pics}"
+            );
+        }
+
+        // 4. 08_cn_easyexcel_dataformat.xls：中文自定义列宽与日期数字格式（零 #VALUE!）
+        let p_df = xls_dir.join("08_cn_easyexcel_dataformat.xls");
+        if p_df.is_file() {
+            let doc = SheetDocument::open(&p_df).expect("open 08_cn_easyexcel_dataformat.xls");
+            let w0 = doc.state.col_width_px(0, 0);
+            let w1 = doc.state.col_width_px(0, 1);
+            assert!(
+                w0 > 95.0 || w1 > 95.0,
+                "08_cn_easyexcel_dataformat.xls 应还原较宽中文日期列宽 (w0={w0}, w1={w1})"
+            );
+            for r in [4u32, 5, 6, 13, 25, 26] {
+                let a = doc.cell_render_data(r, 0).text;
+                let e = doc.cell_render_data(r, 4).text;
+                assert_ne!(a, "#VALUE!", "A{} 不应因 [DBNum1]/[$-804] 格式指令报 #VALUE!", r + 1);
+                assert_ne!(e, "#VALUE!", "E{} 不应因末尾悬空下划线格式报 #VALUE!", r + 1);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "手工基准测试：需本地 test/xlsx/21_stress_easyexcel_large07_77MB.xlsx"]
     fn bench_large_77mb_xlsx_interactive_latency() {
         let path = std::path::Path::new(

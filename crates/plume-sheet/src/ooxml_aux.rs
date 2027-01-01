@@ -122,6 +122,45 @@ pub fn load_workbook_aux_from_path(path: &Path, model: &Model<'_>) -> WorkbookAu
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if ext == "xls" {
+        let sheet_count = model.workbook.worksheets.len().max(1);
+        let mut sheet_drawings = vec![Vec::new(); sheet_count];
+        let mut active = 0usize;
+        if let Some((tab, per_sheet)) = plume_io::biff8_active_tab_and_drawings_from_path(path) {
+            active = tab.min(sheet_count - 1);
+            for (s_idx, list) in per_sheet.into_iter().enumerate() {
+                if s_idx >= sheet_count {
+                    break;
+                }
+                for (i, d) in list.into_iter().enumerate() {
+                    if let Some((bytes, format)) = decode_sheet_image_bytes(d.bytes, "biff8.img") {
+                        let id = fnv1a_64(&bytes, 0xB1FF + ((s_idx as u64) << 16) + i as u64);
+                        sheet_drawings[s_idx].push(SheetDrawingItem {
+                            id,
+                            from_col: d.from_col,
+                            from_row: d.from_row,
+                            from_col_off_px: 0.0,
+                            from_row_off_px: 0.0,
+                            to_col: Some(d.to_col),
+                            to_row: Some(d.to_row),
+                            to_col_off_px: 0.0,
+                            to_row_off_px: 0.0,
+                            fallback_width_px: 320.0,
+                            fallback_height_px: 240.0,
+                            is_chart: false,
+                            bytes: Arc::new(bytes),
+                            format,
+                        });
+                    }
+                }
+            }
+        }
+        return WorkbookAuxAssets {
+            initial_active_sheet: active,
+            sheet_drawings,
+            sheet_tables: vec![Vec::new(); sheet_count],
+        };
+    }
     let Ok(file) = File::open(path) else {
         return WorkbookAuxAssets::default();
     };

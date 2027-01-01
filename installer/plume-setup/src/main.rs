@@ -47,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::gfx::{
-    BackBuffer, GdiplusGuard, LogoBitmap, VectorCanvas, argb, draw_text, make_ui_font, rgb_argb,
-    rgb_cref,
+    BackBuffer, GdiplusGuard, LogoBitmap, VectorCanvas, argb, draw_text, make_ui_font,
+    measure_text_width, rgb_argb, rgb_cref,
 };
 use crate::install_ops::{
     APP_NAME, APP_VERSION, InstallOptions, default_install_dir, detect_installed_dir,
@@ -489,40 +489,40 @@ fn run_gui_wizard(uninstall_mode: bool) {
     }
 }
 
-/// 同步内嵌路径输入框的可见性、DPI 位置与字体。
+/// 同步内嵌路径输入框的可见性、DPI 位置与字体（严格先释放 `WIZARD_STATE` 借用再发送 Win32 控件消息，杜绝 `EN_KILLFOCUS` 重入 panic）。
 unsafe fn sync_edit_box_layout(hwnd: HWND) {
-    WIZARD_STATE.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(st) = borrow.as_ref() else {
-            return;
-        };
-        let scale = st.scale();
-        let visible = st.phase == WizardPhase::Ready;
-        unsafe {
-            let _ = ShowWindow(st.edit_dir, if visible { SW_SHOW } else { SW_HIDE });
-            if visible {
-                let pad_x = (11.0 * scale).round() as i32;
-                let edit_h = (18.0 * scale).round() as i32;
-                let box_r = RECT_INPUT_BOX.to_rect(scale);
-                let top_y = box_r.top + ((box_r.bottom - box_r.top - edit_h) / 2).max(2);
-                let _ = MoveWindow(
-                    st.edit_dir,
-                    box_r.left + pad_x,
-                    top_y,
-                    (box_r.right - box_r.left - pad_x * 2).max(60),
-                    edit_h,
-                    true,
-                );
-                let _ = SendMessageW(
-                    st.edit_dir,
-                    WM_SETFONT,
-                    Some(WPARAM(st.fonts.edit.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-            }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+    let layout_info = WIZARD_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|st| (st.edit_dir, st.fonts.edit, st.scale(), st.phase == WizardPhase::Ready))
     });
+    let Some((edit_dir, edit_font, scale, visible)) = layout_info else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(edit_dir, if visible { SW_SHOW } else { SW_HIDE });
+        if visible {
+            let pad_x = (11.0 * scale).round() as i32;
+            let edit_h = (18.0 * scale).round() as i32;
+            let box_r = RECT_INPUT_BOX.to_rect(scale);
+            let top_y = box_r.top + ((box_r.bottom - box_r.top - edit_h) / 2).max(2);
+            let _ = MoveWindow(
+                edit_dir,
+                box_r.left + pad_x,
+                top_y,
+                (box_r.right - box_r.left - pad_x * 2).max(60),
+                edit_h,
+                true,
+            );
+            let _ = SendMessageW(
+                edit_dir,
+                WM_SETFONT,
+                Some(WPARAM(edit_font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 /// 读取 Win32 控件当前文本。
@@ -671,23 +671,29 @@ fn trigger_zone_action(hwnd: HWND, zone: HitZone) {
             let _ = DestroyWindow(hwnd);
         },
         HitZone::Browse => {
-            let cur_dir = WIZARD_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| PathBuf::from(unsafe { get_window_string(st.edit_dir) }))
-                    .unwrap_or_else(default_install_dir)
-            });
-            if let Some(chosen) = pick_install_folder_dialog(&cur_dir) {
+            let edit_hwnd = WIZARD_STATE.with(|cell| cell.borrow().as_ref().map(|st| st.edit_dir));
+            let cur_dir = edit_hwnd
+                .map(|h| unsafe { get_window_string(h) })
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| PathBuf::from(s.trim()))
+                .unwrap_or_else(default_install_dir);
+
+            if let Some(chosen) = pick_install_folder_dialog(hwnd, &cur_dir) {
                 let w_dir = to_wide(&chosen.display().to_string());
-                WIZARD_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                let target_edit = WIZARD_STATE.with(|cell| {
+                    cell.borrow_mut().as_mut().map(|st| {
                         st.install_dir = chosen;
                         st.refresh_disk_space();
-                        unsafe {
-                            let _ = SetWindowTextW(st.edit_dir, PCWSTR(w_dir.as_ptr()));
-                        }
-                    }
+                        st.edit_dir
+                    })
                 });
+                // 必须在释放 `WIZARD_STATE.borrow_mut()` 之后再调用 `SetWindowTextW`，
+                // 因为 `SetWindowTextW` 会同步向父窗口发送 `WM_COMMAND(EN_CHANGE)`，否则触发 `RefCell` 重入 panic 闪退。
+                if let Some(edit) = target_edit {
+                    unsafe {
+                        let _ = SetWindowTextW(edit, PCWSTR(w_dir.as_ptr()));
+                    }
+                }
                 unsafe { request_repaint(hwnd) };
             }
         }
@@ -1011,15 +1017,19 @@ unsafe extern "system" fn wnd_proc(
                         });
                         request_repaint(hwnd);
                     } else if notify_code == EN_CHANGE {
-                        WIZARD_STATE.with(|c| {
-                            if let Some(st) = c.borrow_mut().as_mut() {
-                                let txt = get_window_string(st.edit_dir);
-                                if !txt.trim().is_empty() {
+                        let edit_hwnd =
+                            WIZARD_STATE.with(|c| c.borrow().as_ref().map(|st| st.edit_dir));
+                        if let Some(edit) = edit_hwnd {
+                            let txt = get_window_string(edit);
+                            WIZARD_STATE.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut()
+                                    && !txt.trim().is_empty()
+                                {
                                     st.install_dir = PathBuf::from(txt.trim());
                                     st.refresh_disk_space();
                                 }
-                            }
-                        });
+                            });
+                        }
                         request_repaint(hwnd);
                     }
                 }
@@ -1285,8 +1295,9 @@ unsafe fn paint_wizard_frame(st: &WizardState, bb: &BackBuffer, phys_w: f32, phy
         );
     }
 
-    // 版本胶囊（v0.1.0）
-    let ver_x = if st.uninstall_mode { 304.0 } else { 256.0 };
+    // 版本胶囊（v0.1.0）：按真实字体宽度动态偏移，彻底杜绝与主标题重叠
+    let title_w_dip = unsafe { measure_text_width(hdc, &hero_title, st.fonts.hero_title) as f32 / s };
+    let ver_x = (112.0 + title_w_dip + 10.0).min(436.0);
     cv.fill_round_rect(
         ver_x * s,
         32.0 * s,
@@ -2115,7 +2126,7 @@ unsafe fn paint_footer_bar(
     cv.fill_rect(0.0, ft, phys_w, 1.0, rgb_argb(0xE2E8F0));
 
     let left_hint = match st.phase {
-        WizardPhase::Ready => "免管理员提权 · 纯本地运行 · 随时可彻底卸载",
+        WizardPhase::Ready => "纯本地运行 · 零广告 · 随时可彻底卸载",
         WizardPhase::Installing => "正在安全写入文件，请勿关闭窗口...",
         WizardPhase::Completed => "欢迎使用 Plume Office 原生办公套件",
         WizardPhase::UninstallConfirm => "确认后将立即执行安全卸载",

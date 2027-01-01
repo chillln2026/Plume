@@ -5,18 +5,20 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellLinkW,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SIGDN_FILESYSPATH, ShellLink,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    ShellLink,
 };
 use windows::core::{Interface, PCWSTR, w};
 use zip::ZipArchive;
@@ -51,25 +53,51 @@ impl Default for InstallOptions {
     }
 }
 
-/// 默认安装目录：`%LOCALAPPDATA%\Programs\Plume Office`（免管理员提权即可安全安装）。
+/// 默认安装目录：`C:\Program Files\Plume Office`（读取系统 `%ProgramFiles%` 环境变量）。
 pub fn default_install_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA")
-        && !local.trim().is_empty()
+    if let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.trim().is_empty()
     {
-        return PathBuf::from(local).join("Programs").join(APP_NAME);
+        return PathBuf::from(pf).join(APP_NAME);
     }
     PathBuf::from(r"C:\Program Files").join(APP_NAME)
 }
 
-/// 获取用户桌面目录。
+/// 获取桌面快捷方式目录（安装至系统级目录时优先公共桌面，不可用时回退当前用户桌面）。
 fn desktop_dir() -> Option<PathBuf> {
+    if let Ok(public) = std::env::var("PUBLIC")
+        && !public.trim().is_empty()
+    {
+        let pub_desk = PathBuf::from(public).join("Desktop");
+        if pub_desk.exists() {
+            return Some(pub_desk);
+        }
+    }
+    user_desktop_dir()
+}
+
+/// 获取当前用户桌面目录（用于回退与彻底清理旧版快捷方式）。
+fn user_desktop_dir() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
         .ok()
         .map(|u| PathBuf::from(u).join("Desktop"))
 }
 
-/// 获取当前用户开始菜单「程序」目录。
+/// 获取公共开始菜单「程序」目录（所有用户可见，不可用时回退当前用户开始菜单）。
 fn start_menu_programs_dir() -> Option<PathBuf> {
+    if let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let common = PathBuf::from(pd)
+            .join(r"Microsoft\Windows\Start Menu\Programs")
+            .join(APP_NAME);
+        return Some(common);
+    }
+    user_start_menu_programs_dir()
+}
+
+/// 获取当前用户开始菜单「程序」目录（用于回退与彻底清理旧版菜单项）。
+fn user_start_menu_programs_dir() -> Option<PathBuf> {
     std::env::var("APPDATA")
         .ok()
         .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs").join(APP_NAME))
@@ -144,9 +172,10 @@ pub fn format_size_human(bytes: u64) -> String {
     }
 }
 
-/// 检测当前系统已注册的 Plume Office 安装目录（供图形卸载向导预先展示）。
+/// 检测当前系统已注册的 Plume Office 安装目录（优先查 HKLM，兼容旧版 HKCU）。
 pub fn detect_installed_dir() -> PathBuf {
-    query_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "InstallLocation")
+    query_registry_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "InstallLocation")
+        .or_else(|| query_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "InstallLocation"))
         .map(PathBuf::from)
         .or_else(|| {
             std::env::current_exe()
@@ -156,8 +185,8 @@ pub fn detect_installed_dir() -> PathBuf {
         .unwrap_or_else(default_install_dir)
 }
 
-/// 弹出 Win32 原生文件夹选择对话框，供用户自定义安装目录。
-pub fn pick_install_folder_dialog(initial: &Path) -> Option<PathBuf> {
+/// 弹出 Win32 原生文件夹选择对话框（绑定向导父窗口模态并自动定位至当前路径最近的已存在祖先目录）。
+pub fn pick_install_folder_dialog(owner: HWND, initial: &Path) -> Option<PathBuf> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = hr.is_ok();
@@ -168,8 +197,23 @@ pub fn pick_install_folder_dialog(initial: &Path) -> Option<PathBuf> {
             if let Ok(opts) = dialog.GetOptions() {
                 let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
             }
-            let _ = initial;
-            dialog.Show(None).ok()?;
+            // 自动向上回溯找到当前已存在的目录作为对话框初始目录（如 C:\Program Files）
+            let mut probe = initial.to_path_buf();
+            while !probe.exists() {
+                if !probe.pop() {
+                    break;
+                }
+            }
+            if probe.exists() {
+                let w_init = to_wide(&probe.display().to_string());
+                if let Ok(folder_item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w_init.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&folder_item);
+                }
+            }
+            let owner_opt = (!owner.0.is_null()).then_some(owner);
+            dialog.Show(owner_opt).ok()?;
             let item = dialog.GetResult().ok()?;
             let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path_str = path_pwstr.to_string().ok();
@@ -306,29 +350,30 @@ pub fn perform_install(
     Ok(main_exe)
 }
 
-/// 执行完整卸载流程（清理快捷方式、注销文件关联与卸载条目并删除安装目录）。
+/// 执行完整卸载流程（同时清理公共/当前用户快捷方式、HKLM/HKCU 注册项与安装目录）。
 pub fn perform_uninstall() -> Result<PathBuf, String> {
-    let install_dir = query_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "InstallLocation")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-        })
-        .unwrap_or_else(default_install_dir);
+    let install_dir = detect_installed_dir();
 
-    // 1. 删除桌面快捷方式与开始菜单目录
+    // 1. 删除桌面快捷方式与开始菜单目录（兼容系统级与用户级安装）
     if let Some(desk) = desktop_dir() {
         let _ = fs::remove_file(desk.join("Plume Office.lnk"));
+    }
+    if let Some(u_desk) = user_desktop_dir() {
+        let _ = fs::remove_file(u_desk.join("Plume Office.lnk"));
     }
     if let Some(sm_dir) = start_menu_programs_dir() {
         let _ = fs::remove_dir_all(sm_dir);
     }
+    if let Some(u_sm_dir) = user_start_menu_programs_dir() {
+        let _ = fs::remove_dir_all(u_sm_dir);
+    }
 
-    // 2. 删除注册表卸载项与文件关联
-    delete_registry_tree(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY);
-    delete_registry_tree(HKEY_CURRENT_USER, r"Software\Classes\PlumeOffice.Sheet");
-    delete_registry_tree(HKEY_CURRENT_USER, r"Software\Classes\PlumeOffice.Doc");
+    // 2. 删除注册表卸载项与文件关联（同时清理 HKLM 与旧版 HKCU）
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        delete_registry_tree(root, UNINSTALL_REG_SUBKEY);
+        delete_registry_tree(root, r"Software\Classes\PlumeOffice.Sheet");
+        delete_registry_tree(root, r"Software\Classes\PlumeOffice.Doc");
+    }
     notify_shell_assoc_changed();
 
     // 3. 删除主程序及附属文件，若自身位于安装目录内则通过延迟命令完成自清理
@@ -409,38 +454,49 @@ fn create_windows_shortcut(
     }
 }
 
-/// 在 `HKEY_CURRENT_USER\Software\Classes` 注册 `.xlsx` / `.docx` 关联与右键打开命令。
+/// 注册 `.xlsx` / `.docx` 文件关联与右键打开命令（管理员下优先写入 `HKEY_LOCAL_MACHINE`，自动兜底 `HKEY_CURRENT_USER`）。
 fn register_file_associations(main_exe: &Path, icon_path: &Path) -> Result<(), String> {
+    if register_file_associations_in(HKEY_LOCAL_MACHINE, main_exe, icon_path).is_ok() {
+        return Ok(());
+    }
+    register_file_associations_in(HKEY_CURRENT_USER, main_exe, icon_path)
+}
+
+fn register_file_associations_in(
+    root: HKEY,
+    main_exe: &Path,
+    icon_path: &Path,
+) -> Result<(), String> {
     let cmd = format!("\"{}\" \"%1\"", main_exe.display());
     let icon = format!("\"{}\",0", icon_path.display());
 
     // 表格 ProgID
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Sheet",
         "",
         "Plume Office 电子表格",
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Sheet\DefaultIcon",
         "",
         &icon,
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Sheet\shell\open",
         "",
         "使用 Plume Office 打开",
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Sheet\shell\open\command",
         "",
         &cmd,
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\.xlsx\OpenWithProgids",
         "PlumeOffice.Sheet",
         "",
@@ -448,31 +504,31 @@ fn register_file_associations(main_exe: &Path, icon_path: &Path) -> Result<(), S
 
     // 文字文档 ProgID
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Doc",
         "",
         "Plume Office 文字文档",
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Doc\DefaultIcon",
         "",
         &icon,
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Doc\shell\open",
         "",
         "使用 Plume Office 打开",
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\PlumeOffice.Doc\shell\open\command",
         "",
         &cmd,
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         r"Software\Classes\.docx\OpenWithProgids",
         "PlumeOffice.Doc",
         "",
@@ -480,44 +536,71 @@ fn register_file_associations(main_exe: &Path, icon_path: &Path) -> Result<(), S
     Ok(())
 }
 
-/// 写入 Windows 标准「已安装的应用」卸载注册表条目。
+/// 写入 Windows 标准「已安装的应用」卸载注册表条目（优先写入 `HKEY_LOCAL_MACHINE`，无权限时自动回退 `HKEY_CURRENT_USER`）。
 fn register_uninstall_entry(
     install_dir: &Path,
     uninstall_exe: &Path,
     icon_path: &Path,
     estimated_kb: u32,
 ) -> Result<(), String> {
-    let sub = UNINSTALL_REG_SUBKEY;
-    set_registry_sz(HKEY_CURRENT_USER, sub, "DisplayName", APP_NAME)?;
-    set_registry_sz(HKEY_CURRENT_USER, sub, "DisplayVersion", APP_VERSION)?;
-    set_registry_sz(HKEY_CURRENT_USER, sub, "Publisher", APP_NAME)?;
-    set_registry_sz(
+    if register_uninstall_entry_in(
+        HKEY_LOCAL_MACHINE,
+        install_dir,
+        uninstall_exe,
+        icon_path,
+        estimated_kb,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    register_uninstall_entry_in(
         HKEY_CURRENT_USER,
+        install_dir,
+        uninstall_exe,
+        icon_path,
+        estimated_kb,
+    )
+}
+
+fn register_uninstall_entry_in(
+    root: HKEY,
+    install_dir: &Path,
+    uninstall_exe: &Path,
+    icon_path: &Path,
+    estimated_kb: u32,
+) -> Result<(), String> {
+    let sub = UNINSTALL_REG_SUBKEY;
+    set_registry_sz(root, sub, "DisplayName", APP_NAME)?;
+    set_registry_sz(root, sub, "DisplayVersion", APP_VERSION)?;
+    set_registry_sz(root, sub, "Publisher", APP_NAME)?;
+    set_registry_sz(
+        root,
         sub,
         "DisplayIcon",
         &icon_path.display().to_string(),
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         sub,
         "InstallLocation",
         &install_dir.display().to_string(),
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         sub,
         "UninstallString",
         &format!("\"{}\" --uninstall", uninstall_exe.display()),
     )?;
     set_registry_sz(
-        HKEY_CURRENT_USER,
+        root,
         sub,
         "QuietUninstallString",
         &format!("\"{}\" --uninstall /S", uninstall_exe.display()),
     )?;
-    set_registry_dword(HKEY_CURRENT_USER, sub, "EstimatedSize", estimated_kb)?;
-    set_registry_dword(HKEY_CURRENT_USER, sub, "NoModify", 1)?;
-    set_registry_dword(HKEY_CURRENT_USER, sub, "NoRepair", 1)?;
+    set_registry_dword(root, sub, "EstimatedSize", estimated_kb)?;
+    set_registry_dword(root, sub, "NoModify", 1)?;
+    set_registry_dword(root, sub, "NoRepair", 1)?;
     Ok(())
 }
 

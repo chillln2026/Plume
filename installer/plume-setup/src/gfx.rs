@@ -4,10 +4,10 @@ use std::ptr;
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, DRAW_TEXT_FORMAT, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DT_CALCRECT, DT_NOPREFIX,
+    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, DRAW_TEXT_FORMAT, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HBITMAP, HDC, HFONT, HGDIOBJ,
+    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     CombineModeReplace, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure,
@@ -23,8 +23,6 @@ use windows::Win32::Graphics::GdiPlus::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{BOOL, w};
-
-use crate::install_ops::to_wide;
 
 /// 将 `(a, r, g, b)` 编码为 GDI+ 标准 ARGB 32 位颜色值。
 #[inline]
@@ -488,7 +486,24 @@ pub unsafe fn make_ui_font(pixel_height: i32, weight: i32) -> HFONT {
     }
 }
 
-/// 在离屏 `HDC` 上绘制 ClearType 锐利中文文本。
+/// 精确测算单行 ClearType 文本在指定字体下的物理像素宽度（用于动态排布版本胶囊，避免不同 DPI 重叠）。
+pub unsafe fn measure_text_width(hdc: HDC, text: &str, font: HFONT) -> i32 {
+    unsafe {
+        let old_font = SelectObject(hdc, font.into());
+        let mut r = RECT::default();
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut wide,
+            &mut r,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old_font);
+        (r.right - r.left).max(0)
+    }
+}
+
+/// 在离屏 `HDC` 上绘制 ClearType 锐利中文文本（不含末尾 NUL 以确保 `DT_CENTER` 绝对水平居中）。
 pub unsafe fn draw_text(
     hdc: HDC,
     text: &str,
@@ -502,7 +517,7 @@ pub unsafe fn draw_text(
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, rgb_cref(color_hex));
         let mut r = rect;
-        let mut wide = to_wide(text);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
         let _ = DrawTextW(hdc, &mut wide, &mut r, flags);
         let _ = SelectObject(hdc, old_font);
     }

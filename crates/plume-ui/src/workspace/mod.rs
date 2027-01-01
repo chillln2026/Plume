@@ -393,6 +393,10 @@ pub struct PlumeWorkspace {
     sheet_comment_input: Entity<PlumeTextInput>,
     /// 状态栏即时提示消息（如保存成功、已撤销、公式插入等）。
     status_hint: String,
+    /// 大文件后台异步加载提示文案（非空时在画布顶部展示非阻塞加载进度条）。
+    loading_file_label: Option<String>,
+    /// 正在后台异步解析的文件规范化路径集合（防止重复并发打开同一大文件）。
+    loading_paths: rustc_hash::FxHashSet<String>,
     /// 本地 WAL 预写日志器。
     wal: Option<WalJournal>,
     /// 最近记录的 WAL 条数。
@@ -475,9 +479,14 @@ impl PlumeWorkspace {
 
         let mut recent_files = load_recent_files();
         let mut tabs: Vec<DocumentTab> = Vec::new();
+        let mut deferred_large_files: Vec<PathBuf> = Vec::new();
         let mut initial_status = "就绪".to_string();
         for path in initial_files {
+            let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             match DocumentFormat::from_path(&path) {
+                Some(fmt) if fmt.is_spreadsheet() && file_size > 2 * 1024 * 1024 => {
+                    deferred_large_files.push(path);
+                }
                 Some(fmt) if fmt.is_spreadsheet() => {
                     if let Ok(doc) = SheetDocument::open(&path) {
                         record_recent_file(&mut recent_files, &path, true);
@@ -881,6 +890,20 @@ impl PlumeWorkspace {
                 .unwrap_or(true)
         });
 
+        // 若命令行传入超大电子表格（> 2 MB），窗口先以冷启动毫秒级展示，随后立即在后台线程异步加载
+        if !deferred_large_files.is_empty() {
+            let ws_for_deferred = cx.entity().downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = ws_for_deferred.update_in(cx, |this, window, cx| {
+                        for p in deferred_large_files {
+                            this.open_file_from_path(p, window, cx);
+                        }
+                    });
+                })
+                .detach();
+        }
+
         // 若启动首个标签即文字文档，立即同步段落并默认进入直接可键入状态
         if let Some(DocumentTab::Doc(doc)) = tabs.first() {
             let texts: Vec<String> = (0..doc.state.paragraph_count())
@@ -974,6 +997,8 @@ impl PlumeWorkspace {
             sheet_comment_open: false,
             sheet_comment_input,
             status_hint: initial_status,
+            loading_file_label: None,
+            loading_paths: rustc_hash::FxHashSet::default(),
             wal,
             wal_entry_count,
             pending_wal_recovery,
@@ -1293,6 +1318,31 @@ impl Render for PlumeWorkspace {
                                     cx,
                                 )),
                         ),
+                )
+            })
+            // 4c. 可选大文件后台异步加载提示条（不阻塞主窗口消息循环与多标签页交互）
+            .when_some(self.loading_file_label.clone(), |d, label| {
+                let (bg, border, fg) = if theme.appearance.is_dark() {
+                    (rgb(0x19283B), rgb(0x2D5986), rgb(0xBFDBFE))
+                } else {
+                    (rgb(0xEFF6FF), rgb(0x93C5FD), rgb(0x1E40AF))
+                };
+                d.child(
+                    div()
+                        .h(px(28.0))
+                        .w_full()
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .px_3()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(11.5))
+                        .text_color(fg)
+                        .child(lucide_icon(LucideIcon::Sparkles, 13.0, fg))
+                        .child(label),
                 )
             })
             // 5 & 6. 核心画布 + 右侧可折叠任务窗格/垂直图标轨（首页模式下隐藏侧栏保持宽敞纯净）

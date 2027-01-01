@@ -481,9 +481,10 @@ impl SheetPaintPayload {
         }
 
         let mut cell_map = FxHashMap::default();
+        let mut frame_style_cache = FxHashMap::default();
         for &r in &all_rows {
             for &c in &all_cols {
-                let data = doc.cell_render_data(r, c);
+                let data = doc.cell_render_data_cached(r, c, &mut frame_style_cache);
                 if !data.text.is_empty()
                     || data.fill_color.is_some()
                     || data.data_bar.is_some()
@@ -496,7 +497,9 @@ impl SheetPaintPayload {
         for m in &merged_regions {
             cell_map
                 .entry((m.start_row, m.start_col))
-                .or_insert_with(|| doc.cell_render_data(m.start_row, m.start_col));
+                .or_insert_with(|| {
+                    doc.cell_render_data_cached(m.start_row, m.start_col, &mut frame_style_cache)
+                });
         }
 
         Self {

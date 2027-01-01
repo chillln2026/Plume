@@ -1419,7 +1419,61 @@ impl PlumeWorkspace {
             cx.notify();
             return;
         }
+        let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         match DocumentFormat::from_path(&path) {
+            Some(fmt) if fmt.is_spreadsheet() && file_size > 2 * 1024 * 1024 => {
+                if self.loading_paths.contains(&norm_key) {
+                    self.status_hint = format!(
+                        "正在后台加载 {}，请稍候...",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("表格")
+                    );
+                    cx.notify();
+                    return;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("电子表格")
+                    .to_string();
+                let mb = file_size as f64 / (1024.0 * 1024.0);
+                let banner =
+                    format!("正在后台解析大文件 {fname}（{mb:.1} MB），窗口仍可自由交互...");
+                self.loading_paths.insert(norm_key.clone());
+                self.loading_file_label = Some(banner.clone());
+                self.status_hint = banner;
+                cx.notify();
+
+                let ws_weak = cx.entity().downgrade();
+                let path_bg = path.clone();
+                let bg_task = cx
+                    .background_executor()
+                    .spawn(async move { plume_sheet::WorkbookState::open_file(&path_bg) });
+                window
+                    .spawn(cx, async move |cx| {
+                        let res = bg_task.await;
+                        let _ = ws_weak.update_in(cx, |this, window, cx| {
+                            this.loading_paths.remove(&norm_key);
+                            if this.loading_paths.is_empty() {
+                                this.loading_file_label = None;
+                            }
+                            match res {
+                                Ok(state) => {
+                                    let doc = SheetDocument::from_opened_state(state, path.clone());
+                                    record_recent_file(&mut this.recent_files, &path, true);
+                                    this.tabs.push(DocumentTab::Sheet(doc));
+                                    let idx = this.tabs.len() - 1;
+                                    this.status_hint = format!("已打开 {}", path.display());
+                                    this.switch_tab(idx, window, cx);
+                                }
+                                Err(e) => {
+                                    this.status_hint = format!("打开表格失败: {e}");
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+            }
             Some(fmt) if fmt.is_spreadsheet() => match SheetDocument::open(&path) {
                 Ok(doc) => {
                     record_recent_file(&mut self.recent_files, &path, true);

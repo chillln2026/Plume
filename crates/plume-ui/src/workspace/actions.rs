@@ -1243,6 +1243,33 @@ impl PlumeWorkspace {
         self.open_file_from_path(path, window, cx);
     }
 
+    /// 接收单实例 IPC 转发的一批本地文档路径，在既有主窗口中以新标签页打开（已打开则直接切换）并激活窗口。
+    pub fn open_external_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_prompt = None;
+        for path in paths {
+            self.open_file_from_path(path, window, cx);
+        }
+        window.activate_window();
+        cx.notify();
+    }
+
+    /// 规范化本地磁盘路径用于标签页去重比较（兼容大小写、相对路径与 Windows `\\?\` 长路径前缀）。
+    fn canonical_compare_key(path: &std::path::Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|s| format!(r"\\{s}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
+            .unwrap_or_else(|| raw.into_owned());
+        clean.replace('/', r"\").to_lowercase()
+    }
+
     /// 从指定磁盘路径打开本地 Office 文档（若已打开则直接切换，并自动记录至首页「最近打开」列表）。
     pub(super) fn open_file_from_path(
         &mut self,
@@ -1254,10 +1281,10 @@ impl PlumeWorkspace {
         self.ribbon_popup = None;
         self.formula_menu = None;
         self.formula_dialog_open = false;
-        let norm = path.display().to_string();
+        let norm_key = Self::canonical_compare_key(&path);
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
             t.file_path()
-                .is_some_and(|p| p.display().to_string().eq_ignore_ascii_case(&norm))
+                .is_some_and(|p| Self::canonical_compare_key(p) == norm_key)
         }) {
             self.status_hint = format!("已切换至已打开的 {}", self.tabs[existing_idx].title());
             self.switch_tab(existing_idx, window, cx);

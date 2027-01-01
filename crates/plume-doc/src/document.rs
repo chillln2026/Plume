@@ -7,16 +7,17 @@ use plume_core::{ColorRgb, Command, PlumeError, PlumeResult, UndoStack};
 
 use crate::layout::{CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy};
 use crate::model::{
-    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphFormatSnapshot,
-    ParagraphStyleKind, ParagraphView, TextAlignKind, WordState,
+    BodyBlockView, DocCursor, DocFontSettings, DocRange, DocStats, FindMatch, PageMargins,
+    ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TextAlignKind, WordState,
 };
 
-/// 单段文本修改命令。
+/// 单段文本修改命令（同时保存变更前后的 Run 列表，确保撤销/重做不丢失局部字符样式）。
 #[derive(Debug)]
 struct EditParagraphTextCmd {
     index: usize,
-    old_text: String,
-    new_text: String,
+    old_runs: Vec<(String, DocFontSettings)>,
+    new_runs: Vec<(String, DocFontSettings)>,
+    fallback_font: DocFontSettings,
 }
 
 impl Command<WordState> for EditParagraphTextCmd {
@@ -25,12 +26,12 @@ impl Command<WordState> for EditParagraphTextCmd {
     }
 
     fn execute(&mut self, target: &mut WordState) -> Result<()> {
-        target.set_paragraph_text(self.index, &self.new_text)?;
+        target.restore_paragraph_runs(self.index, &self.new_runs, &self.fallback_font);
         Ok(())
     }
 
     fn undo(&mut self, target: &mut WordState) -> Result<()> {
-        target.set_paragraph_text(self.index, &self.old_text)?;
+        target.restore_paragraph_runs(self.index, &self.old_runs, &self.fallback_font);
         Ok(())
     }
 }
@@ -108,15 +109,16 @@ impl Command<WordState> for BatchReplaceTextCmd {
     }
 }
 
-/// 跨段落或含换行符的全文连续范围替换命令（单次原子撤销可完整还原所有拆分/合并段落）。
+/// 跨段落或含换行符的全文连续范围替换命令（保留各段富文本 Run 与段落格式，单次原子撤销完整还原）。
 #[derive(Debug)]
 struct ReplaceDocRangeCmd {
     label: String,
     start_para: usize,
-    old_first_text: String,
-    removed_tail_texts: Vec<String>,
-    new_first_text: String,
-    inserted_tail_texts: Vec<String>,
+    old_first_snap: ParagraphFormatSnapshot,
+    removed_tail_snaps: Vec<ParagraphFormatSnapshot>,
+    new_first_runs: Vec<(String, DocFontSettings)>,
+    first_fallback_font: DocFontSettings,
+    inserted_tail_snaps: Vec<ParagraphFormatSnapshot>,
 }
 
 impl Command<WordState> for ReplaceDocRangeCmd {
@@ -125,23 +127,29 @@ impl Command<WordState> for ReplaceDocRangeCmd {
     }
 
     fn execute(&mut self, target: &mut WordState) -> Result<()> {
-        for _ in 0..self.removed_tail_texts.len() {
+        for _ in 0..self.removed_tail_snaps.len() {
             target.remove_paragraph(self.start_para + 1);
         }
-        target.set_paragraph_text(self.start_para, &self.new_first_text)?;
-        for (i, text) in self.inserted_tail_texts.iter().enumerate() {
-            target.insert_paragraph_after(self.start_para + i, text);
+        target.restore_paragraph_runs(
+            self.start_para,
+            &self.new_first_runs,
+            &self.first_fallback_font,
+        );
+        for (i, snap) in self.inserted_tail_snaps.iter().enumerate() {
+            target.insert_paragraph_after(self.start_para + i, "");
+            target.restore_paragraph_full(self.start_para + i + 1, snap);
         }
         Ok(())
     }
 
     fn undo(&mut self, target: &mut WordState) -> Result<()> {
-        for _ in 0..self.inserted_tail_texts.len() {
+        for _ in 0..self.inserted_tail_snaps.len() {
             target.remove_paragraph(self.start_para + 1);
         }
-        target.set_paragraph_text(self.start_para, &self.old_first_text)?;
-        for (i, text) in self.removed_tail_texts.iter().enumerate() {
-            target.insert_paragraph_after(self.start_para + i, text);
+        target.restore_paragraph_full(self.start_para, &self.old_first_snap);
+        for (i, snap) in self.removed_tail_snaps.iter().enumerate() {
+            target.insert_paragraph_after(self.start_para + i, "");
+            target.restore_paragraph_full(self.start_para + i + 1, snap);
         }
         Ok(())
     }
@@ -290,22 +298,34 @@ impl WordDocument {
         Ok(())
     }
 
-    /// 提交段落文本修改并入撤销栈。
+    /// 提交段落文本修改并入撤销栈（整段替换为单一文本，同时保留撤销还原原始多 Run 的能力）。
     pub fn commit_paragraph_text(&mut self, index: usize, new_text: impl Into<String>) -> Result<()> {
         let new_text = new_text.into();
         let old_text = self.state.paragraph_text(index);
         if old_text == new_text {
             return Ok(());
         }
+        let old_runs = self.state.capture_paragraph_runs(index);
+        let fallback_font = self
+            .state
+            .paragraph_view(index)
+            .map(|v| v.to_font_settings())
+            .unwrap_or_default();
+        let new_runs = if new_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(new_text, fallback_font.clone())]
+        };
         let cmd = EditParagraphTextCmd {
             index,
-            old_text,
-            new_text,
+            old_runs,
+            new_runs,
+            fallback_font,
         };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)
     }
 
-    /// 跨段落连续范围替换（统一承载整篇文档打字、跨段删除、Enter 分段、Backspace/Delete 合并与多行粘贴，全部支持原子 Ctrl+Z 撤销）。
+    /// 跨段落连续范围替换（统一承载整篇文档打字、跨段删除、Enter 分段、Backspace/Delete 合并与多行粘贴，完整保留富文本 Run 与原子 Ctrl+Z 撤销）。
     pub fn replace_doc_range(&mut self, range: DocRange, replacement: &str) -> Result<DocCursor> {
         let p_count = self.state.paragraph_count();
         if p_count == 0 {
@@ -327,38 +347,104 @@ impl WordDocument {
         let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
         let parts: Vec<&str> = normalized.split('\n').collect();
 
-        let prefix = &first_old[..start.offset];
-        let suffix = &last_old[end.offset..];
-
-        // 快速路径：单段内且不含换行符
+        // 快速路径：单段内且不含换行符（保留段内其它未触及 Run 的独立字符样式）
         if start.para == end.para && parts.len() == 1 {
-            let new_text = format!("{prefix}{}{suffix}", parts[0]);
-            let new_cursor = DocCursor::new(start.para, prefix.len() + parts[0].len());
-            self.commit_paragraph_text(start.para, new_text)?;
+            let new_cursor = DocCursor::new(start.para, start.offset + parts[0].len());
+            if start.offset == end.offset && parts[0].is_empty() {
+                self.active_paragraph = start.para;
+                return Ok(new_cursor);
+            }
+            let old_runs = self.state.capture_paragraph_runs(start.para);
+            let fallback_font = self
+                .state
+                .paragraph_view(start.para)
+                .map(|v| v.to_font_settings())
+                .unwrap_or_default();
+            self.state.splice_paragraph_text_preserving_runs(
+                start.para,
+                start.offset,
+                end.offset,
+                parts[0],
+            )?;
+            let new_runs = self.state.capture_paragraph_runs(start.para);
+            if new_runs != old_runs {
+                self.state
+                    .restore_paragraph_runs(start.para, &old_runs, &fallback_font);
+                let cmd = EditParagraphTextCmd {
+                    index: start.para,
+                    old_runs,
+                    new_runs,
+                    fallback_font,
+                };
+                self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+            }
             self.active_paragraph = start.para;
             return Ok(new_cursor);
         }
 
-        let mut removed_tail_texts = Vec::new();
+        let Some(old_first_snap) = self.state.capture_paragraph_format(start.para) else {
+            return Ok(DocCursor::default());
+        };
+        let mut removed_tail_snaps = Vec::new();
         for p in (start.para + 1)..=end.para {
-            removed_tail_texts.push(self.state.paragraph_text(p));
+            if let Some(snap) = self.state.capture_paragraph_format(p) {
+                removed_tail_snaps.push(snap);
+            }
         }
 
-        let (new_first_text, inserted_tail_texts, new_cursor) = if parts.len() == 1 {
-            let merged = format!("{prefix}{}{suffix}", parts[0]);
+        let active_font = self
+            .state
+            .font_at_doc_range(DocRange::collapsed(start));
+        let prefix_runs = slice_runs_range(&old_first_snap.runs, 0, start.offset);
+        let last_runs = removed_tail_snaps
+            .last()
+            .map(|s| s.runs.as_slice())
+            .unwrap_or(old_first_snap.runs.as_slice());
+        let suffix_runs = slice_runs_range(last_runs, end.offset, last_old.len());
+
+        let (new_first_runs, inserted_tail_snaps, new_cursor) = if parts.len() == 1 {
+            let mut merged = prefix_runs;
+            if !parts[0].is_empty() {
+                merged.push((parts[0].to_string(), active_font.clone()));
+            }
+            merged.extend(suffix_runs);
             (
                 merged,
                 Vec::new(),
-                DocCursor::new(start.para, prefix.len() + parts[0].len()),
+                DocCursor::new(start.para, start.offset + parts[0].len()),
             )
         } else {
-            let new_first = format!("{prefix}{}", parts[0]);
+            let mut new_first = prefix_runs;
+            if !parts[0].is_empty() {
+                new_first.push((parts[0].to_string(), active_font.clone()));
+            }
+            let mut base_tail = old_first_snap.clone();
+            base_tail.paragraph.page_break_before = false;
+            base_tail.font = active_font.clone();
+
             let mut tails = Vec::with_capacity(parts.len() - 1);
             for mid in &parts[1..parts.len() - 1] {
-                tails.push((*mid).to_string());
+                let mut snap = base_tail.clone();
+                snap.runs = if mid.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![((*mid).to_string(), active_font.clone())]
+                };
+                tails.push(snap);
             }
             let last_part = *parts.last().unwrap_or(&"");
-            tails.push(format!("{last_part}{suffix}"));
+            let mut last_snap = base_tail;
+            let mut last_tail_runs = Vec::new();
+            if !last_part.is_empty() {
+                last_tail_runs.push((last_part.to_string(), active_font.clone()));
+            }
+            last_tail_runs.extend(suffix_runs);
+            if let Some((_, first_f)) = last_tail_runs.first() {
+                last_snap.font = first_f.clone();
+            }
+            last_snap.runs = last_tail_runs;
+            tails.push(last_snap);
+
             let final_para = start.para + tails.len();
             let final_off = last_part.len();
             (new_first, tails, DocCursor::new(final_para, final_off))
@@ -366,25 +452,81 @@ impl WordDocument {
 
         let label = if parts.len() > 1 {
             "分段/粘贴多段"
-        } else if !removed_tail_texts.is_empty() {
+        } else if !removed_tail_snaps.is_empty() {
             "跨段编辑"
         } else {
             "编辑文档"
         };
 
+        let first_fallback_font = old_first_snap.font.clone();
         let cmd = ReplaceDocRangeCmd {
             label: label.to_string(),
             start_para: start.para,
-            old_first_text: first_old,
-            removed_tail_texts,
-            new_first_text,
-            inserted_tail_texts,
+            old_first_snap,
+            removed_tail_snaps,
+            new_first_runs,
+            first_fallback_font,
+            inserted_tail_snaps,
         };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
         self.active_paragraph = new_cursor
             .para
             .min(self.state.paragraph_count().saturating_sub(1));
         Ok(new_cursor)
+    }
+
+    /// 查询指定选区起点（或光标处）的有效字符级字体属性（供工具栏、迷你工具栏与「字体」对话框精确回显）。
+    pub fn font_at_range(&self, range: DocRange) -> DocFontSettings {
+        self.state.font_at_doc_range(range)
+    }
+
+    /// 仅对指定选区（段内局部文字或跨段局部选区）应用字符级格式修改并写入原子撤销栈：
+    /// - 当 `range` 非空时：**严格仅修改被选中的 UTF-8 字节区间**，同段未选中的前后文字样式保持原样；
+    /// - 当 `range` 为空时（仅光标定位未拖选）：作用于光标所在整段，空段同步更新段落 mark 样式。
+    pub fn apply_char_format_to_range(
+        &mut self,
+        label: impl Into<String>,
+        range: DocRange,
+        mut f: impl FnMut(&mut DocFontSettings),
+    ) {
+        let count = self.state.paragraph_count();
+        if count == 0 {
+            return;
+        }
+        if range.is_empty() {
+            let p = range.head.para.min(count - 1);
+            self.apply_to_para_span_labeled(label, (p, p), |st, idx| {
+                let len = st.paragraph_text(idx).len();
+                if len > 0 {
+                    st.format_paragraph_byte_range(idx, 0, len, &mut f);
+                } else if let Some(view) = st.paragraph_view(idx) {
+                    let mut font = view.to_font_settings();
+                    f(&mut font);
+                    st.apply_font_settings(idx, &font);
+                }
+            });
+            return;
+        }
+
+        let (mut start, mut end) = range.ordered();
+        start.para = start.para.min(count - 1);
+        end.para = end.para.min(count - 1);
+        let norm = DocRange::new(start, end);
+
+        self.apply_to_para_span_labeled(label, (start.para, end.para), |st, p| {
+            let len = st.paragraph_text(p).len();
+            if let Some(br) = norm.byte_range_in_para(p, len) {
+                if br.start < br.end {
+                    st.format_paragraph_byte_range(p, br.start, br.end, &mut f);
+                } else if len == 0 && p > start.para && p < end.para {
+                    if let Some(view) = st.paragraph_view(p) {
+                        let mut font = view.to_font_settings();
+                        f(&mut font);
+                        st.apply_font_settings(p, &font);
+                    }
+                }
+            }
+        });
     }
 
     /// 提取指定跨段选区对应的纯文本内容（段落间以 `\r\n` 分隔，供复制/剪切使用）。
@@ -862,6 +1004,32 @@ fn strip_numbered_prefix(s: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// 从段落富文本 Run 列表中按 UTF-8 字节区间 `[start..end]` 精确切片，保留各局部字符格式。
+fn slice_runs_range(
+    runs: &[(String, DocFontSettings)],
+    start: usize,
+    end: usize,
+) -> Vec<(String, DocFontSettings)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for (txt, font) in runs {
+        let len = txt.len();
+        let next = cursor + len;
+        if next > start && cursor < end {
+            let a = clamp_utf8_boundary(txt, start.saturating_sub(cursor));
+            let b = clamp_utf8_boundary(txt, end.min(next) - cursor).max(a);
+            if b > a {
+                out.push((txt[a..b].to_string(), font.clone()));
+            }
+        }
+        cursor = next;
+    }
+    out
 }
 
 /// 将字节偏移安全收敛到合法 UTF-8 字符边界。

@@ -302,8 +302,14 @@ pub fn wrap_cjk_mixed_lines(
 /// 计算单段文本的字体像素高度与单行行高（逻辑像素，支持倍距与固定值行距）。
 #[inline]
 pub fn paragraph_metrics_px(para: &ParagraphView) -> (f32, f32) {
-    let pt = para.font_size_tenth_pt as f32 / 10.0;
-    let font_px = (pt * 1.333).clamp(10.0, 56.0);
+    let max_run_tenth = para
+        .runs
+        .iter()
+        .map(|r| r.font.font_size_tenth_pt)
+        .max()
+        .unwrap_or(para.font_size_tenth_pt);
+    let pt = para.font_size_tenth_pt.max(max_run_tenth) as f32 / 10.0;
+    let font_px = (pt * 1.333).clamp(10.0, 96.0);
     if let Some(exact_pt) = para.line_spacing_exact_pt {
         let exact_px = (exact_pt * 1.333).clamp(font_px + 2.0, 140.0);
         return (font_px, exact_px);

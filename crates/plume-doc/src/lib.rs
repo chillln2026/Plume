@@ -14,7 +14,7 @@ pub use model::{
     BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocLineSpacingKind,
     DocParagraphSettings, DocRange, DocSpecialIndent, DocStats, DocUnderlineKind, FindMatch,
     PageMargins, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableView,
-    TextAlignKind, WordState,
+    TextAlignKind, TextRunView, WordState,
 };
 
 #[cfg(test)]
@@ -302,5 +302,101 @@ mod tests {
         assert_eq!(lv.alignment, TextAlignKind::Justify);
         assert!(lv.keep_with_next && lv.keep_together && lv.page_break_before);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn partial_selection_character_formatting_preserves_surrounding_runs_and_roundtrips_docx() {
+        let mut doc = WordDocument::new_blank("局部选中格式测试.docx");
+        doc.commit_paragraph_text(0, "前半段普通文字选中重点后半段普通文字")
+            .unwrap();
+        doc.add_paragraph_after_active("第二段开头第二段结尾");
+
+        // 1. 仅选中第一段中间的 "选中重点" 并设置加粗 + 红色 + 黄色荧光笔 + 18pt
+        let s0 = "前半段普通文字".len();
+        let e0 = s0 + "选中重点".len();
+        let sel = DocRange::new(DocCursor::new(0, s0), DocCursor::new(0, e0));
+        doc.apply_char_format_to_range("局部强调", sel, |f| {
+            f.bold = true;
+            f.text_color = Some(ColorRgb::from_u32_rgb(0xC00000));
+            f.highlight_color = DocHighlightColor::Yellow;
+            f.font_size_tenth_pt = 180;
+        });
+
+        let p0 = &doc.paragraphs_view()[0];
+        assert_eq!(p0.runs.len(), 3, "应精确切分为 3 个 Run: {:?}", p0.runs);
+        assert_eq!(p0.runs[0].text, "前半段普通文字");
+        assert!(!p0.runs[0].font.bold);
+        assert_eq!(p0.runs[0].font.text_color, None);
+        assert_eq!(p0.runs[0].font.highlight_color, DocHighlightColor::None);
+        assert_eq!(p0.runs[0].font.font_size_tenth_pt, 105);
+
+        assert_eq!(p0.runs[1].text, "选中重点");
+        assert!(p0.runs[1].font.bold);
+        assert_eq!(
+            p0.runs[1].font.text_color,
+            Some(ColorRgb::from_u32_rgb(0xC00000))
+        );
+        assert_eq!(p0.runs[1].font.highlight_color, DocHighlightColor::Yellow);
+        assert_eq!(p0.runs[1].font.font_size_tenth_pt, 180);
+
+        assert_eq!(p0.runs[2].text, "后半段普通文字");
+        assert!(!p0.runs[2].font.bold);
+        assert_eq!(p0.runs[2].font.highlight_color, DocHighlightColor::None);
+
+        // 查询选区起点字体应精准返回加粗红字，查询未选区起点应返回普通样式
+        assert!(doc.font_at_range(sel).bold);
+        assert!(!doc.font_at_range(DocRange::collapsed(DocCursor::new(0, 0))).bold);
+
+        // 2. 在第一段前半段打字插入，不应破坏中间 "选中重点" 的局部样式
+        doc.replace_doc_range(DocRange::collapsed(DocCursor::new(0, 0)), "【前缀】")
+            .unwrap();
+        let p0_typed = &doc.paragraphs_view()[0];
+        assert_eq!(p0_typed.runs.len(), 3);
+        assert_eq!(p0_typed.runs[0].text, "【前缀】前半段普通文字");
+        assert!(!p0_typed.runs[0].font.bold);
+        assert_eq!(p0_typed.runs[1].text, "选中重点");
+        assert!(p0_typed.runs[1].font.bold);
+
+        // 3. 跨段局部选区（第一段尾部 "普通文字" 到第二段头部 "第二段开头"）设置斜体
+        let p0_len = doc.state.paragraph_text(0).len();
+        let cross = DocRange::new(
+            DocCursor::new(0, p0_len - "普通文字".len()),
+            DocCursor::new(1, "第二段开头".len()),
+        );
+        doc.apply_char_format_to_range("跨段斜体", cross, |f| f.italic = true);
+        let views = doc.paragraphs_view();
+        assert!(!views[0].runs[0].font.italic);
+        assert!(views[0].runs.last().unwrap().font.italic);
+        assert_eq!(views[0].runs.last().unwrap().text, "普通文字");
+        assert_eq!(views[1].runs.len(), 2);
+        assert_eq!(views[1].runs[0].text, "第二段开头");
+        assert!(views[1].runs[0].font.italic);
+        assert_eq!(views[1].runs[1].text, "第二段结尾");
+        assert!(!views[1].runs[1].font.italic);
+
+        // 4. 保存 .docx 并重新加载，验证所有局部多 Run 格式无损往返
+        let tmp =
+            std::env::temp_dir().join(format!("plume_partial_runs_{}.docx", std::process::id()));
+        doc.save_as(&tmp).unwrap();
+        let loaded = WordDocument::open(&tmp).unwrap();
+        let lv = loaded.paragraphs_view();
+        assert_eq!(lv[0].runs.len(), 4);
+        assert_eq!(lv[0].runs[1].text, "选中重点");
+        assert!(lv[0].runs[1].font.bold);
+        assert_eq!(lv[0].runs[1].font.highlight_color, DocHighlightColor::Yellow);
+        assert_eq!(lv[0].runs[1].font.font_size_tenth_pt, 180);
+        assert!(lv[0].runs[3].font.italic);
+        assert!(lv[1].runs[0].font.italic);
+        assert!(!lv[1].runs[1].font.italic);
+        let _ = std::fs::remove_file(&tmp);
+
+        // 5. 连续撤销：先还原跨段斜体 -> 再还原前缀插入 -> 再还原局部加粗红字
+        doc.undo().unwrap();
+        assert!(!doc.paragraphs_view()[1].runs[0].font.italic);
+        doc.undo().unwrap();
+        assert_eq!(doc.paragraphs_view()[0].runs[0].text, "前半段普通文字");
+        doc.undo().unwrap();
+        assert_eq!(doc.paragraphs_view()[0].runs.len(), 1);
+        assert!(!doc.paragraphs_view()[0].runs[0].font.bold);
     }
 }

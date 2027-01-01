@@ -486,6 +486,19 @@ impl Default for PageMargins {
     }
 }
 
+/// 段落内单个富文本片段（Run）的只读渲染快照，支持同一段落内局部选中文字独立设置字体/字号/加粗/斜体/下划线/删除线/颜色/荧光笔高亮/上下标。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRunView {
+    /// 片段在段落完整文本中的起始 UTF-8 字节偏移。
+    pub byte_start: usize,
+    /// 片段在段落完整文本中的结束 UTF-8 字节偏移。
+    pub byte_end: usize,
+    /// 片段文本内容。
+    pub text: String,
+    /// 片段独立的字符字体属性。
+    pub font: DocFontSettings,
+}
+
 /// 面向 GPU 纸张画布的段落只读渲染快照。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParagraphView {
@@ -495,6 +508,8 @@ pub struct ParagraphView {
     pub body_slot: usize,
     /// 段落完整文本内容。
     pub text: String,
+    /// 段落内按顺序切分的富文本 Run 列表（保证拼接后与 `text` 字节严格 1:1 对齐）。
+    pub runs: Vec<TextRunView>,
     /// 段落样式级别。
     pub style: ParagraphStyleKind,
     /// 大纲级别（`None` 表示正文文本，`Some(0/1/2)` 对应 1~3 级标题）。
@@ -586,6 +601,24 @@ pub struct ParagraphView {
 }
 
 impl ParagraphView {
+    /// 读取指定 UTF-8 字节偏移位置对应的字符字体属性（供工具栏、迷你栏与字体对话框精准回显选中文字样式）。
+    pub fn font_at_byte_offset(&self, offset: usize) -> DocFontSettings {
+        if self.runs.is_empty() {
+            return self.to_font_settings();
+        }
+        let clamped = offset.min(self.text.len());
+        // 优先匹配包含该偏移的 Run；若恰好位于分界处且非段首，优先取包含该起点字符的 Run
+        for r in &self.runs {
+            if clamped >= r.byte_start && clamped < r.byte_end {
+                return r.font.clone();
+            }
+        }
+        self.runs
+            .last()
+            .map(|r| r.font.clone())
+            .unwrap_or_else(|| self.to_font_settings())
+    }
+
     /// 导出为 WPS「字体」对话框初始编辑配置。
     pub fn to_font_settings(&self) -> DocFontSettings {
         DocFontSettings {
@@ -796,12 +829,14 @@ impl DocRange {
     }
 }
 
-/// 段落完整格式快照（覆盖全部字体与段落对话框属性，用于原子撤销栈与 Word 格式刷）。
+/// 段落完整格式快照（覆盖全部字体与段落对话框属性及各 Run 富文本切分，用于原子撤销栈与 Word 格式刷）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParagraphFormatSnapshot {
     pub style: ParagraphStyleKind,
     pub font: DocFontSettings,
     pub paragraph: DocParagraphSettings,
+    /// 段落内所有 Run 的 `(文本, 独立字符格式)` 快照（保障局部字符格式与多 Run 混排支持原子撤销）。
+    pub runs: Vec<(String, DocFontSettings)>,
 }
 
 /// 文档实时统计指标（供状态栏显示页码、节、段落、表格与实时中英文字数）。
@@ -1018,6 +1053,160 @@ impl WordState {
         self.inner
             .paragraph(index)
             .map(|p| p.text())
+            .unwrap_or_default()
+    }
+
+    /// 读取指定段落的全部 `(文本, 字符字体配置)` Run 列表。
+    pub fn capture_paragraph_runs(&self, index: usize) -> Vec<(String, DocFontSettings)> {
+        self.paragraph_view(index)
+            .map(|v| v.runs.into_iter().map(|r| (r.text, r.font)).collect())
+            .unwrap_or_default()
+    }
+
+    /// 使用指定的富文本 Run 列表重建段落内容（保持段落 `pPr` 缩进/对齐/行距/分页属性完整不变，并自动合并相邻同样式 Run）。
+    pub fn restore_paragraph_runs(
+        &mut self,
+        index: usize,
+        runs: &[(String, DocFontSettings)],
+        fallback_font: &DocFontSettings,
+    ) {
+        let merged = coalesce_runs(runs);
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            write_merged_runs_to_para(&mut para, &merged, fallback_font);
+        }
+    }
+
+    /// 在保留段落内其它富文本 Run 样式的前提下，精确替换 `[byte_start..byte_end]` 字节区间文本。
+    pub fn splice_paragraph_text_preserving_runs(
+        &mut self,
+        index: usize,
+        byte_start: usize,
+        byte_end: usize,
+        replacement: &str,
+    ) -> PlumeResult<()> {
+        let Some(view) = self.paragraph_view(index) else {
+            self.inner.add_paragraph(replacement);
+            return Ok(());
+        };
+        let total = view.text.len();
+        let s = clamp_utf8_local(&view.text, byte_start);
+        let e = clamp_utf8_local(&view.text, byte_end).max(s);
+        let active_font = if s > 0 && s == total {
+            view.runs
+                .last()
+                .map(|r| r.font.clone())
+                .unwrap_or_else(|| view.to_font_settings())
+        } else {
+            view.font_at_byte_offset(s)
+        };
+
+        let mut next_runs: Vec<(String, DocFontSettings)> = Vec::with_capacity(view.runs.len() + 2);
+        let mut inserted = false;
+
+        if view.runs.is_empty() {
+            if !replacement.is_empty() {
+                next_runs.push((replacement.to_string(), active_font.clone()));
+            }
+        } else {
+            for r in &view.runs {
+                if r.byte_end <= s {
+                    next_runs.push((r.text.clone(), r.font.clone()));
+                    if r.byte_end == s && !inserted && !replacement.is_empty() {
+                        next_runs.push((replacement.to_string(), active_font.clone()));
+                        inserted = true;
+                    }
+                } else if r.byte_start >= e {
+                    if !inserted && !replacement.is_empty() {
+                        next_runs.push((replacement.to_string(), active_font.clone()));
+                        inserted = true;
+                    }
+                    next_runs.push((r.text.clone(), r.font.clone()));
+                } else {
+                    // 当前 Run 与被替换区间 `[s..e]` 存在重叠：保留前半与后半，中间插入 replacement
+                    if s > r.byte_start {
+                        let rel = clamp_utf8_local(&r.text, s - r.byte_start);
+                        if rel > 0 {
+                            next_runs.push((r.text[..rel].to_string(), r.font.clone()));
+                        }
+                    }
+                    if !inserted && !replacement.is_empty() {
+                        next_runs.push((replacement.to_string(), active_font.clone()));
+                        inserted = true;
+                    }
+                    if e < r.byte_end {
+                        let rel = clamp_utf8_local(&r.text, e - r.byte_start);
+                        if rel < r.text.len() {
+                            next_runs.push((r.text[rel..].to_string(), r.font.clone()));
+                        }
+                    }
+                }
+            }
+            if !inserted && !replacement.is_empty() {
+                next_runs.push((replacement.to_string(), active_font.clone()));
+            }
+        }
+
+        let merged = coalesce_runs(&next_runs);
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            write_merged_runs_to_para(&mut para, &merged, &active_font);
+        }
+        Ok(())
+    }
+
+    /// 仅对段落内 `[byte_start..byte_end]` 选中字节区间应用字符级格式修改（复刻 WPS/Word 局部选中生效）。
+    pub fn format_paragraph_byte_range(
+        &mut self,
+        index: usize,
+        byte_start: usize,
+        byte_end: usize,
+        mut f: impl FnMut(&mut DocFontSettings),
+    ) -> bool {
+        let Some(view) = self.paragraph_view(index) else {
+            return false;
+        };
+        let s = clamp_utf8_local(&view.text, byte_start);
+        let e = clamp_utf8_local(&view.text, byte_end);
+        if s >= e || view.runs.is_empty() {
+            return false;
+        }
+
+        let mut next_runs: Vec<(String, DocFontSettings)> = Vec::with_capacity(view.runs.len() + 2);
+        for r in &view.runs {
+            if r.byte_end <= s || r.byte_start >= e {
+                next_runs.push((r.text.clone(), r.font.clone()));
+                continue;
+            }
+            let ov_start = s.max(r.byte_start) - r.byte_start;
+            let ov_end = e.min(r.byte_end) - r.byte_start;
+            let a = clamp_utf8_local(&r.text, ov_start);
+            let b = clamp_utf8_local(&r.text, ov_end).max(a);
+
+            if a > 0 {
+                next_runs.push((r.text[..a].to_string(), r.font.clone()));
+            }
+            if b > a {
+                let mut mutated = r.font.clone();
+                f(&mut mutated);
+                next_runs.push((r.text[a..b].to_string(), mutated));
+            }
+            if b < r.text.len() {
+                next_runs.push((r.text[b..].to_string(), r.font.clone()));
+            }
+        }
+
+        let fallback = view.to_font_settings();
+        let merged = coalesce_runs(&next_runs);
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            write_merged_runs_to_para(&mut para, &merged, &fallback);
+        }
+        true
+    }
+
+    /// 读取指定选区起点（或折叠光标位置）的实时字符字体属性（用于判断 B/I/U 切换极性与回显工具栏/字体对话框）。
+    pub fn font_at_doc_range(&self, range: DocRange) -> DocFontSettings {
+        let (start, _) = range.ordered();
+        self.paragraph_view(start.para)
+            .map(|v| v.font_at_byte_offset(start.offset))
             .unwrap_or_default()
     }
 
@@ -1241,80 +1430,9 @@ impl WordState {
     /// 应用 WPS「字体」对话框完整配置（字体、西文字体、字形、字号、颜色、下划线线型、高亮、删除线、上下标、大小写与字符间距）。
     pub fn apply_font_settings(&mut self, index: usize, s: &DocFontSettings) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
-            let pt = (s.font_size_tenth_pt as f64 / 10.0).clamp(5.0, 144.0);
-            let hex = s
-                .text_color
-                .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
-            let has_ul = s.underline_kind != DocUnderlineKind::None;
-            let rdocx_ul = s.underline_kind.to_rdocx();
-            let hl_name = s.highlight_color.oxml_name();
-            let spacing_len = if s.char_spacing_pt.abs() > 0.05 {
-                Some(RdocxLength::pt(s.char_spacing_pt as f64))
-            } else {
-                None
-            };
-            let pos_half_pt = if s.char_position_pt.abs() > 0.05 {
-                Some((s.char_position_pt * 2.0).round() as i32)
-            } else {
-                None
-            };
-            let scale_val = if s.width_scale_pct == 100 || s.width_scale_pct == 0 {
-                None
-            } else {
-                Some(s.width_scale_pct as u32)
-            };
-            let kern_val = if s.kerning_enabled {
-                Some(s.kerning_min_pt.max(0.5) as f64)
-            } else {
-                None
-            };
-
-            para.mark().set_font(&s.east_asia_font);
-            para.mark().set_size(pt);
-            para.mark().set_bold(s.bold);
-            para.mark().set_italic(s.italic);
-            para.mark().set_underline(has_ul);
-            para.mark().set_strike(s.strikethrough);
-            para.mark().set_color_value(hex.as_deref());
-
+            apply_font_to_mark(&mut para, s);
             apply_run_props(&mut para, |r| {
-                r.set_font(&s.east_asia_font);
-                r.set_slot_font(RdocxFontSlot::EastAsia, Some(&s.east_asia_font));
-                let ascii = if s.ascii_font.trim().is_empty() {
-                    s.east_asia_font.as_str()
-                } else {
-                    s.ascii_font.as_str()
-                };
-                r.set_slot_font(RdocxFontSlot::Ascii, Some(ascii));
-                r.set_slot_font(RdocxFontSlot::HighAnsi, Some(ascii));
-                r.set_size(pt);
-                r.set_bold(s.bold);
-                r.set_italic(s.italic);
-                if has_ul {
-                    r.set_underline_style(rdocx_ul);
-                } else {
-                    r.set_underline_style_value(None);
-                }
-                r.set_color_value(hex.as_deref());
-                r.set_highlight_value(hl_name);
-                r.set_strike(s.strikethrough);
-                r.set_double_strike(s.double_strikethrough);
-                if s.superscript {
-                    r.set_superscript_value(Some(true));
-                } else if s.subscript {
-                    r.set_subscript_value(Some(true));
-                } else {
-                    r.set_superscript_value(None);
-                    r.set_subscript_value(None);
-                }
-                r.set_small_caps(s.small_caps);
-                r.set_all_caps(s.all_caps);
-                r.set_hidden(s.hidden);
-                r.set_width_scale_value(scale_val);
-                let _ = r.try_set_character_spacing_value(spacing_len);
-                r.set_position_value(pos_half_pt);
-                r.set_kern_value(kern_val);
-                r.set_snap_to_grid_value(Some(s.snap_to_grid));
+                apply_font_to_run(r, s);
             });
         }
     }
@@ -1405,23 +1523,40 @@ impl WordState {
         }
     }
 
-    /// 采集指定段落完整排版格式快照（供原子撤销/重做与 Word 格式刷使用）。
+    /// 采集指定段落完整排版格式快照（含所有 Run 的局部字符样式，供原子撤销/重做与 Word 格式刷使用）。
     pub fn capture_paragraph_format(&self, index: usize) -> Option<ParagraphFormatSnapshot> {
         let v = self.paragraph_view(index)?;
+        let runs = v.runs.iter().map(|r| (r.text.clone(), r.font.clone())).collect();
         Some(ParagraphFormatSnapshot {
             style: v.style,
             font: v.to_font_settings(),
             paragraph: v.to_paragraph_settings(),
+            runs,
         })
     }
 
-    /// 将指定段落还原至给定的格式快照。
+    /// 将指定段落还原至给定的格式快照（同时还原段落级属性；当文本一致时同步还原每个 Run 的独立字符格式，避免格式刷误改文本）。
     pub fn restore_paragraph_format(&mut self, index: usize, snap: &ParagraphFormatSnapshot) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             para.set_style(snap.style.to_oxml_style_id());
         }
-        self.apply_font_settings(index, &snap.font);
         self.apply_paragraph_settings(index, &snap.paragraph);
+        let cur_text = self.paragraph_text(index);
+        let snap_joined: String = snap.runs.iter().map(|(t, _)| t.as_str()).collect();
+        if !snap.runs.is_empty() && snap_joined == cur_text {
+            self.restore_paragraph_runs(index, &snap.runs, &snap.font);
+        } else {
+            self.apply_font_settings(index, &snap.font);
+        }
+    }
+
+    /// 完整还原指定段落的样式、段落排版属性以及全部富文本 Run 内容（供跨段分段/合并命令的撤销重做使用）。
+    pub fn restore_paragraph_full(&mut self, index: usize, snap: &ParagraphFormatSnapshot) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.set_style(snap.style.to_oxml_style_id());
+        }
+        self.apply_paragraph_settings(index, &snap.paragraph);
+        self.restore_paragraph_runs(index, &snap.runs, &snap.font);
     }
 
     /// 清除段落自定义格式并恢复为标准中文正文（宋体五号、左对齐、无加粗斜体下划线与高亮）。
@@ -1430,6 +1565,7 @@ impl WordState {
             style: ParagraphStyleKind::Normal,
             font: DocFontSettings::default(),
             paragraph: DocParagraphSettings::default(),
+            runs: Vec::new(),
         };
         self.restore_paragraph_format(index, &default_snap);
     }
@@ -1795,6 +1931,205 @@ impl WordState {
     }
 }
 
+/// 将完整 `DocFontSettings` 写入段落标记 `p.mark()`。
+fn apply_font_to_mark(para: &mut rdocx::Paragraph<'_>, s: &DocFontSettings) {
+    let pt = (s.font_size_tenth_pt as f64 / 10.0).clamp(5.0, 144.0);
+    let hex = s
+        .text_color
+        .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+    let has_ul = s.underline_kind != DocUnderlineKind::None;
+    para.mark().set_font(&s.east_asia_font);
+    para.mark().set_size(pt);
+    para.mark().set_bold(s.bold);
+    para.mark().set_italic(s.italic);
+    para.mark().set_underline(has_ul);
+    para.mark().set_strike(s.strikethrough);
+    para.mark().set_color_value(hex.as_deref());
+}
+
+/// 将完整 `DocFontSettings` 写入单个 `rdocx::Run`。
+fn apply_font_to_run(r: &mut rdocx::Run<'_>, s: &DocFontSettings) {
+    let pt = (s.font_size_tenth_pt as f64 / 10.0).clamp(5.0, 144.0);
+    let hex = s
+        .text_color
+        .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+    let has_ul = s.underline_kind != DocUnderlineKind::None;
+    let rdocx_ul = s.underline_kind.to_rdocx();
+    let hl_name = s.highlight_color.oxml_name();
+    let spacing_len = if s.char_spacing_pt.abs() > 0.05 {
+        Some(RdocxLength::pt(s.char_spacing_pt as f64))
+    } else {
+        None
+    };
+    let pos_half_pt = if s.char_position_pt.abs() > 0.05 {
+        Some((s.char_position_pt * 2.0).round() as i32)
+    } else {
+        None
+    };
+    let scale_val = if s.width_scale_pct == 100 || s.width_scale_pct == 0 {
+        None
+    } else {
+        Some(s.width_scale_pct as u32)
+    };
+    let kern_val = if s.kerning_enabled {
+        Some(s.kerning_min_pt.max(0.5) as f64)
+    } else {
+        None
+    };
+
+    r.set_font(&s.east_asia_font);
+    r.set_slot_font(RdocxFontSlot::EastAsia, Some(&s.east_asia_font));
+    let ascii = if s.ascii_font.trim().is_empty() {
+        s.east_asia_font.as_str()
+    } else {
+        s.ascii_font.as_str()
+    };
+    r.set_slot_font(RdocxFontSlot::Ascii, Some(ascii));
+    r.set_slot_font(RdocxFontSlot::HighAnsi, Some(ascii));
+    r.set_size(pt);
+    r.set_bold(s.bold);
+    r.set_italic(s.italic);
+    if has_ul {
+        r.set_underline_style(rdocx_ul);
+    } else {
+        r.set_underline_style_value(None);
+    }
+    r.set_color_value(hex.as_deref());
+    r.set_highlight_value(hl_name);
+    r.set_strike(s.strikethrough);
+    r.set_double_strike(s.double_strikethrough);
+    if s.superscript {
+        r.set_superscript_value(Some(true));
+    } else if s.subscript {
+        r.set_subscript_value(Some(true));
+    } else {
+        r.set_superscript_value(None);
+        r.set_subscript_value(None);
+    }
+    r.set_small_caps(s.small_caps);
+    r.set_all_caps(s.all_caps);
+    r.set_hidden(s.hidden);
+    r.set_width_scale_value(scale_val);
+    let _ = r.try_set_character_spacing_value(spacing_len);
+    r.set_position_value(pos_half_pt);
+    r.set_kern_value(kern_val);
+    r.set_snap_to_grid_value(Some(s.snap_to_grid));
+}
+
+/// 合并相邻具有相同 `DocFontSettings` 的 Run 并过滤空串，保持 OOXML 精简无碎片。
+fn coalesce_runs(runs: &[(String, DocFontSettings)]) -> Vec<(String, DocFontSettings)> {
+    let mut out: Vec<(String, DocFontSettings)> = Vec::with_capacity(runs.len());
+    for (txt, font) in runs {
+        if txt.is_empty() {
+            continue;
+        }
+        if let Some((prev_txt, prev_font)) = out.last_mut()
+            && prev_font == font
+        {
+            prev_txt.push_str(txt);
+            continue;
+        }
+        out.push((txt.clone(), font.clone()));
+    }
+    out
+}
+
+/// 将已合并的 Run 列表写回 `rdocx::Paragraph`（保留段落 `pPr` 与根属性完整不变）。
+fn write_merged_runs_to_para(
+    para: &mut rdocx::Paragraph<'_>,
+    merged: &[(String, DocFontSettings)],
+    fallback_font: &DocFontSettings,
+) {
+    let _ = para.set_text("");
+    let mark_font = merged.first().map(|(_, f)| f).unwrap_or(fallback_font);
+    apply_font_to_mark(para, mark_font);
+    for (txt, font) in merged {
+        let mut r = para.add_run(txt);
+        apply_font_to_run(&mut r, font);
+    }
+}
+
+/// 从单个 `rdocx::RunRef` 提取完整 `DocFontSettings`（缺失属性继承自段落默认值）。
+fn extract_run_font_settings(r: &rdocx::RunRef<'_>, fallback: &DocFontSettings) -> DocFontSettings {
+    let east_asia_font = r
+        .slot_font(RdocxFontSlot::EastAsia)
+        .or_else(|| r.font_name())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.east_asia_font.clone());
+    let ascii_font = r
+        .slot_font(RdocxFontSlot::Ascii)
+        .or_else(|| r.font_name())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.ascii_font.clone());
+    let font_size_tenth_pt = r
+        .size()
+        .map(|pt| (pt * 10.0).round() as u16)
+        .unwrap_or(fallback.font_size_tenth_pt);
+    let bold = r.bold_value().unwrap_or(fallback.bold);
+    let italic = r.italic_value().unwrap_or(fallback.italic);
+    let underline_kind = r
+        .underline_code_value()
+        .map(DocUnderlineKind::from_code)
+        .unwrap_or(fallback.underline_kind);
+    let text_color = r
+        .color()
+        .and_then(ColorRgb::from_hex)
+        .or(fallback.text_color);
+    let highlight_color = r
+        .highlight_color()
+        .map(|s| DocHighlightColor::from_oxml(Some(s)))
+        .unwrap_or(DocHighlightColor::None);
+    let strikethrough = r.strike_value().unwrap_or(fallback.strikethrough);
+    let double_strikethrough = r.double_strike_value().unwrap_or(false);
+    let vert = r.vert_align();
+    let superscript = vert == Some("superscript");
+    let subscript = vert == Some("subscript");
+    let small_caps = r.small_caps_value().unwrap_or(false);
+    let all_caps = r.all_caps_value().unwrap_or(false);
+    let hidden = r.hidden_value().unwrap_or(false);
+    let char_spacing_pt = r
+        .character_spacing()
+        .map(|tw| tw.0 as f32 / 20.0)
+        .unwrap_or(0.0);
+    let char_position_pt = r.position().map(|hp| hp as f32 / 2.0).unwrap_or(0.0);
+    let kern = r.kern().map(|k| k as f32);
+    let snap_to_grid = r.snap_to_grid_value().unwrap_or(fallback.snap_to_grid);
+
+    DocFontSettings {
+        east_asia_font,
+        ascii_font,
+        bold,
+        italic,
+        font_size_tenth_pt,
+        text_color,
+        underline_kind,
+        highlight_color,
+        strikethrough,
+        double_strikethrough,
+        superscript,
+        subscript,
+        small_caps,
+        all_caps,
+        hidden,
+        width_scale_pct: 100,
+        char_spacing_pt,
+        char_position_pt,
+        kerning_enabled: kern.is_some(),
+        kerning_min_pt: kern.unwrap_or(1.0),
+        snap_to_grid,
+    }
+}
+
+/// 将字节偏移安全收敛至 UTF-8 字符边界。
+#[inline]
+fn clamp_utf8_local(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// 将指定格式修改闭包应用到段落内所有现存 Run。
 fn apply_run_props(para: &mut rdocx::Paragraph<'_>, mut f: impl FnMut(&mut rdocx::Run<'_>)) {
     let count = para.run_count();
@@ -1946,10 +2281,105 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
     let outline_level = p.outline_level().map(|lvl| lvl as u8);
     let right_to_left = p.right_to_left_value().unwrap_or(false);
 
+    let para_text = p.text();
+    let para_default_font = DocFontSettings {
+        east_asia_font: mark
+            .font_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| "SimSun".to_string()),
+        ascii_font: mark
+            .font_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| "Calibri".to_string()),
+        bold: mark.bold_value().unwrap_or(default_bold),
+        italic: mark.italic_value().unwrap_or(false),
+        font_size_tenth_pt: mark
+            .size()
+            .map(|pt| (pt * 10.0).round() as u16)
+            .unwrap_or(default_size),
+        text_color: mark.color().and_then(ColorRgb::from_hex),
+        underline_kind: if mark.underline_value().unwrap_or(false) {
+            DocUnderlineKind::Single
+        } else {
+            DocUnderlineKind::None
+        },
+        highlight_color: DocHighlightColor::None,
+        strikethrough: mark.strike_value().unwrap_or(false),
+        double_strikethrough: false,
+        superscript: false,
+        subscript: false,
+        small_caps: false,
+        all_caps: false,
+        hidden: false,
+        width_scale_pct: 100,
+        char_spacing_pt: 0.0,
+        char_position_pt: 0.0,
+        kerning_enabled: false,
+        kerning_min_pt: 1.0,
+        snap_to_grid,
+    };
+
+    // 提取段落内所有 Run 快照；仅当各 Run 拼接后与段落完整文本字节完全一致时按多 Run 渲染，否则回退为单 Run 保底安全
+    let mut raw_runs = Vec::new();
+    let mut assembled = String::with_capacity(para_text.len());
+    let mut cursor_b = 0usize;
+    for r in p.runs() {
+        let rt = r.text();
+        if rt.is_empty() {
+            continue;
+        }
+        let rf = extract_run_font_settings(&r, &para_default_font);
+        let next_b = cursor_b + rt.len();
+        assembled.push_str(&rt);
+        raw_runs.push(TextRunView {
+            byte_start: cursor_b,
+            byte_end: next_b,
+            text: rt,
+            font: rf,
+        });
+        cursor_b = next_b;
+    }
+
+    let runs = if !raw_runs.is_empty() && assembled == para_text {
+        raw_runs
+    } else if !para_text.is_empty() {
+        vec![TextRunView {
+            byte_start: 0,
+            byte_end: para_text.len(),
+            text: para_text.clone(),
+            font: DocFontSettings {
+                east_asia_font: font_family.clone(),
+                ascii_font: ascii_font_family.clone(),
+                bold,
+                italic,
+                font_size_tenth_pt,
+                text_color,
+                underline_kind,
+                highlight_color,
+                strikethrough,
+                double_strikethrough,
+                superscript,
+                subscript,
+                small_caps,
+                all_caps,
+                hidden,
+                width_scale_pct: char_scale_pct,
+                char_spacing_pt,
+                char_position_pt,
+                kerning_enabled: char_kerning_pt.is_some(),
+                kerning_min_pt: char_kerning_pt.unwrap_or(1.0),
+                snap_to_grid,
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+
     ParagraphView {
         index,
         body_slot,
-        text: p.text(),
+        text: para_text,
+        runs,
         style,
         outline_level,
         alignment,

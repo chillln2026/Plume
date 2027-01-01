@@ -12,10 +12,11 @@ pub use layout::{
     wrap_cjk_mixed_lines,
 };
 pub use model::{
-    BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocLineSpacingKind,
-    DocParagraphSettings, DocRange, DocSpecialIndent, DocStats, DocUnderlineKind, FindMatch,
-    PageMargins, PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableView,
-    TextAlignKind, TextRunView, WordState,
+    BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView,
+    DocLineSpacingKind, DocParagraphSettings, DocRange, DocSpecialIndent, DocStats,
+    DocUnderlineKind, FindMatch, PageMargins, PageSetup, ParagraphFormatSnapshot,
+    ParagraphStyleKind, ParagraphView, TableCellView, TableView, TextAlignKind, TextRunView,
+    WordState,
 };
 
 #[cfg(test)]
@@ -496,5 +497,36 @@ mod tests {
         let stats = loaded.stats();
         let expected_chars: usize = sample_paras.iter().map(|s| s.chars().count()).sum();
         assert_eq!(stats.word_count, expected_chars);
+    }
+
+    #[test]
+    fn doc_grid_one_and_half_line_height_and_cross_page_table_split_work() {
+        // 12pt 小四在 15.6pt 网格下：单倍 = 15.6pt，1.5 倍 = 23.4pt = 31.2px（而非 31.2pt = 41.6px）
+        let lh_15 = compute_word_line_height_px(12.0, 1.5, None, false, true, Some(15.6));
+        assert!(
+            (lh_15 - 31.2).abs() < 0.2,
+            "12pt 1.5倍网格行高应为 31.2px，实际 {lh_15}"
+        );
+
+        // 零页边距应原样保留，不再被强制夹紧到 18px
+        let zero_m = PageMargins::from_px(0.0, 0.0, 96.0, 96.0);
+        assert_eq!(zero_m.top_px, 0.0);
+
+        // 60 行长表格在 A4 纸上应按行自动跨页拆分，不再单块溢出截断
+        let mut doc = WordDocument::new_blank("长表分页.docx");
+        let tbl_idx = doc.insert_table_after_active(30, 3);
+        for _ in 0..30 {
+            let _ = doc.add_row_to_table(tbl_idx);
+        }
+        for r in 0..60 {
+            let _ = doc.commit_table_cell_text(tbl_idx, r, 0, format!("第 {} 行内容", r + 1));
+        }
+        doc.expand_all_pages();
+        let layout = doc.layout_pages();
+        assert!(
+            layout.pages.len() >= 2,
+            "60 行长表应自动跨页拆分，实际 {} 页",
+            layout.pages.len()
+        );
     }
 }

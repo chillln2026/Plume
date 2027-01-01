@@ -1,20 +1,61 @@
 //! 文字处理多页 A4 懒分页纸张画布：基于统一 [`DocParagraphElement`] 实现 WPS/Word 整篇无边框直接编辑、跨段拖选、嵌入式表格与水平厘米标尺。
 
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, App, Entity, FontStyle, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, StrikethroughStyle, TextAlign, UnderlineStyle, Window, div,
-    font, prelude::*, px, rgb, rgba,
+    AnyElement, App, Entity, FontStyle, FontWeight, Hsla, Image, ImageFormat, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, StrikethroughStyle, TextAlign,
+    UnderlineStyle, Window, div, font, img, prelude::*, px, rgb, rgba,
 };
+use plume_core::{BorderLineStyle, ColorRgb};
 use plume_doc::{
-    DocFontSettings, DocHighlightColor, DocPage, DocUnderlineKind, FindMatch, PageBlock,
-    PageMargins, PageSetup, ParagraphView, TableView, TextAlignKind, WordDocument,
-    compute_word_line_height_px,
+    DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView, DocPage, DocUnderlineKind,
+    FindMatch, PageBlock, PageMargins, PageSetup, ParagraphView, TableCellView, TableView,
+    TextAlignKind, WordDocument, compute_word_line_height_px,
 };
+use rustc_hash::FxHashMap;
 
 use crate::doc_editor::{DocParagraphElement, DocRenderRun, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::text_input::PlumeTextInput;
-use crate::theme::OfficeTheme;
+use crate::theme::{OfficeTheme, color_rgb_to_hsla};
+
+thread_local! {
+    /// 按图片指纹缓存 `Arc<gpui::Image>`，避免每帧重绘重复拷贝压缩字节流并充分命中 GPUI GPU 纹理缓存。
+    static DOC_IMAGE_CACHE: RefCell<FxHashMap<u64, Arc<Image>>> = RefCell::new(FxHashMap::default());
+}
+
+/// 将领域层 [`DocImageView`] 转换为带缓存的 `Arc<gpui::Image>`（不支持的格式返回 `None`）。
+fn resolve_gpui_image(im: &DocImageView) -> Option<Arc<Image>> {
+    let fmt = match im.format {
+        DocImageFormat::Png => ImageFormat::Png,
+        DocImageFormat::Jpeg => ImageFormat::Jpeg,
+        DocImageFormat::Gif => ImageFormat::Gif,
+        DocImageFormat::Webp => ImageFormat::Webp,
+        DocImageFormat::Bmp => ImageFormat::Bmp,
+        DocImageFormat::Svg => ImageFormat::Svg,
+        DocImageFormat::Unknown => return None,
+    };
+    DOC_IMAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(&im.id) {
+            return Some(existing.clone());
+        }
+        // 控制缓存容量上限，防止长期打开海量图集无限增长
+        if map.len() > 256 {
+            map.clear();
+        }
+        let arc = Arc::new(Image {
+            format: fmt,
+            bytes: (*im.bytes).clone(),
+            id: im.id,
+        });
+        map.insert(im.id, arc.clone());
+        Some(arc)
+    })
+}
 
 /// A4 文档画布向主工作台回调的用户交互动作。
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +261,10 @@ pub fn render_doc_canvas(
     let layout = doc.layout_pages();
     let active_table = doc.active_table;
     let total_pages = layout.estimated_total_pages;
+    let header_text = doc.header_text();
+    let footer_text = doc.footer_text();
+    let notes = doc.notes();
+    let rendered_page_count = layout.pages.len();
 
     let focused_match_para = opts
         .find_matches
@@ -234,7 +279,8 @@ pub fn render_doc_canvas(
         .items_center()
         .gap(px(20.0 * zoom));
 
-    for page in &layout.pages {
+    for (page_idx, page) in layout.pages.iter().enumerate() {
+        let show_notes = !notes.is_empty() && page_idx + 1 == rendered_page_count;
         pages_stack = pages_stack.child(render_single_a4_page(
             page,
             total_pages,
@@ -242,6 +288,9 @@ pub fn render_doc_canvas(
             zoom,
             active_table,
             theme,
+            header_text,
+            footer_text,
+            if show_notes { notes } else { &[] },
             &opts,
             focused_match_para,
             on_action.clone(),
@@ -337,11 +386,11 @@ pub fn render_doc_canvas(
         .into_any_element()
 }
 
-/// 渲染单张纸张及其内部的连续段落与嵌入式表格流（严格采用 `.docx` 真实纸张尺寸、页边距与中文文档网格）。
+/// 渲染单个正文块切片（单栏整页或双栏/多栏中的其中一栏）。
 #[allow(clippy::too_many_arguments)]
-fn render_single_a4_page(
-    page: &DocPage,
-    total_pages: usize,
+fn render_blocks_column(
+    blocks: &[PageBlock],
+    col_avail_w: f32,
     setup: PageSetup,
     zoom: f32,
     active_table: Option<usize>,
@@ -349,20 +398,17 @@ fn render_single_a4_page(
     opts: &DocCanvasOptions<'_>,
     focused_match_para: Option<usize>,
     on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
-    let margins = setup.margins;
-    let paper_w = setup.width_px * zoom;
-    let paper_h = setup.height_px * zoom;
-    let pad_l = margins.left_px * zoom;
-    let pad_r = margins.right_px * zoom;
-    let pad_t = margins.top_px * zoom;
-    let pad_b = margins.bottom_px * zoom;
+) -> gpui::Div {
+    let mut col = div().flex().flex_col().flex_1().min_w_0();
+    let pt_to_px = (96.0 / 72.0) * zoom;
 
-    let mut content_col = div().flex().flex_col().w_full();
-
-    for block in &page.blocks {
+    for (idx_in_col, block) in blocks.iter().enumerate() {
         match block {
-            PageBlock::Paragraph { para, .. } => {
+            PageBlock::Paragraph {
+                para,
+                start_line_in_doc,
+                ..
+            } => {
                 let p_idx = para.index;
                 let match_count = if opts.find_query.is_empty() {
                     0
@@ -374,57 +420,167 @@ fn render_single_a4_page(
                 };
                 let is_focused_match = focused_match_para == Some(p_idx) && match_count > 0;
 
-                let pt_to_px = (96.0 / 72.0) * zoom;
                 let left_indent_px = (para.indent_left_pt + para.hanging_indent_pt) * pt_to_px;
                 let right_indent_px = para.indent_right_pt * pt_to_px;
-                let space_before_px = para.space_before_pt * pt_to_px;
+                // 页首/栏首段落折叠段前间距（与 Word / WPS 页面视图规则一致）
+                let space_before_px = if idx_in_col == 0 {
+                    0.0
+                } else {
+                    para.space_before_pt * pt_to_px
+                };
                 let space_after_px = para.space_after_pt * pt_to_px;
 
                 let mut block_wrap = div()
+                    .relative()
                     .w_full()
                     .pl(px(left_indent_px))
                     .pr(px(right_indent_px))
                     .pt(px(space_before_px))
                     .pb(px(space_after_px));
 
-                if para.page_break_before {
+                // 段落底纹与四周边框（还原引用块左灰竖线、底边分隔线与底纹）
+                if let Some(bg) = para.shading_fill {
+                    let (adapted, _) = theme.adapt_cell_fill(bg);
+                    block_wrap = block_wrap.bg(adapted);
+                }
+                if let Some((bw, bcol)) = para.border_left {
+                    block_wrap = block_wrap
+                        .border_l(px((bw * zoom).max(1.5)))
+                        .border_color(color_rgb_to_hsla(bcol))
+                        .pl(px(left_indent_px + 8.0 * zoom));
+                }
+                if let Some((bw, bcol)) = para.border_bottom {
+                    block_wrap = block_wrap
+                        .border_b(px((bw * zoom).max(1.0)))
+                        .border_color(color_rgb_to_hsla(bcol));
+                }
+                if let Some((bw, bcol)) = para.border_top {
+                    block_wrap = block_wrap
+                        .border_t(px((bw * zoom).max(1.0)))
+                        .border_color(color_rgb_to_hsla(bcol));
+                }
+                if let Some((bw, bcol)) = para.border_right {
+                    block_wrap = block_wrap
+                        .border_r(px((bw * zoom).max(1.0)))
+                        .border_color(color_rgb_to_hsla(bcol));
+                }
+
+                // 若节开启了左侧行号（`<w:lnNumType>`），在段落行左缘外侧绘制柔和行号（外层容器不裁剪水平方向）
+                if setup.show_line_numbers && setup.column_count == 1 && !para.text.is_empty() {
                     block_wrap = block_wrap.child(
                         div()
-                            .w_full()
-                            .mb(px(6.0))
+                            .absolute()
+                            .left(px(-34.0 * zoom))
+                            .top(px(space_before_px + 2.0 * zoom))
+                            .w(px(24.0 * zoom))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(1.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.subtle_panel_bg)
-                                    .text_size(px(9.5))
-                                    .text_color(theme.text_muted)
-                                    .child("分页符"),
-                            )
-                            .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle)),
+                            .justify_end()
+                            .text_size(px((9.0 * zoom).clamp(7.5, 12.0)))
+                            .text_color(theme.text_muted)
+                            .child(format!("{start_line_in_doc}")),
                     );
                 }
 
-                let para_el = render_live_paragraph(
-                    para,
-                    opts.doc_editor,
-                    match_count,
-                    is_focused_match,
-                    zoom,
-                    setup.doc_grid_line_pitch_pt,
-                    theme,
-                );
-                content_col = content_col.child(block_wrap.child(para_el));
+                let show_text = !para.text.is_empty() || para.images.is_empty();
+                if show_text {
+                    let para_el = render_live_paragraph(
+                        para,
+                        opts.doc_editor,
+                        match_count,
+                        is_focused_match,
+                        zoom,
+                        setup.doc_grid_line_pitch_pt,
+                        theme,
+                    );
+                    if let Some(ref marker) = para.list_marker {
+                        let base_pt = (para.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
+                        let marker_px = (base_pt * (96.0 / 72.0) * zoom).clamp(9.0, 48.0);
+                        let line_h = compute_word_line_height_px(
+                            base_pt,
+                            if para.line_spacing_multiple > 0.4 {
+                                para.line_spacing_multiple
+                            } else {
+                                1.0
+                            },
+                            para.line_spacing_exact_pt,
+                            para.line_spacing_at_least,
+                            para.snap_to_grid,
+                            setup.doc_grid_line_pitch_pt,
+                        ) * zoom;
+                        let ink = theme.adapt_ink_color(para.text_color, false);
+                        let mut marker_div = div()
+                            .flex_shrink_0()
+                            .pr(px(4.0 * zoom))
+                            .text_size(px(marker_px))
+                            .line_height(px(line_h))
+                            .text_color(ink)
+                            .font_family(if para.list_marker_is_bullet {
+                                "Microsoft YaHei".to_string()
+                            } else {
+                                para.font_family.clone()
+                            })
+                            .child(marker.clone());
+                        if para.bold && !para.list_marker_is_bullet {
+                            marker_div = marker_div.font_weight(FontWeight::BOLD);
+                        }
+                        block_wrap = block_wrap.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .child(marker_div)
+                                .child(div().flex_1().min_w_0().child(para_el)),
+                        );
+                    } else {
+                        block_wrap = block_wrap.child(para_el);
+                    }
+                }
+
+                // 渲染段落内嵌或锚定的图片（等比缩放至当前正文栏宽并复用 GPUI 纹理缓存）
+                if !para.images.is_empty() {
+                    let max_w = (col_avail_w - left_indent_px - right_indent_px).max(80.0);
+                    let max_h = (setup.height_px * zoom * 0.72).max(160.0);
+                    let mut img_row = div()
+                        .w_full()
+                        .my(px(4.0 * zoom))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0 * zoom));
+                    img_row = match para.alignment {
+                        TextAlignKind::Center => img_row.justify_center(),
+                        TextAlignKind::Right => img_row.justify_end(),
+                        _ => img_row.justify_start(),
+                    };
+                    for im in &para.images {
+                        if let Some(arc_img) = resolve_gpui_image(im) {
+                            let raw_w = im.width_px * zoom;
+                            let raw_h = im.height_px * zoom;
+                            let scale = (max_w / raw_w.max(1.0))
+                                .min(max_h / raw_h.max(1.0))
+                                .min(1.0);
+                            let dw = (raw_w * scale).max(16.0);
+                            let dh = (raw_h * scale).max(16.0);
+                            img_row = img_row.child(
+                                img(arc_img)
+                                    .w(px(dw))
+                                    .h(px(dh))
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        }
+                    }
+                    block_wrap = block_wrap.child(img_row);
+                }
+
+                col = col.child(block_wrap);
             }
-            PageBlock::Table { table, .. } => {
-                content_col = content_col.child(render_embedded_table(
+            PageBlock::Table {
+                table, row_range, ..
+            } => {
+                col = col.child(render_embedded_table(
                     table,
+                    row_range.clone(),
                     active_table == Some(table.table_index),
                     opts.editing_table_cell,
                     opts.table_cell_editor,
@@ -433,10 +589,114 @@ fn render_single_a4_page(
                     on_action.clone(),
                 ));
             }
+            PageBlock::TextBox { text, .. } => {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .my(px(6.0 * zoom))
+                        .p(px(10.0 * zoom))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .bg(theme.paper_bg)
+                        .text_size(px((13.0 * zoom).clamp(10.0, 22.0)))
+                        .line_height(px((20.0 * zoom).clamp(14.0, 32.0)))
+                        .text_color(theme.text_primary)
+                        .whitespace_normal()
+                        .child(text.clone()),
+                );
+            }
         }
     }
 
-    div()
+    col
+}
+
+/// 渲染单张纸张及其内部的连续段落、多栏流、页眉页脚、脚注与嵌入式表格（严格采用 `.docx` 真实纸张尺寸、页边距与中文文档网格）。
+#[allow(clippy::too_many_arguments)]
+fn render_single_a4_page(
+    page: &DocPage,
+    total_pages: usize,
+    setup: PageSetup,
+    zoom: f32,
+    active_table: Option<usize>,
+    theme: OfficeTheme,
+    header_text: Option<&str>,
+    footer_text: Option<&str>,
+    notes: &[(i32, String)],
+    opts: &DocCanvasOptions<'_>,
+    focused_match_para: Option<usize>,
+    on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let margins = setup.margins;
+    let paper_w = setup.width_px * zoom;
+    let paper_h = setup.height_px * zoom;
+    let pad_l = margins.left_px * zoom;
+    let pad_r = margins.right_px * zoom;
+    let pad_t = margins.top_px * zoom;
+    let pad_b = margins.bottom_px * zoom;
+    let body_w = (paper_w - pad_l - pad_r).max(160.0);
+
+    let body_content: AnyElement = if setup.column_count > 1 && !page.column_breaks.is_empty() {
+        let col_gap = setup.column_space_px * zoom;
+        let col_n = (page.column_breaks.len() + 1).min(setup.column_count as usize);
+        let col_w = ((body_w - col_gap * (col_n - 1) as f32) / col_n as f32).max(100.0);
+        let mut row_cols = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(col_gap));
+        let mut start = 0usize;
+        for &brk in &page.column_breaks {
+            let end = brk.min(page.blocks.len());
+            row_cols = row_cols.child(render_blocks_column(
+                &page.blocks[start..end],
+                col_w,
+                setup,
+                zoom,
+                active_table,
+                theme,
+                opts,
+                focused_match_para,
+                on_action.clone(),
+            ));
+            start = end;
+        }
+        if start < page.blocks.len() {
+            row_cols = row_cols.child(render_blocks_column(
+                &page.blocks[start..],
+                col_w,
+                setup,
+                zoom,
+                active_table,
+                theme,
+                opts,
+                focused_match_para,
+                on_action,
+            ));
+        }
+        row_cols.into_any_element()
+    } else {
+        render_blocks_column(
+            &page.blocks,
+            body_w,
+            setup,
+            zoom,
+            active_table,
+            theme,
+            opts,
+            focused_match_para,
+            on_action,
+        )
+        .into_any_element()
+    };
+
+    let footer_display = footer_text
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("— 第 {} / {} 页 —", page.page_number, total_pages));
+
+    let mut page_div = div()
         .id(("a4-page", page.page_number))
         .relative()
         .w(px(paper_w))
@@ -450,30 +710,90 @@ fn render_single_a4_page(
         .pr(px(pad_r))
         .pt(px(pad_t))
         .pb(px(pad_b))
+        .flex()
+        .flex_col()
         .child(crop_mark_corner(true, true, margins, zoom, theme))
         .child(crop_mark_corner(true, false, margins, zoom, theme))
         .child(crop_mark_corner(false, true, margins, zoom, theme))
-        .child(crop_mark_corner(false, false, margins, zoom, theme))
-        .child(content_col)
-        .child(
+        .child(crop_mark_corner(false, false, margins, zoom, theme));
+
+    if let Some(hdr) = header_text {
+        page_div = page_div.child(
             div()
                 .absolute()
-                .bottom(px((margins.bottom_px * zoom * 0.36).max(12.0)))
-                .left_0()
-                .w_full()
+                .top(px((pad_t * 0.32).clamp(6.0, 28.0)))
+                .left(px(pad_l))
+                .right(px(pad_r))
+                .pb(px(3.0 * zoom))
+                .border_b_1()
+                .border_color(theme.border_subtle)
                 .flex()
                 .justify_center()
-                .text_size(px((10.5 * zoom).clamp(9.0, 14.0)))
+                .overflow_hidden()
+                .text_size(px((9.5 * zoom).clamp(8.0, 12.5)))
                 .text_color(theme.text_muted)
-                .child(format!("— 第 {} / {} 页 —", page.page_number, total_pages)),
-        )
+                .child(hdr.to_string()),
+        );
+    }
+
+    page_div = page_div.child(
+        div()
+            .w_full()
+            .flex_1()
+            .child(body_content),
+    );
+
+    if !notes.is_empty() {
+        let mut notes_box = div()
+            .w_full()
+            .mt(px(8.0 * zoom))
+            .pt(px(6.0 * zoom))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(2.0 * zoom));
+        for (nid, ntxt) in notes.iter().take(12) {
+            notes_box = notes_box.child(
+                div()
+                    .text_size(px((9.5 * zoom).clamp(8.0, 12.5)))
+                    .line_height(px((14.0 * zoom).clamp(11.0, 19.0)))
+                    .text_color(theme.text_secondary)
+                    .whitespace_normal()
+                    .child(format!("[{nid}] {ntxt}")),
+            );
+        }
+        page_div = page_div.child(notes_box);
+    }
+
+    page_div.child(
+        div()
+            .absolute()
+            .bottom(px((margins.bottom_px * zoom * 0.32).clamp(6.0, 26.0)))
+            .left(px(pad_l))
+            .right(px(pad_r))
+            .flex()
+            .justify_center()
+            .overflow_hidden()
+            .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+            .text_color(theme.text_muted)
+            .child(footer_display),
+    )
 }
 
-/// 将单个字符级 [`DocFontSettings`] 转换为 DirectWrite 渲染片段 [`DocRenderRun`]。
-fn build_doc_render_run(
+/// 判断字符是否更适合走西文字体槽位（ASCII 字母/数字/西文标点，如 `Times New Roman`）。
+#[inline]
+fn is_latin_script_char(ch: char) -> bool {
+    ch.is_ascii() || matches!(ch as u32, 0x00A0..=0x024F)
+}
+
+/// 将单个字符级 [`DocFontSettings`] 转换为 DirectWrite 渲染片段 [`DocRenderRun`]（支持显式指定中西文字体槽位与超链接蓝字下划线）。
+fn build_doc_render_run_with_family(
     byte_start: usize,
     byte_end: usize,
     f: &DocFontSettings,
+    family_override: &str,
+    is_hyperlink: bool,
     zoom: f32,
     theme: OfficeTheme,
 ) -> DocRenderRun {
@@ -494,14 +814,17 @@ fn build_doc_render_run(
         y_shift += base_px * zoom * 0.16;
     }
 
-    let mut ink = theme.adapt_ink_color(f.text_color, false);
+    let mut ink = if is_hyperlink && f.text_color.is_none() {
+        theme.adapt_ink_color(Some(ColorRgb::from_u32_rgb(0x1D4ED8)), false)
+    } else {
+        theme.adapt_ink_color(f.text_color, false)
+    };
     if f.hidden {
         ink.a = 0.35;
     }
 
     let background_color: Option<Hsla> = f.highlight_color.to_rgb().map(|c| {
         if theme.appearance.is_dark() {
-            // 夜间模式自动柔化荧光笔亮度，保证浅色文字高可读性
             gpui::Rgba {
                 r: c.r as f32 / 255.0 * 0.55,
                 g: c.g as f32 / 255.0 * 0.55,
@@ -520,7 +843,12 @@ fn build_doc_render_run(
         }
     });
 
-    let underline = match f.underline_kind {
+    let eff_underline = if is_hyperlink && f.underline_kind == DocUnderlineKind::None {
+        DocUnderlineKind::Single
+    } else {
+        f.underline_kind
+    };
+    let underline = match eff_underline {
         DocUnderlineKind::None => None,
         DocUnderlineKind::Wave => Some(UnderlineStyle {
             color: Some(ink),
@@ -553,10 +881,10 @@ fn build_doc_render_run(
         None
     };
 
-    let family = if f.east_asia_font.trim().is_empty() {
+    let family = if family_override.trim().is_empty() {
         "SimSun".to_string()
     } else {
-        f.east_asia_font.clone()
+        family_override.to_string()
     };
     let mut gpui_font = font(family);
     if f.bold {
@@ -576,6 +904,74 @@ fn build_doc_render_run(
         underline,
         strikethrough,
         y_shift: px(y_shift),
+    }
+}
+
+/// 将一段连续文本按中西文文字体系与超链接边界拆分为独立的 DirectWrite 渲染片段（中文走 `east_asia_font`，西文走 `ascii_font`）。
+fn push_script_routed_runs(
+    out: &mut Vec<DocRenderRun>,
+    full_text: &str,
+    byte_start: usize,
+    byte_end: usize,
+    f: &DocFontSettings,
+    hyperlinks: &[(usize, usize)],
+    zoom: f32,
+    theme: OfficeTheme,
+) {
+    if byte_start >= byte_end || byte_end > full_text.len() {
+        return;
+    }
+    let slice = &full_text[byte_start..byte_end];
+    let ea = if f.east_asia_font.trim().is_empty() {
+        "SimSun"
+    } else {
+        f.east_asia_font.as_str()
+    };
+    let asc = if f.ascii_font.trim().is_empty() {
+        ea
+    } else {
+        f.ascii_font.as_str()
+    };
+    let split_scripts = !ea.eq_ignore_ascii_case(asc);
+    let in_link = |pos: usize| hyperlinks.iter().any(|&(s, e)| pos >= s && pos < e);
+
+    let mut seg_start = 0usize;
+    let mut seg_is_latin: Option<bool> = None;
+    let mut seg_is_link: Option<bool> = None;
+
+    for (rel, ch) in slice.char_indices() {
+        let abs = byte_start + rel;
+        let is_lat = split_scripts && is_latin_script_char(ch);
+        let is_lnk = in_link(abs);
+        if let (Some(prev_lat), Some(prev_lnk)) = (seg_is_latin, seg_is_link) {
+            if prev_lat != is_lat || prev_lnk != is_lnk {
+                let fam = if prev_lat { asc } else { ea };
+                out.push(build_doc_render_run_with_family(
+                    byte_start + seg_start,
+                    abs,
+                    f,
+                    fam,
+                    prev_lnk,
+                    zoom,
+                    theme,
+                ));
+                seg_start = rel;
+            }
+        }
+        seg_is_latin = Some(is_lat);
+        seg_is_link = Some(is_lnk);
+    }
+    if seg_start < slice.len() {
+        let fam = if seg_is_latin.unwrap_or(false) { asc } else { ea };
+        out.push(build_doc_render_run_with_family(
+            byte_start + seg_start,
+            byte_end,
+            f,
+            fam,
+            seg_is_link.unwrap_or(false),
+            zoom,
+            theme,
+        ));
     }
 }
 
@@ -608,7 +1004,12 @@ fn render_live_paragraph(
         .line_spacing_exact_pt
         .filter(|_| !para.line_spacing_at_least)
         .map(|pt| px((pt * (96.0 / 72.0) * zoom).clamp(base_font_px * 0.9, 240.0)));
-    let first_indent_px = (para.first_line_indent_pt * (96.0 / 72.0) * zoom).max(0.0);
+    // 带列表前缀（项目符号/多级编号）时，前缀已占首行引导位，不再对正文叠加首行缩进以免出现大段空白
+    let first_indent_px = if para.list_marker.is_some() {
+        0.0
+    } else {
+        (para.first_line_indent_pt * (96.0 / 72.0) * zoom).max(0.0)
+    };
     let justify = para.alignment == TextAlignKind::Justify;
     let text_align = match para.alignment {
         TextAlignKind::Center => TextAlign::Center,
@@ -621,17 +1022,33 @@ fn render_live_paragraph(
         final_ink.a = 0.35;
     }
 
-    let render_runs: Vec<DocRenderRun> = if !para.runs.is_empty() {
-        para.runs
-            .iter()
-            .map(|r| build_doc_render_run(r.byte_start, r.byte_end, &r.font, zoom, theme))
-            .collect()
+    let mut render_runs: Vec<DocRenderRun> = Vec::with_capacity(para.runs.len().max(1) * 2);
+    if !para.runs.is_empty() {
+        for r in &para.runs {
+            push_script_routed_runs(
+                &mut render_runs,
+                &para.text,
+                r.byte_start,
+                r.byte_end,
+                &r.font,
+                &para.hyperlink_ranges,
+                zoom,
+                theme,
+            );
+        }
     } else if !para.text.is_empty() {
         let f = para.to_font_settings();
-        vec![build_doc_render_run(0, para.text.len(), &f, zoom, theme)]
-    } else {
-        Vec::new()
-    };
+        push_script_routed_runs(
+            &mut render_runs,
+            &para.text,
+            0,
+            para.text.len(),
+            &f,
+            &para.hyperlink_ranges,
+            zoom,
+            theme,
+        );
+    }
 
     let mut container = div()
         .relative()
@@ -708,9 +1125,11 @@ fn render_live_paragraph(
     container
 }
 
-/// 渲染嵌入式 Word 表格（含表头浅蓝底色、细边框、无边框点击编辑单元格、右键菜单与表格微工具条）。
+/// 渲染嵌入式 Word 表格（支持跨页行区间拆分、真实列宽与 `gridSpan` 合并、原文档底纹与边框、单元格内嵌图片及无边框行内编辑）。
+#[allow(clippy::too_many_arguments)]
 fn render_embedded_table(
     table: &TableView,
+    row_range: Range<usize>,
     is_active: bool,
     editing_cell: Option<(usize, usize, usize)>,
     editor: &Entity<PlumeTextInput>,
@@ -721,6 +1140,9 @@ fn render_embedded_table(
     let t_idx = table.table_index;
     let row_count = table.rows.len();
     let col_count = table.rows.first().map(Vec::len).unwrap_or(0);
+    let r_start = row_range.start.min(row_count);
+    let r_end = row_range.end.min(row_count);
+    let total_grid_pt: f32 = table.col_widths_pt.iter().copied().sum();
 
     let on_add_row = on_action.clone();
     let on_del_row = on_action.clone();
@@ -836,52 +1258,113 @@ fn render_embedded_table(
                 ),
         );
 
+    let default_cell_style = TableCellView::default();
     let mut grid = div()
         .w_full()
-        .border_1()
-        .border_color(if is_active {
-            theme.accent
-        } else {
-            theme.border_subtle
+        .when(is_active, |d| d.border_1().border_color(theme.accent))
+        .when(!is_active && table.has_explicit_borders, |d| {
+            d.border_1().border_color(theme.border_subtle)
         })
-        .rounded(px(2.0))
         .overflow_hidden()
         .flex()
         .flex_col();
 
-    for (r_idx, row) in table.rows.iter().enumerate() {
-        let is_header = r_idx == 0;
-        let mut row_div = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .when(r_idx > 0, |d| d.border_t_1().border_color(theme.border_subtle))
-            .when(is_header, |d| d.bg(theme.subtle_panel_bg));
+    for r_idx in r_start..r_end {
+        let Some(row) = table.rows.get(r_idx) else {
+            continue;
+        };
+        let row_styles = table.cell_styles.get(r_idx);
+        let mut row_div = div().w_full().flex().flex_row().items_stretch();
+        let mut grid_cursor = 0usize;
 
         for (c_idx, cell_text) in row.iter().enumerate() {
+            let cell_st = row_styles
+                .and_then(|rs| rs.get(c_idx))
+                .unwrap_or(&default_cell_style);
+            let span = cell_st.grid_span.max(1) as usize;
+            let weight = if total_grid_pt > 10.0 && grid_cursor < table.col_widths_pt.len() {
+                let s: f32 = table
+                    .col_widths_pt
+                    .iter()
+                    .skip(grid_cursor)
+                    .take(span)
+                    .copied()
+                    .sum();
+                s.max(18.0)
+            } else if let Some(wpt) = cell_st.width_pt {
+                wpt.max(18.0)
+            } else {
+                (span as f32) * 100.0
+            };
+            grid_cursor += span;
+
             let is_cell_editing = editing_cell == Some((t_idx, r_idx, c_idx));
             let on_cell_click = on_action.clone();
             let on_cell_rclick = on_action.clone();
             let cell_id = t_idx * 100_000 + r_idx * 1000 + c_idx;
+            let font_px = (cell_st.font_size_pt * (96.0 / 72.0) * zoom).clamp(9.0, 26.0);
+            let text_color = theme.adapt_ink_color(cell_st.text_color, false);
 
-            let cell_box = div()
+            let mut cell_box = div()
                 .id(("doc-tbl-cell", cell_id))
-                .flex_1()
+                .flex_grow(weight)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
                 .min_w_0()
-                .min_h(px(28.0 * zoom))
-                .px(px(8.0 * zoom))
-                .py(px(5.0 * zoom))
-                .when(c_idx > 0, |d| d.border_l_1().border_color(theme.border_subtle))
+                .min_h(px(16.0 * zoom))
+                .px(px(4.0 * zoom))
+                .py(px(1.5 * zoom))
                 .flex()
-                .items_center()
-                .text_size(px((12.5 * zoom).clamp(10.0, 22.0)))
-                .when(is_header, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                })
-                .when(!is_header, |d| d.text_color(theme.text_primary))
-                .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, w, cx| {
+                .flex_col()
+                .justify_center()
+                .text_size(px(font_px))
+                .line_height(px(font_px * 1.28))
+                .text_color(text_color);
+
+            if cell_st.bold {
+                cell_box = cell_box.font_weight(FontWeight::BOLD);
+            }
+            if let Some(bg) = cell_st.shading_fill {
+                let (adapted, _) = theme.adapt_cell_fill(bg);
+                cell_box = cell_box.bg(adapted);
+            }
+            // 按单元格真实边框（不强行画无边框表的黑线；纵向合并延续格隐藏顶边框以形成视觉合并）
+            let has_top =
+                !cell_st.v_merge_continue && cell_st.borders.top.style != BorderLineStyle::None;
+            let has_left = cell_st.borders.left.style != BorderLineStyle::None;
+            let has_right = cell_st.borders.right.style != BorderLineStyle::None;
+            let has_bottom = cell_st.borders.bottom.style != BorderLineStyle::None;
+            if has_top && r_idx > r_start {
+                let c = cell_st
+                    .borders
+                    .top
+                    .color
+                    .map(color_rgb_to_hsla)
+                    .unwrap_or(theme.border_subtle.into());
+                cell_box = cell_box.border_t_1().border_color(c);
+            }
+            if has_left && c_idx > 0 {
+                let c = cell_st
+                    .borders
+                    .left
+                    .color
+                    .map(color_rgb_to_hsla)
+                    .unwrap_or(theme.border_subtle.into());
+                cell_box = cell_box.border_l_1().border_color(c);
+            }
+            if !table.has_explicit_borders && is_active {
+                if r_idx > r_start && !cell_st.v_merge_continue {
+                    cell_box = cell_box.border_t_1().border_color(theme.border_subtle);
+                }
+                if c_idx > 0 {
+                    cell_box = cell_box.border_l_1().border_color(theme.border_subtle);
+                }
+            }
+            let _ = (has_right, has_bottom);
+
+            cell_box = cell_box.on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
                     w.prevent_default();
                     on_cell_rclick(
@@ -889,7 +1372,8 @@ fn render_embedded_table(
                         w,
                         cx,
                     );
-                });
+                },
+            );
 
             let cell_el = if is_cell_editing {
                 cell_box
@@ -902,6 +1386,42 @@ fn render_embedded_table(
                     })
                     .child(editor.clone())
             } else {
+                let mut content = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0 * zoom));
+                content = match cell_st.alignment {
+                    TextAlignKind::Center => content.items_center().text_center(),
+                    TextAlignKind::Right => content.items_end().text_right(),
+                    _ => content.items_start().text_left(),
+                };
+                for im in &cell_st.images {
+                    if let Some(arc_img) = resolve_gpui_image(im) {
+                        let dw = (im.width_px * zoom).clamp(16.0, 220.0);
+                        let dh = (im.height_px * zoom).clamp(16.0, 220.0);
+                        content = content.child(
+                            img(arc_img)
+                                .w(px(dw))
+                                .h(px(dh))
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    }
+                }
+                if !cell_text.is_empty() || cell_st.images.is_empty() {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(if cell_text.is_empty() {
+                                " ".to_string()
+                            } else {
+                                cell_text.clone()
+                            }),
+                    );
+                }
                 cell_box
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, w, cx| {
@@ -913,17 +1433,7 @@ fn render_embedded_table(
                             cx,
                         );
                     })
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(if cell_text.is_empty() {
-                                " ".to_string()
-                            } else {
-                                cell_text.clone()
-                            }),
-                    )
+                    .child(content)
             };
 
             row_div = row_div.child(cell_el);
@@ -931,12 +1441,13 @@ fn render_embedded_table(
         grid = grid.child(row_div);
     }
 
-    // 仅当用户激活或正在编辑该表格时显示紧凑微工具条，浏览/编辑正文时保持纯白 A4 纸面所见即所得
-    let show_toolbar = is_active || editing_cell.is_some_and(|(et, _, _)| et == t_idx);
+    // 仅当用户激活或正在编辑该表格（且位于表格首分片）时显示紧凑微工具条，浏览/编辑正文时保持纯白纸面所见即所得
+    let show_toolbar = r_start == 0
+        && (is_active || editing_cell.is_some_and(|(et, _, _)| et == t_idx));
 
     div()
         .w_full()
-        .my(px(8.0 * zoom))
+        .my(px(4.0 * zoom))
         .flex()
         .flex_col()
         .when(show_toolbar, |d| d.child(toolbar))

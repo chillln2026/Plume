@@ -1,5 +1,6 @@
 //! Word 文档可撤销命令集与面向上层 UI 的 [`WordDocument`] 控制器。
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -237,10 +238,26 @@ pub struct WordDocument {
     pub page_height_px: f32,
     /// 中文文档网格行跨度（磅，从 `<w:docGrid w:linePitch>` 读取）。
     pub doc_grid_line_pitch_pt: Option<f32>,
+    /// 节分栏数（默认 `1` 栏，支持 `1..=4`）。
+    pub column_count: u8,
+    /// 分栏间距（像素）。
+    pub column_space_px: f32,
+    /// 是否显示左侧行号。
+    pub show_line_numbers: bool,
+    /// 主节页眉文本缓存。
+    header_text: Option<String>,
+    /// 主节页脚文本缓存。
+    footer_text: Option<String>,
+    /// 文档脚注与尾注条目缓存。
+    notes: Vec<(i32, String)>,
     /// 懒分页当前已展开排版的页数上限（首屏优先排版前 4 页，滚动按需增量扩展）。
     pub rendered_page_limit: usize,
     /// 非撤销栈格式/表格结构变更脏标记（确保仅修改格式或插表后退出同样触发未保存提示）。
     format_dirty: bool,
+    /// 正文块快照缓存（避免每帧绘制重复走全文档 OOXML 样式继承解析）。
+    body_blocks_cache: RefCell<Option<Vec<BodyBlockView>>>,
+    /// 按 `(rendered_page_limit, PageSetup)` 键化的懒分页布局缓存。
+    layout_cache: RefCell<Option<(usize, PageSetup, LazyPageLayout)>>,
 }
 
 impl WordDocument {
@@ -272,6 +289,9 @@ impl WordDocument {
 
     fn from_state(state: WordState, title: String, file_path: Option<PathBuf>) -> Self {
         let setup = state.page_setup();
+        let header_text = state.header_text();
+        let footer_text = state.footer_text();
+        let notes = state.notes();
         Self {
             state,
             undo_stack: UndoStack::new(500),
@@ -285,9 +305,42 @@ impl WordDocument {
             page_width_px: setup.width_px,
             page_height_px: setup.height_px,
             doc_grid_line_pitch_pt: setup.doc_grid_line_pitch_pt,
+            column_count: setup.column_count,
+            column_space_px: setup.column_space_px,
+            show_line_numbers: setup.show_line_numbers,
+            header_text,
+            footer_text,
+            notes,
             rendered_page_limit: 4,
             format_dirty: false,
+            body_blocks_cache: RefCell::new(None),
+            layout_cache: RefCell::new(None),
         }
+    }
+
+    /// 清除正文视图与懒分页布局缓存（任何文档内容/样式/表格修改后调用）。
+    #[inline]
+    pub fn invalidate_layout_cache(&self) {
+        *self.body_blocks_cache.borrow_mut() = None;
+        *self.layout_cache.borrow_mut() = None;
+    }
+
+    /// 返回缓存的主节页眉纯文本。
+    #[inline]
+    pub fn header_text(&self) -> Option<&str> {
+        self.header_text.as_deref()
+    }
+
+    /// 返回缓存的主节页脚纯文本。
+    #[inline]
+    pub fn footer_text(&self) -> Option<&str> {
+        self.footer_text.as_deref()
+    }
+
+    /// 返回缓存的文档脚注与尾注条目列表。
+    #[inline]
+    pub fn notes(&self) -> &[(i32, String)] {
+        &self.notes
     }
 
     /// 切换页面页边距预设并同步写回 `.docx` 底层 `<w:sectPr><w:pgMar>`。
@@ -295,15 +348,19 @@ impl WordDocument {
         self.page_margins = margins;
         self.state.set_page_margins(margins);
         self.format_dirty = true;
+        *self.layout_cache.borrow_mut() = None;
     }
 
-    /// 返回当前生效的完整页面配置（纸张尺寸、页边距与文档网格）。
+    /// 返回当前生效的完整页面配置（纸张尺寸、页边距、多栏、行号与文档网格）。
     pub fn effective_page_setup(&self) -> PageSetup {
         PageSetup {
             width_px: self.page_width_px,
             height_px: self.page_height_px,
             margins: self.page_margins,
             doc_grid_line_pitch_pt: self.doc_grid_line_pitch_pt,
+            column_count: self.column_count,
+            column_space_px: self.column_space_px,
+            show_line_numbers: self.show_line_numbers,
         }
     }
 
@@ -352,7 +409,9 @@ impl WordDocument {
             new_runs,
             fallback_font,
         };
-        self.undo_stack.execute(Box::new(cmd), &mut self.state)
+        let res = self.undo_stack.execute(Box::new(cmd), &mut self.state);
+        self.invalidate_layout_cache();
+        res
     }
 
     /// 跨段落连续范围替换（统一承载整篇文档打字、跨段删除、Enter 分段、Backspace/Delete 合并与多行粘贴，完整保留富文本 Run 与原子 Ctrl+Z 撤销）。
@@ -407,6 +466,7 @@ impl WordDocument {
                     fallback_font,
                 };
                 self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+                self.invalidate_layout_cache();
             }
             self.active_paragraph = start.para;
             return Ok(new_cursor);
@@ -499,6 +559,7 @@ impl WordDocument {
             inserted_tail_snaps,
         };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
         self.active_paragraph = new_cursor
             .para
             .min(self.state.paragraph_count().saturating_sub(1));
@@ -642,6 +703,7 @@ impl WordDocument {
                 changes,
             };
             let _ = self.undo_stack.execute(Box::new(cmd), &mut self.state);
+            self.invalidate_layout_cache();
         }
     }
 
@@ -657,6 +719,7 @@ impl WordDocument {
             .execute(Box::new(cmd), &mut self.state)
             .is_ok()
         {
+            self.invalidate_layout_cache();
             self.active_paragraph =
                 (self.active_paragraph + 1).min(self.state.paragraph_count().saturating_sub(1));
         }
@@ -676,6 +739,7 @@ impl WordDocument {
             old_text,
         };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
         self.active_paragraph = idx.min(self.state.paragraph_count().saturating_sub(1));
         Ok(true)
     }
@@ -827,6 +891,7 @@ impl WordDocument {
         }
         let cmd = BatchReplaceTextCmd { changes };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
         Ok(!all_already)
     }
 
@@ -839,6 +904,7 @@ impl WordDocument {
             .insert_table_after_paragraph(self.active_paragraph, rows, cols);
         self.active_table = Some(idx);
         self.format_dirty = true;
+        self.invalidate_layout_cache();
         idx
     }
 
@@ -862,20 +928,22 @@ impl WordDocument {
             old_text,
             new_text,
         };
-        self.undo_stack.execute(Box::new(cmd), &mut self.state)
+        let res = self.undo_stack.execute(Box::new(cmd), &mut self.state);
+        self.invalidate_layout_cache();
+        res
     }
 
     /// 为指定表格追加一行。
     pub fn add_row_to_table(&mut self, table_index: usize) -> PlumeResult<usize> {
         let res = self.state.add_table_row(table_index)?;
         self.format_dirty = true;
+        self.invalidate_layout_cache();
         Ok(res)
     }
 
     /// 删除指定表格末行。
     pub fn remove_last_row_from_table(&mut self, table_index: usize) -> PlumeResult<bool> {
         let cur = self
-            .state
             .body_blocks_view()
             .into_iter()
             .find_map(|b| match b {
@@ -889,6 +957,7 @@ impl WordDocument {
         let ok = self.state.remove_table_row(table_index, cur - 1)?;
         if ok {
             self.format_dirty = true;
+            self.invalidate_layout_cache();
         }
         Ok(ok)
     }
@@ -897,6 +966,7 @@ impl WordDocument {
     pub fn add_col_to_table(&mut self, table_index: usize) -> PlumeResult<()> {
         self.state.add_table_column(table_index)?;
         self.format_dirty = true;
+        self.invalidate_layout_cache();
         Ok(())
     }
 
@@ -905,6 +975,7 @@ impl WordDocument {
         let ok = self.state.remove_table(table_index);
         if ok {
             self.format_dirty = true;
+            self.invalidate_layout_cache();
             if self.active_table == Some(table_index) {
                 self.active_table = None;
             }
@@ -946,15 +1017,25 @@ impl WordDocument {
         }
         let cmd = BatchReplaceTextCmd { changes };
         self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
         Ok(count)
     }
 
     // ==================== 懒分页与状态查询 ====================
 
-    /// 按需懒分页计算（默认渲染至 `rendered_page_limit` 页，严格采用文档真实纸张、页边距与文档网格）。
+    /// 按需懒分页计算（命中缓存零重算，严格采用文档真实纸张、页边距、多栏与文档网格）。
     pub fn layout_pages(&self) -> LazyPageLayout {
-        let blocks = self.state.body_blocks_view();
-        paginate_lazy_with_setup(&blocks, self.effective_page_setup(), self.rendered_page_limit)
+        let setup = self.effective_page_setup();
+        if let Some((lim, cached_setup, ref layout)) = *self.layout_cache.borrow()
+            && lim == self.rendered_page_limit
+            && cached_setup == setup
+        {
+            return layout.clone();
+        }
+        let blocks = self.body_blocks_view();
+        let layout = paginate_lazy_with_setup(&blocks, setup, self.rendered_page_limit);
+        *self.layout_cache.borrow_mut() = Some((self.rendered_page_limit, setup, layout.clone()));
+        layout
     }
 
     /// 向后按需扩展懒分页窗口（每次增量排版 4 页）。
@@ -976,6 +1057,7 @@ impl WordDocument {
     /// 撤销上一步编辑。
     pub fn undo(&mut self) -> Result<Option<String>> {
         let res = self.undo_stack.undo(&mut self.state)?;
+        self.invalidate_layout_cache();
         self.active_paragraph = self
             .active_paragraph
             .min(self.state.paragraph_count().saturating_sub(1));
@@ -985,6 +1067,7 @@ impl WordDocument {
     /// 重做上一步撤销的编辑。
     pub fn redo(&mut self) -> Result<Option<String>> {
         let res = self.undo_stack.redo(&mut self.state)?;
+        self.invalidate_layout_cache();
         self.active_paragraph = self
             .active_paragraph
             .min(self.state.paragraph_count().saturating_sub(1));
@@ -1006,14 +1089,25 @@ impl WordDocument {
         self.undo_stack.is_dirty() || self.format_dirty
     }
 
-    /// 获取全部段落渲染视图。
+    /// 获取全部段落渲染视图（优先复用正文块缓存避免重复样式继承计算）。
     pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
-        self.state.paragraphs_view()
+        self.body_blocks_view()
+            .into_iter()
+            .filter_map(|b| match b {
+                BodyBlockView::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// 获取有序正文块（段落 + 表格）渲染视图。
+    /// 获取有序正文块（段落 + 表格 + 文本框）渲染视图（带惰性缓存）。
     pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
-        self.state.body_blocks_view()
+        if let Some(ref cached) = *self.body_blocks_cache.borrow() {
+            return cached.clone();
+        }
+        let blocks = self.state.body_blocks_view();
+        *self.body_blocks_cache.borrow_mut() = Some(blocks.clone());
+        blocks
     }
 
     /// 获取实时文档统计。

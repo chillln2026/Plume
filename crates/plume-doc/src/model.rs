@@ -1,15 +1,22 @@
 //! 基于 `rdocx` 的 Word 文档底层状态、富文本段落属性、嵌入式表格与查找替换模型（严禁向 UI 层暴露第三方类型）。
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 
-use plume_core::{ColorRgb, PlumeError, PlumeResult};
+use plume_core::{BorderEdge, BorderLineStyle, Borders, ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
+use rdocx::paragraph::ParagraphBorderEdge;
+use rdocx::run::{BreakKind, RunItemRef};
+use rdocx::table::{CellBorderEdge, TableBorderEdge, TableBorderRef, VMerge};
 use rdocx::{
     Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, CT_RPr,
-    Document as RdocxDoc, Length as RdocxLength, ParagraphRef, RunFontSlot as RdocxFontSlot,
-    ST_DocGrid, TableRef, UnderlineStyle as RdocxUnderlineStyle,
+    Document as RdocxDoc, Length as RdocxLength, ListLevelSuffix, ParagraphRef,
+    RunFontSlot as RdocxFontSlot, ST_DocGrid, StoryKind, TableRef,
+    UnderlineStyle as RdocxUnderlineStyle,
 };
+use rustc_hash::FxHashMap;
 
 /// Word 段落内置样式类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -506,15 +513,15 @@ impl PageMargins {
         };
         Self {
             label,
-            top_px: top_px.clamp(18.0, 260.0),
-            bottom_px: bottom_px.clamp(18.0, 260.0),
-            left_px: left_px.clamp(18.0, 260.0),
-            right_px: right_px.clamp(18.0, 260.0),
+            top_px: top_px.clamp(0.0, 260.0),
+            bottom_px: bottom_px.clamp(0.0, 260.0),
+            left_px: left_px.clamp(0.0, 260.0),
+            right_px: right_px.clamp(0.0, 260.0),
         }
     }
 }
 
-/// 从 `.docx` 节属性（`<w:sectPr>`）提取的完整页面纸张、页边距与中文文档网格配置。
+/// 从 `.docx` 节属性（`<w:sectPr>`）提取的完整页面纸张、页边距、分栏、行号与中文文档网格配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageSetup {
     /// 纸张逻辑像素宽度（96 DPI，标准 A4 = `794px`）。
@@ -525,6 +532,12 @@ pub struct PageSetup {
     pub margins: PageMargins,
     /// 文档网格行跨度（磅，`w:docGrid w:linePitch`，中文 Word/WPS A4 默认 `15.6pt`）。
     pub doc_grid_line_pitch_pt: Option<f32>,
+    /// 节分栏数（`<w:cols w:num>`，默认 `1` 栏，支持 `1..=4` 栏）。
+    pub column_count: u8,
+    /// 分栏间距（逻辑像素，默认 `24px`）。
+    pub column_space_px: f32,
+    /// 是否开启左侧行号显示（`<w:lnNumType>`）。
+    pub show_line_numbers: bool,
 }
 
 impl Default for PageSetup {
@@ -534,8 +547,68 @@ impl Default for PageSetup {
             height_px: 1123.0,
             margins: PageMargins::NORMAL,
             doc_grid_line_pitch_pt: None,
+            column_count: 1,
+            column_space_px: 24.0,
+            show_line_numbers: false,
         }
     }
+}
+
+/// 内嵌图片二进制格式（通过魔数嗅探，供 GPU 画布解码缓存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DocImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Svg,
+    Unknown,
+}
+
+impl DocImageFormat {
+    /// 根据图片文件头魔数自动识别格式。
+    pub fn sniff(bytes: &[u8]) -> Self {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Self::Png
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            Self::Jpeg
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Self::Gif
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            Self::Webp
+        } else if bytes.starts_with(b"BM") {
+            Self::Bmp
+        } else if bytes
+            .iter()
+            .take(128)
+            .copied()
+            .collect::<Vec<_>>()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"<svg"))
+        {
+            Self::Svg
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// 面向 GPU 画布渲染的内嵌/浮动图片快照（使用 `Arc<Vec<u8>>` 零拷贝共享字节流）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocImageView {
+    /// 基于关系 ID 与字节指纹生成的稳定缓存键（供 GPUI 纹理缓存复用）。
+    pub id: u64,
+    /// 目标逻辑渲染宽度（96 DPI 像素）。
+    pub width_px: f32,
+    /// 目标逻辑渲染高度（96 DPI 像素）。
+    pub height_px: f32,
+    /// 图片名称或替代描述文本。
+    pub alt_text: String,
+    /// 原始压缩图片字节流。
+    pub bytes: Arc<Vec<u8>>,
+    /// 嗅探到的图片格式。
+    pub format: DocImageFormat,
 }
 
 impl Default for PageMargins {
@@ -646,6 +719,23 @@ pub struct ParagraphView {
     pub keep_together: bool,
     /// 是否段前强制分页。
     pub page_break_before: bool,
+    /// 是否段末含行内硬分页符（`<w:br w:type="page"/>`），触发下一块起新页。
+    pub page_break_after: bool,
+    /// OOXML 自动多级编号或项目符号前缀（如 `"1.1 "`、`"1) "`、`"• "`）。
+    pub list_marker: Option<String>,
+    /// 列表前缀是否为项目符号。
+    pub list_marker_is_bullet: bool,
+    /// 段落内嵌或锚定的图片列表。
+    pub images: Vec<DocImageView>,
+    /// 段落四周边框（线宽 px, 颜色），如引用块左灰竖线。
+    pub border_left: Option<(f32, ColorRgb)>,
+    pub border_right: Option<(f32, ColorRgb)>,
+    pub border_top: Option<(f32, ColorRgb)>,
+    pub border_bottom: Option<(f32, ColorRgb)>,
+    /// 段落底纹填充色（`<w:shd>`）。
+    pub shading_fill: Option<ColorRgb>,
+    /// 段内超链接字节区间列表（用于蓝色下划线渲染）。
+    pub hyperlink_ranges: Vec<(usize, usize)>,
     /// 中文避头尾控制。
     pub kinsoku: bool,
     /// 允许西文在单词中间换行。
@@ -764,8 +854,50 @@ impl ParagraphView {
     }
 }
 
+/// 单个 Word 表格单元格的样式与合并元数据。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableCellView {
+    /// 水平合并列跨度（`w:gridSpan`，默认 `1`）。
+    pub grid_span: u32,
+    /// 是否属于纵向合并的延续单元格（`w:vMerge` Continue）。
+    pub v_merge_continue: bool,
+    /// 单元格显式宽度（磅）。
+    pub width_pt: Option<f32>,
+    /// 单元格底纹填充色（`<w:shd>`）。
+    pub shading_fill: Option<ColorRgb>,
+    /// 单元格四周边框。
+    pub borders: Borders,
+    /// 单元格主对齐方式。
+    pub alignment: TextAlignKind,
+    /// 单元格首段是否加粗。
+    pub bold: bool,
+    /// 单元格主字号（磅）。
+    pub font_size_pt: f32,
+    /// 单元格文字颜色。
+    pub text_color: Option<ColorRgb>,
+    /// 单元格内嵌图片列表。
+    pub images: Vec<DocImageView>,
+}
+
+impl Default for TableCellView {
+    fn default() -> Self {
+        Self {
+            grid_span: 1,
+            v_merge_continue: false,
+            width_pt: None,
+            shading_fill: None,
+            borders: Borders::default(),
+            alignment: TextAlignKind::Left,
+            bold: false,
+            font_size_pt: 10.0,
+            text_color: None,
+            images: Vec::new(),
+        }
+    }
+}
+
 /// 面向 GPU 纸张画布的嵌入式 Word 表格只读渲染快照。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableView {
     /// 表格序号（从 0 开始，与 `WordState::table_mut` 一致）。
     pub table_index: usize,
@@ -773,15 +905,23 @@ pub struct TableView {
     pub body_slot: usize,
     /// 二维单元格文本矩阵（行 × 列）。
     pub rows: Vec<Vec<String>>,
+    /// 网格列宽列表（磅，来自 `<w:tblGrid>`）。
+    pub col_widths_pt: Vec<f32>,
+    /// 与 `rows` 对应的二维单元格样式/合并/边框/图片矩阵。
+    pub cell_styles: Vec<Vec<TableCellView>>,
+    /// 表格是否显式声明了可见边框（无边框布局表不再强制画深边框）。
+    pub has_explicit_borders: bool,
 }
 
-/// 文档正文有序流块（精确保持段落与表格在原 `.docx` 中的穿插顺序）。
+/// 文档正文有序流块（精确保持段落、表格与文本框在原 `.docx` 中的穿插顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BodyBlockView {
     /// 文本段落块。
     Paragraph(ParagraphView),
     /// 嵌入式表格块。
     Table(TableView),
+    /// 独立浮动文本框块（如封面/证书/文本框文档中的 `<w:txbxContent>`）。
+    TextBox { text: String },
 }
 
 /// 查找命中结果条目。
@@ -1123,20 +1263,92 @@ impl WordState {
             .map(|tw| tw.0 as f32 / 15.0)
             .unwrap_or(PageMargins::NORMAL.right_px);
 
+        // 按 ECMA-376 §17.6.5：仅当 w:docGrid/@w:type 显式设为 lines / linesAndChars / snapToChars 时启用行网格吸附；
+        // 缺省 type（None）或 default 不强制将行距向上吸附到网格
         let doc_grid_line_pitch_pt = sp.doc_grid.as_ref().and_then(|grid| {
-            if matches!(grid.grid_type, Some(ST_DocGrid::Default)) {
+            if !matches!(
+                grid.grid_type,
+                Some(ST_DocGrid::Lines | ST_DocGrid::LinesAndChars | ST_DocGrid::SnapToChars)
+            ) {
                 return None;
             }
             let pitch_tw = grid.line_pitch?.0;
             (pitch_tw > 0).then(|| (pitch_tw as f32 / 20.0).clamp(8.0, 72.0))
         });
 
+        let (column_count, column_space_px) = self
+            .inner
+            .section(0)
+            .and_then(|s| s.columns())
+            .map(|(cnt, space)| {
+                let c = cnt.clamp(1, 4) as u8;
+                let sp_px = ((space.to_inches() as f32) * 96.0).clamp(8.0, 96.0);
+                (c, sp_px)
+            })
+            .unwrap_or((1, 24.0));
+
+        let show_line_numbers = self
+            .inner
+            .section(0)
+            .and_then(|s| s.line_numbers())
+            .is_some();
+
         PageSetup {
             width_px,
             height_px,
             margins: PageMargins::from_px(top_px, bottom_px, left_px, right_px),
             doc_grid_line_pitch_pt,
+            column_count,
+            column_space_px,
+            show_line_numbers,
         }
+    }
+
+    /// 读取文档主节页眉纯文本（无页眉或仅空白时返回 `None`）。
+    pub fn header_text(&self) -> Option<String> {
+        self.inner
+            .header_text()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 读取文档主节页脚纯文本（无页脚或仅空白时返回 `None`）。
+    pub fn footer_text(&self) -> Option<String> {
+        self.inner
+            .footer_text()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 读取文档全部脚注与尾注条目 `(编号, 文本)`（对长文档避免全量 XML 故事重扫描以保持毫秒级打开）。
+    pub fn notes(&self) -> Vec<(i32, String)> {
+        let mut out: Vec<(i32, String)> = self
+            .inner
+            .footnotes()
+            .into_iter()
+            .filter(|(_, txt)| !txt.trim().is_empty())
+            .collect();
+        if self.inner.paragraph_count() <= 30
+            && let Ok(stories) = self.inner.other_story_texts()
+        {
+            let mut en_id = 1i32;
+            for st in stories {
+                if st.story.kind() == StoryKind::Endnote {
+                    let joined: String = st
+                        .items
+                        .iter()
+                        .map(|it| it.text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !joined.is_empty() {
+                        out.push((en_id, joined));
+                        en_id += 1;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// 将用户在界面切换的页边距同步写入底层 OOXML `<w:sectPr><w:pgMar>`（保存 `.docx` 时持久化生效）。
@@ -1962,14 +2174,28 @@ impl WordState {
     pub fn paragraph_view(&self, para_index: usize) -> Option<ParagraphView> {
         let slot = self.body_slot_for_paragraph(para_index).unwrap_or(para_index);
         let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
-        self.inner
-            .paragraph(para_index)
-            .map(|p| build_paragraph_view(&self.inner, para_index, slot, &p, grid_pitch))
+        let mut style_cache = StyleResolveCache::default();
+        let mut img_cache = ImageBytesCache::default();
+        self.inner.paragraph(para_index).map(|p| {
+            build_paragraph_view(
+                &self.inner,
+                para_index,
+                slot,
+                &p,
+                grid_pitch,
+                &mut style_cache,
+                &mut img_cache,
+                None,
+            )
+        })
     }
 
-    /// 生成全部段落的只读渲染视图快照列表。
+    /// 生成全部段落的只读渲染视图快照列表（含样式继承缓存、自动多级编号、行内分页符与内嵌图片）。
     pub fn paragraphs_view(&self) -> Vec<ParagraphView> {
         let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
+        let mut style_cache = StyleResolveCache::default();
+        let mut img_cache = ImageBytesCache::default();
+        let mut num_tracker = NumberingTracker::new(&self.inner);
         let mut out = Vec::new();
         let mut p_idx = 0usize;
         for (slot, item) in self.inner.body_items().enumerate() {
@@ -1980,6 +2206,9 @@ impl WordState {
                     slot,
                     &p,
                     grid_pitch,
+                    &mut style_cache,
+                    &mut img_cache,
+                    Some(&mut num_tracker),
                 ));
                 p_idx += 1;
             }
@@ -1987,9 +2216,12 @@ impl WordState {
         out
     }
 
-    /// 按原始 `.docx` 正文出现顺序生成段落与表格混合渲染块序列。
+    /// 按原始 `.docx` 正文出现顺序生成段落、表格与独立文本框的混合渲染块序列。
     pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
         let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
+        let mut style_cache = StyleResolveCache::default();
+        let mut img_cache = ImageBytesCache::default();
+        let mut num_tracker = NumberingTracker::new(&self.inner);
         let mut out = Vec::new();
         let mut p_idx = 0usize;
         let mut t_idx = 0usize;
@@ -2002,14 +2234,43 @@ impl WordState {
                         slot,
                         &p,
                         grid_pitch,
+                        &mut style_cache,
+                        &mut img_cache,
+                        Some(&mut num_tracker),
                     )));
                     p_idx += 1;
                 }
                 BodyItemRef::Table(t) => {
-                    out.push(BodyBlockView::Table(build_table_view(t_idx, slot, &t)));
+                    out.push(BodyBlockView::Table(build_table_view(
+                        &self.inner,
+                        t_idx,
+                        slot,
+                        &t,
+                        &mut img_cache,
+                    )));
                     t_idx += 1;
                 }
                 _ => {}
+            }
+        }
+
+        // 若文档正文段数极少（如 `05_small_text_box.docx` / 证书模板），提取独立浮动文本框正文展示，避免长文档重复扫描
+        if p_idx <= 10
+            && let Ok(stories) = self.inner.other_story_texts()
+        {
+            for st in stories {
+                if st.story.kind() == StoryKind::TextBox {
+                    let text: String = st
+                        .items
+                        .iter()
+                        .map(|it| it.text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        out.push(BodyBlockView::TextBox { text });
+                    }
+                }
             }
         }
         out
@@ -2292,13 +2553,322 @@ fn apply_run_props(para: &mut rdocx::Paragraph<'_>, mut f: impl FnMut(&mut rdocx
     }
 }
 
+/// 单次遍历期间按 `style_id` 缓存 `resolve_run_properties`，显著加速百段长文档解析。
+#[derive(Default)]
+struct StyleResolveCache {
+    run_props: FxHashMap<Option<String>, CT_RPr>,
+}
+
+impl StyleResolveCache {
+    fn resolve_para_rpr(&mut self, doc: &RdocxDoc, style_id: Option<&str>) -> &CT_RPr {
+        let key = style_id.map(str::to_string);
+        self.run_props
+            .entry(key)
+            .or_insert_with(|| doc.resolve_run_properties(style_id, None))
+    }
+}
+
+/// 单次遍历期间按关系 ID 缓存已解压的图片字节（避免同一图片被多次重复读取与克隆）。
+#[derive(Default)]
+struct ImageBytesCache {
+    by_rel_id: FxHashMap<String, Option<(u64, DocImageFormat, Arc<Vec<u8>>)>>,
+}
+
+impl ImageBytesCache {
+    fn load(
+        &mut self,
+        doc: &RdocxDoc,
+        rel_id: &str,
+    ) -> Option<(u64, DocImageFormat, Arc<Vec<u8>>)> {
+        if let Some(entry) = self.by_rel_id.get(rel_id) {
+            return entry.clone();
+        }
+        let loaded = doc.image_data(rel_id).filter(|b| !b.is_empty()).map(|raw| {
+            let fmt = DocImageFormat::sniff(&raw);
+            let mut hasher = rustc_hash::FxHasher::default();
+            rel_id.hash(&mut hasher);
+            raw.len().hash(&mut hasher);
+            if let Some(head) = raw.get(..32.min(raw.len())) {
+                head.hash(&mut hasher);
+            }
+            let id = hasher.finish().max(1);
+            (id, fmt, Arc::new(raw))
+        });
+        self.by_rel_id.insert(rel_id.to_string(), loaded.clone());
+        loaded
+    }
+}
+
+/// OOXML 自动多级编号与项目符号状态机（支持 `numId` / `abstractNumId` 多级计数器、中文序号与常见符号字体映射）。
+struct NumberingTracker {
+    /// `num_id -> abstract_num_id` 映射（同抽象编号共享多级计数器）。
+    num_to_abstract: FxHashMap<u32, u32>,
+    /// `abstract_num_id -> [level 0..9]` 当前计数值（`0` 表示尚未开始）。
+    counters: FxHashMap<u32, [u32; 9]>,
+}
+
+impl NumberingTracker {
+    fn new(doc: &RdocxDoc) -> Self {
+        let mut num_to_abstract = FxHashMap::default();
+        for inst in doc.numbering_instances() {
+            num_to_abstract.insert(inst.id, inst.definition_id);
+        }
+        Self {
+            num_to_abstract,
+            counters: FxHashMap::default(),
+        }
+    }
+
+    /// 根据当前段落的 `(num_id, ilvl)` 推进计数器并生成最终显示前缀 `(marker, is_bullet, inherit_left_pt, inherit_hanging_pt)`。
+    fn next_marker(
+        &mut self,
+        doc: &RdocxDoc,
+        num_id: u32,
+        ilvl: u32,
+    ) -> Option<(String, bool, Option<f32>, Option<f32>)> {
+        if num_id == 0 {
+            return None;
+        }
+        let lvl = ilvl.min(8) as usize;
+        let info = doc.numbering_level(num_id, lvl as u32)?;
+        let left_pt = info.indent_left.map(|tw| (tw.0 as f32 / 20.0).max(0.0));
+        let hang_pt = info.indent_hanging.map(|tw| (tw.0 as f32 / 20.0).max(0.0));
+
+        if info.format_name.eq_ignore_ascii_case("none") {
+            return None;
+        }
+
+        let suffix = match info.suffix {
+            ListLevelSuffix::Tab | ListLevelSuffix::Space => " ",
+            ListLevelSuffix::Nothing => "",
+        };
+
+        if info.format_name.eq_ignore_ascii_case("bullet") {
+            let raw_glyph = info.level_text.unwrap_or("•");
+            let glyph = normalize_bullet_glyph(raw_glyph, lvl);
+            return Some((format!("{glyph}{suffix}"), true, left_pt, hang_pt));
+        }
+
+        let group_id = self
+            .num_to_abstract
+            .get(&num_id)
+            .copied()
+            .unwrap_or(num_id);
+        let entry = self.counters.entry(group_id).or_insert([0; 9]);
+
+        // 若上级尚未初始化且模板引用了上级占位符，初始化上级为起始值
+        for prev in 0..lvl {
+            if entry[prev] == 0 {
+                let prev_start = doc
+                    .numbering_level(num_id, prev as u32)
+                    .map(|l| l.start)
+                    .unwrap_or(1);
+                entry[prev] = prev_start;
+            }
+        }
+        if entry[lvl] == 0 {
+            entry[lvl] = info.start;
+        } else {
+            entry[lvl] = entry[lvl].saturating_add(1);
+        }
+        // 重置所有更深层级计数器
+        for deeper in (lvl + 1)..9 {
+            entry[deeper] = 0;
+        }
+
+        let template = info.level_text.unwrap_or("%1.");
+        let mut rendered = String::with_capacity(template.len() + 8);
+        let bytes = template.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let ref_lvl = (bytes[i + 1] - b'1') as usize;
+                if ref_lvl < 9 {
+                    let val = entry[ref_lvl].max(1);
+                    let fmt_name = if ref_lvl == lvl {
+                        info.format_name
+                    } else {
+                        doc.numbering_level(num_id, ref_lvl as u32)
+                            .map(|l| l.format_name)
+                            .unwrap_or("decimal")
+                    };
+                    rendered.push_str(&format_list_number(val, fmt_name));
+                    i += 2;
+                    continue;
+                }
+            }
+            let ch = template[i..].chars().next().unwrap();
+            rendered.push(ch);
+            i += ch.len_utf8();
+        }
+        rendered.push_str(suffix);
+        Some((rendered, false, left_pt, hang_pt))
+    }
+}
+
+/// 将 Symbol / Wingdings 私有区项目符号映射为标准 Unicode 清晰圆点/方点。
+fn normalize_bullet_glyph(raw: &str, level: usize) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return match level % 3 {
+            0 => "•",
+            1 => "◦",
+            _ => "▪",
+        };
+    }
+    let ch = trimmed.chars().next().unwrap_or('•');
+    match ch {
+        '\u{F0B7}' | '\u{2022}' | '·' | '●' => "•",
+        'o' | '\u{F06F}' | '\u{25E6}' | '○' => "◦",
+        '\u{F0A7}' | '\u{F076}' | '\u{25AA}' | '■' | 'n' => "▪",
+        '\u{F0D8}' | '\u{25B8}' => "▸",
+        '\u{F0FC}' | '✓' => "✓",
+        '-' | '–' | '—' => "–",
+        _ if (ch as u32) >= 0xF000 => match level % 3 {
+            0 => "•",
+            1 => "◦",
+            _ => "▪",
+        },
+        _ => match level % 3 {
+            0 => "•",
+            1 => "◦",
+            _ => "▪",
+        },
+    }
+}
+
+/// 按 OOXML `w:numFmt` 格式化序号（支持阿拉伯数字、补零、大小写字母、罗马数字与中文数字）。
+fn format_list_number(val: u32, fmt: &str) -> String {
+    match fmt {
+        "decimalZero" => format!("{val:02}"),
+        "lowerLetter" => {
+            let idx = ((val.saturating_sub(1)) % 26) as u8;
+            ((b'a' + idx) as char).to_string()
+        }
+        "upperLetter" => {
+            let idx = ((val.saturating_sub(1)) % 26) as u8;
+            ((b'A' + idx) as char).to_string()
+        }
+        "lowerRoman" => to_roman(val).to_ascii_lowercase(),
+        "upperRoman" => to_roman(val),
+        "chineseCounting"
+        | "chineseCountingThousand"
+        | "ideographTraditional"
+        | "japaneseCounting"
+        | "japaneseDigitalTenThousand" => to_chinese_numeral(val),
+        _ => val.to_string(),
+    }
+}
+
+fn to_roman(mut n: u32) -> String {
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    const TABLE: &[(u32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut s = String::new();
+    for &(v, sym) in TABLE {
+        while n >= v {
+            s.push_str(sym);
+            n -= v;
+        }
+    }
+    s
+}
+
+fn to_chinese_numeral(n: u32) -> String {
+    const DIGITS: &[char] = &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    match n {
+        0 => "零".to_string(),
+        1..=9 => DIGITS[n as usize].to_string(),
+        10 => "十".to_string(),
+        11..=19 => format!("十{}", DIGITS[(n - 10) as usize]),
+        20..=99 => {
+            let tens = (n / 10) as usize;
+            let ones = (n % 10) as usize;
+            if ones == 0 {
+                format!("{}十", DIGITS[tens])
+            } else {
+                format!("{}十{}", DIGITS[tens], DIGITS[ones])
+            }
+        }
+        _ => n.to_string(),
+    }
+}
+
+/// 将原始边框三元组 `(样式名, 线宽 1/8pt, 颜色 hex)` 转换为内部 `(线宽 px, 颜色)` 元组（过滤 `none`/`nil`）。
+fn parse_p_border_parts(
+    val_name: &str,
+    sz: Option<u32>,
+    color: Option<&str>,
+) -> Option<(f32, ColorRgb)> {
+    if val_name.eq_ignore_ascii_case("none") || val_name.eq_ignore_ascii_case("nil") {
+        return None;
+    }
+    let width_px = ((sz.unwrap_or(6) as f32 / 8.0) * (96.0 / 72.0)).clamp(1.0, 6.0);
+    let col = color
+        .and_then(ColorRgb::from_hex)
+        .unwrap_or(ColorRgb::from_u32_rgb(0x94A3B8));
+    Some((width_px, col))
+}
+
+/// 将 `rdocx::table::TableBorderRef` 转换为内部 [`BorderEdge`]。
+fn parse_table_border_ref(b: Option<TableBorderRef<'_>>) -> BorderEdge {
+    let Some(b) = b else {
+        return BorderEdge::default();
+    };
+    let name = b.style();
+    if name.eq_ignore_ascii_case("none") || name.eq_ignore_ascii_case("nil") {
+        return BorderEdge::default();
+    }
+    let sz = b.size_eighths_pt().unwrap_or(4);
+    let style = if name.contains("double") {
+        BorderLineStyle::Double
+    } else if name.contains("dot") {
+        BorderLineStyle::Dotted
+    } else if name.contains("dash") {
+        BorderLineStyle::Dashed
+    } else if sz >= 18 {
+        BorderLineStyle::Thick
+    } else if sz >= 10 {
+        BorderLineStyle::Medium
+    } else {
+        BorderLineStyle::Thin
+    };
+    let color = b
+        .color()
+        .and_then(ColorRgb::from_hex)
+        .unwrap_or(ColorRgb::from_u32_rgb(0x94A3B8));
+    BorderEdge {
+        style,
+        color: Some(color),
+    }
+}
+
 /// 从 `rdocx::Document` + `rdocx::ParagraphRef` 按完整 OOXML 继承链（`docDefaults` -> `styles.xml` -> `pPr`/`rPr`）提取 [`ParagraphView`] 快照。
+#[allow(clippy::too_many_arguments)]
 fn build_paragraph_view(
     doc: &RdocxDoc,
     index: usize,
     body_slot: usize,
     p: &ParagraphRef<'_>,
     grid_pitch_pt: Option<f32>,
+    style_cache: &mut StyleResolveCache,
+    img_cache: &mut ImageBytesCache,
+    num_tracker: Option<&mut NumberingTracker>,
 ) -> ParagraphView {
     let eff_ppr = doc.effective_paragraph_properties(p);
     let style = ParagraphStyleKind::from_oxml_style_id(p.style_id());
@@ -2319,8 +2889,8 @@ fn build_paragraph_view(
     let default_bold = !matches!(style, ParagraphStyleKind::Normal);
     let snap_to_grid = eff_ppr.snap_to_grid.unwrap_or(true);
 
-    // 按 ECMA-376 优先级叠层解析默认字体：内置兜底 -> styles.xml/docDefaults -> 段落 mark 直接属性
-    let style_rpr = doc.resolve_run_properties(p.style_id(), None);
+    // 按 ECMA-376 优先级叠层解析默认字体：内置兜底 -> styles.xml/docDefaults（走缓存）-> 段落 mark 直接属性
+    let style_rpr = style_cache.resolve_para_rpr(doc, p.style_id());
     let hardcoded_fallback = DocFontSettings {
         east_asia_font: "SimSun".to_string(),
         ascii_font: "Calibri".to_string(),
@@ -2344,7 +2914,7 @@ fn build_paragraph_view(
         kerning_min_pt: 1.0,
         snap_to_grid,
     };
-    let mut para_default_font = extract_effective_rpr_font(&style_rpr, &hardcoded_fallback);
+    let mut para_default_font = extract_effective_rpr_font(style_rpr, &hardcoded_fallback);
     if let Some(f) = mark.font_name() {
         para_default_font.east_asia_font = f.to_string();
         para_default_font.ascii_font = f.to_string();
@@ -2372,12 +2942,62 @@ fn build_paragraph_view(
         para_default_font.strikethrough = s;
     }
 
-    // 按完整 OOXML 继承链逐 Run 提取富文本样式
+    // 按完整 OOXML 继承链逐 Run 提取富文本样式、内嵌/锚定图片以及行内硬分页符 `<w:br w:type="page"/>`
     let para_text = p.text();
     let mut raw_runs = Vec::new();
     let mut assembled = String::with_capacity(para_text.len());
     let mut cursor_b = 0usize;
+    let mut images = Vec::new();
+    let mut inline_break_before = false;
+    let mut inline_break_after = false;
+
     for r in p.runs() {
+        let mut run_has_text = false;
+        for item in r.items() {
+            match item {
+                RunItemRef::Text(t) if !t.is_empty() => {
+                    run_has_text = true;
+                }
+                RunItemRef::Break(BreakKind::Page) => {
+                    if assembled.is_empty() && !run_has_text && !para_text.is_empty() {
+                        inline_break_before = true;
+                    } else {
+                        inline_break_after = true;
+                    }
+                }
+                RunItemRef::Drawing(d) => {
+                    if let Some(rel_id) = d.relationship_id()
+                        && let Some((img_id, fmt, bytes)) = img_cache.load(doc, rel_id)
+                        && fmt != DocImageFormat::Unknown
+                    {
+                        let w_px = d
+                            .width()
+                            .map(|l| (l.to_inches() as f32) * 96.0)
+                            .filter(|&v| v >= 4.0)
+                            .unwrap_or(320.0);
+                        let h_px = d
+                            .height()
+                            .map(|l| (l.to_inches() as f32) * 96.0)
+                            .filter(|&v| v >= 4.0)
+                            .unwrap_or(200.0);
+                        let alt_text = d
+                            .description()
+                            .or_else(|| d.name())
+                            .unwrap_or("")
+                            .to_string();
+                        images.push(DocImageView {
+                            id: img_id,
+                            width_px: w_px,
+                            height_px: h_px,
+                            alt_text,
+                            bytes,
+                            format: fmt,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         let rt = r.text();
         if rt.is_empty() {
             continue;
@@ -2394,6 +3014,61 @@ fn build_paragraph_view(
         });
         cursor_b = next_b;
     }
+
+    // 提取自动多级编号 / 项目符号（同时支持直接 `<w:numPr>` 与经由样式继承的标题编号）
+    let (list_marker, list_marker_is_bullet, list_left_pt, list_hang_pt) =
+        if let Some(tracker) = num_tracker
+            && let Some(num_id) = eff_ppr.num_id
+            && num_id > 0
+            && (!para_text.trim().is_empty() || !images.is_empty())
+        {
+            let ilvl = eff_ppr.num_ilvl.unwrap_or(0);
+            match tracker.next_marker(doc, num_id, ilvl) {
+                Some((m, is_b, lpt, hpt)) => (Some(m), is_b, lpt, hpt),
+                None => (None, false, None, None),
+            }
+        } else {
+            (None, false, None, None)
+        };
+
+    // 提取段落四周边框与底纹填充（优先取有效样式继承链 `eff_ppr`）
+    let border_left = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.left.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()))
+        .or_else(|| {
+            p.border(ParagraphBorderEdge::Left)
+                .and_then(|b| parse_p_border_parts(b.style(), b.size_eighths_pt(), b.color()))
+        });
+    let border_right = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.right.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let border_top = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.top.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let border_bottom = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.bottom.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let shading_fill = eff_ppr
+        .shading
+        .as_deref()
+        .and_then(|s| s.fill.as_deref())
+        .and_then(ColorRgb::from_hex)
+        .filter(|c| *c != ColorRgb::WHITE);
+
+    let hyperlink_ranges: Vec<(usize, usize)> = p
+        .hyperlink_spans()
+        .into_iter()
+        .filter(|(s, e, _)| s < e && *e <= para_text.len())
+        .map(|(s, e, _)| (s, e))
+        .collect();
 
     let lead_font = raw_runs
         .first()
@@ -2437,7 +3112,7 @@ fn build_paragraph_view(
         };
 
     // 缩进与段间距：按 ECMA-376 优先使用字符/行网格单位（firstLineChars / hangingChars / beforeLines / afterLines）按当前实际字号换算，
-    // 除非直接 twips 被显式清零（0）
+    // 若段落未显式设置左缩进且属于列表项，继承列表级别缩进
     let grid_u = eff_ppr.grid_units.as_deref();
     let indent_left_pt = if let Some(ch) = grid_u.and_then(|g| g.left_chars)
         && ch > 0
@@ -2449,6 +3124,7 @@ fn build_paragraph_view(
             .ind_left
             .or(eff_ppr.ind_start)
             .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .or_else(|| list_left_pt.map(|l| (l - list_hang_pt.unwrap_or(0.0)).max(0.0)))
             .unwrap_or(0.0)
     };
     let indent_right_pt = if let Some(ch) = grid_u.and_then(|g| g.right_chars)
@@ -2515,7 +3191,14 @@ fn build_paragraph_view(
     let widow_control = eff_ppr.widow_control.unwrap_or(false);
     let keep_with_next = eff_ppr.keep_next.unwrap_or(false);
     let keep_together = eff_ppr.keep_lines.unwrap_or(false);
-    let page_break_before = eff_ppr.page_break_before.unwrap_or(false);
+    let section_page_break = eff_ppr.sect_pr.as_ref().is_some_and(|sp| {
+        !matches!(
+            sp.section_type.map(|st| st.to_str()),
+            Some("continuous")
+        )
+    });
+    let page_break_before = eff_ppr.page_break_before.unwrap_or(false) || inline_break_before;
+    let page_break_after = inline_break_after || section_page_break;
     let kinsoku = eff_ppr.kinsoku.unwrap_or(true);
     let allow_latin_mid_word_wrap = !eff_ppr.word_wrap.unwrap_or(true);
     let overflow_punct = eff_ppr.overflow_punct.unwrap_or(true);
@@ -2582,6 +3265,16 @@ fn build_paragraph_view(
         keep_with_next,
         keep_together,
         page_break_before,
+        page_break_after,
+        list_marker,
+        list_marker_is_bullet,
+        images,
+        border_left,
+        border_right,
+        border_top,
+        border_bottom,
+        shading_fill,
+        hyperlink_ranges,
         kinsoku,
         allow_latin_mid_word_wrap,
         overflow_punct,
@@ -2591,23 +3284,191 @@ fn build_paragraph_view(
     }
 }
 
-/// 从 `rdocx::TableRef` 提取内部隔离的 [`TableView`] 快照。
-fn build_table_view(table_index: usize, body_slot: usize, t: &TableRef<'_>) -> TableView {
-    let mut rows = Vec::with_capacity(t.row_count());
-    for r in 0..t.row_count() {
+/// 从 `rdocx::TableRef` 提取包含列宽、单元格合并（`gridSpan`/`vMerge`）、真实底纹、边框、字号对齐与内嵌图片的 [`TableView`] 快照。
+fn build_table_view(
+    doc: &RdocxDoc,
+    table_index: usize,
+    body_slot: usize,
+    t: &TableRef<'_>,
+    img_cache: &mut ImageBytesCache,
+) -> TableView {
+    let col_widths_pt: Vec<f32> = t
+        .grid_widths()
+        .into_iter()
+        .map(|l| (l.to_inches() as f32) * 72.0)
+        .filter(|&pt| pt > 1.0)
+        .collect();
+
+    let tbl_top = parse_table_border_ref(t.border(TableBorderEdge::Top));
+    let tbl_bottom = parse_table_border_ref(t.border(TableBorderEdge::Bottom));
+    let tbl_left = parse_table_border_ref(t.border(TableBorderEdge::Left));
+    let tbl_right = parse_table_border_ref(t.border(TableBorderEdge::Right));
+    let tbl_inside_h = parse_table_border_ref(t.border(TableBorderEdge::InsideHorizontal));
+    let tbl_inside_v = parse_table_border_ref(t.border(TableBorderEdge::InsideVertical));
+    let tbl_shading = t
+        .shading_fill()
+        .and_then(ColorRgb::from_hex)
+        .filter(|c| *c != ColorRgb::WHITE);
+
+    let mut has_explicit_borders = tbl_top.style != BorderLineStyle::None
+        || tbl_bottom.style != BorderLineStyle::None
+        || tbl_left.style != BorderLineStyle::None
+        || tbl_right.style != BorderLineStyle::None
+        || tbl_inside_h.style != BorderLineStyle::None
+        || tbl_inside_v.style != BorderLineStyle::None;
+
+    let row_count = t.row_count();
+    let mut rows = Vec::with_capacity(row_count);
+    let mut cell_styles = Vec::with_capacity(row_count);
+
+    for r in 0..row_count {
         let mut cols = Vec::new();
+        let mut styles_row = Vec::new();
         if let Some(row_ref) = t.row(r) {
-            for c in 0..row_ref.cell_count() {
-                let text = row_ref.cell(c).map(|cell| cell.text()).unwrap_or_default();
-                cols.push(text);
+            let cell_count = row_ref.cell_count();
+            for c in 0..cell_count {
+                if let Some(cell) = row_ref.cell(c) {
+                    let text = cell.text();
+                    let grid_span = cell.grid_span().unwrap_or(1).max(1);
+                    let v_merge_continue = matches!(cell.v_merge(), Some(VMerge::Continue));
+                    let width_pt = cell
+                        .width()
+                        .map(|l| (l.to_inches() as f32) * 72.0)
+                        .filter(|&w| w > 1.0);
+                    let shading_fill = cell
+                        .shading_fill()
+                        .and_then(ColorRgb::from_hex)
+                        .filter(|col| *col != ColorRgb::WHITE)
+                        .or(tbl_shading);
+
+                    let pick_edge = |cell_edge: CellBorderEdge, tbl_fallback: BorderEdge| {
+                        let ce = parse_table_border_ref(cell.border(cell_edge));
+                        if ce.style != BorderLineStyle::None {
+                            ce
+                        } else if cell.border(cell_edge).is_some() {
+                            // 单元格显式声明 none 边框
+                            BorderEdge::default()
+                        } else {
+                            tbl_fallback
+                        }
+                    };
+                    let borders = Borders {
+                        top: pick_edge(
+                            CellBorderEdge::Top,
+                            if r == 0 { tbl_top } else { tbl_inside_h },
+                        ),
+                        bottom: pick_edge(
+                            CellBorderEdge::Bottom,
+                            if r + 1 == row_count {
+                                tbl_bottom
+                            } else {
+                                tbl_inside_h
+                            },
+                        ),
+                        left: pick_edge(
+                            CellBorderEdge::Left,
+                            if c == 0 { tbl_left } else { tbl_inside_v },
+                        ),
+                        right: pick_edge(
+                            CellBorderEdge::Right,
+                            if c + 1 == cell_count {
+                                tbl_right
+                            } else {
+                                tbl_inside_v
+                            },
+                        ),
+                    };
+                    if !borders.is_empty() {
+                        has_explicit_borders = true;
+                    }
+
+                    // 提取单元格首段对齐/字号/粗细/颜色以及单元格内嵌图片（如表格校徽/照片）
+                    let mut alignment = TextAlignKind::Left;
+                    let mut bold = false;
+                    let mut font_size_pt = 10.0f32;
+                    let mut text_color = None;
+                    let mut cell_images = Vec::new();
+                    let mut first_para_seen = false;
+                    for cp in cell.paragraphs() {
+                        if !first_para_seen {
+                            first_para_seen = true;
+                            if let Some(al) = cp.alignment() {
+                                alignment = match al {
+                                    RdocxAlign::Center => TextAlignKind::Center,
+                                    RdocxAlign::Right => TextAlignKind::Right,
+                                    RdocxAlign::Justify => TextAlignKind::Justify,
+                                    _ => TextAlignKind::Left,
+                                };
+                            }
+                            if let Some(first_run) = cp.runs().find(|rr| !rr.text().trim().is_empty()) {
+                                let rpr = doc.effective_run_properties(&cp, &first_run);
+                                bold = rpr.bold.unwrap_or(false);
+                                if let Some(sz) = rpr.sz.filter(|s| s.0 > 0) {
+                                    font_size_pt = (sz.0 as f32 / 2.0).clamp(6.0, 36.0);
+                                }
+                                text_color = rpr.color.as_deref().and_then(ColorRgb::from_hex);
+                            }
+                        }
+                        for rr in cp.runs() {
+                            for it in rr.items() {
+                                if let RunItemRef::Drawing(d) = it
+                                    && let Some(rel_id) = d.relationship_id()
+                                    && let Some((img_id, fmt, bytes)) = img_cache.load(doc, rel_id)
+                                    && fmt != DocImageFormat::Unknown
+                                {
+                                    let w_px = d
+                                        .width()
+                                        .map(|l| (l.to_inches() as f32) * 96.0)
+                                        .filter(|&v| v >= 4.0)
+                                        .unwrap_or(96.0);
+                                    let h_px = d
+                                        .height()
+                                        .map(|l| (l.to_inches() as f32) * 96.0)
+                                        .filter(|&v| v >= 4.0)
+                                        .unwrap_or(96.0);
+                                    cell_images.push(DocImageView {
+                                        id: img_id,
+                                        width_px: w_px,
+                                        height_px: h_px,
+                                        alt_text: d.description().unwrap_or("").to_string(),
+                                        bytes,
+                                        format: fmt,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    cols.push(text);
+                    styles_row.push(TableCellView {
+                        grid_span,
+                        v_merge_continue,
+                        width_pt,
+                        shading_fill,
+                        borders,
+                        alignment,
+                        bold,
+                        font_size_pt,
+                        text_color,
+                        images: cell_images,
+                    });
+                } else {
+                    cols.push(String::new());
+                    styles_row.push(TableCellView::default());
+                }
             }
         }
         rows.push(cols);
+        cell_styles.push(styles_row);
     }
+
     TableView {
         table_index,
         body_slot,
         rows,
+        col_widths_pt,
+        cell_styles,
+        has_explicit_borders,
     }
 }
 

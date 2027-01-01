@@ -644,6 +644,25 @@ impl PlumeWorkspace {
                                         ),
                                 );
                             }
+                            BodyBlockView::TextBox { text } => {
+                                let preview = text.lines().next().unwrap_or("文本框").trim();
+                                col = col.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.subtle_panel_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(format!("文本框: {preview}")),
+                                );
+                            }
                         }
                     }
                     let mut wrap = div().relative().size_full().child(col);

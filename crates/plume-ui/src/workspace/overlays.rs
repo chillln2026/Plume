@@ -5,7 +5,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, Window, div, prelude::*, px, rgb,
 };
 use plume_io::col_to_name;
-use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions};
+use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions_at};
 
 use crate::doc_canvas::{DocCanvasOptions, render_doc_canvas};
 use crate::icons::{LucideIcon, lucide_icon};
@@ -898,7 +898,7 @@ impl PlumeWorkspace {
             .into_any_element()
     }
 
-    /// 渲染公式函数名自动补全提示浮层（输入 `=SUM...`、`=VL...` 等即时联想）。
+    /// 渲染公式函数名自动补全提示浮层（输入 `=SUM...`、`=VL...`、`=IF(SU...` 等实时联想，支持 `↑↓` 选择与 `Tab`/单击补全）。
     pub(super) fn render_formula_autocomplete_overlay(
         &self,
         theme: OfficeTheme,
@@ -912,38 +912,51 @@ impl PlumeWorkspace {
         if !editing {
             return None;
         }
-        let text = self.formula_input.read(cx).text();
-        let (prefix_start, suggestions) = suggest_formula_functions(text)?;
+        let inp = self.formula_input.read(cx);
+        let text = inp.text();
+        let cursor = inp.cursor_offset();
+        let (prefix_start, prefix_end, suggestions) = suggest_formula_functions_at(text, cursor)?;
+        let active_idx = self.formula_ac_index.min(suggestions.len().saturating_sub(1));
 
-        let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 28.0;
+        let top_offset = 32.0 + if self.ribbon_collapsed { 0.0 } else { 78.0 } + 28.0 + 30.0;
         let mut panel = div()
             .id("formula-autocomplete-popup")
             .absolute()
             .top(px(top_offset))
             .left(px(164.0))
-            .w(px(410.0))
+            .w(px(430.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.accent)
             .rounded(px(6.0))
             .shadow_lg()
-            .p(px(6.0))
+            .p(px(5.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+            })
             .child(
                 div()
                     .px_2()
-                    .pb(px(3.0))
+                    .pb(px(4.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .text_size(px(10.5))
                     .text_color(theme.text_muted)
-                    .child("函数自动补全（点击插入函数与左括号）"),
+                    .child("函数自动补全")
+                    .child("↑↓ 选择 · Tab / 单击补全 · Esc 关闭"),
             );
 
         for (i, item) in suggestions.into_iter().enumerate() {
             let fn_name = item.name;
+            let selected = i == active_idx;
             panel = panel.child(
                 div()
                     .id(("fx-sug", i))
@@ -954,12 +967,24 @@ impl PlumeWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
-                    .hover(move |s| s.bg(theme.accent_tint))
+                    .when(selected, |d| {
+                        d.bg(theme.accent_tint)
+                            .border_l_2()
+                            .border_color(theme.accent)
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(theme.hover_bg)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.apply_formula_suggestion(prefix_start, fn_name, w, cx);
+                            w.prevent_default();
+                            this.apply_formula_suggestion_at(
+                                prefix_start,
+                                prefix_end,
+                                fn_name,
+                                w,
+                                cx,
+                            );
                         }),
                     )
                     .child(

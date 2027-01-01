@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui::{ClipboardItem, Context, Focusable, Pixels, Point, TextAlign, Window, rgb};
 use plume_doc::{DocCursor, DocRange, WordDocument, WordState};
 use plume_io::DocumentFormat;
-use plume_sheet::SheetDocument;
+use plume_sheet::{SheetDocument, lookup_formula_function, normalize_formula_on_commit};
 
 use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::DocCanvasAction;
@@ -71,9 +71,10 @@ impl PlumeWorkspace {
             return;
         };
 
+        let normalized = normalize_formula_on_commit(&value);
         let mut committed_ok = false;
         if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
-            match sheet.commit_cell_edit(target, value.clone()) {
+            match sheet.commit_cell_edit(target, normalized.clone()) {
                 Ok(()) => {
                     committed_ok = true;
                     if move_dr != 0 || move_dc != 0 {
@@ -89,12 +90,15 @@ impl PlumeWorkspace {
         if committed_ok {
             self.record_wal(
                 "set_cell",
-                serde_json::json!({ "cell": target.to_a1(), "value": value }),
+                serde_json::json!({ "cell": target.to_a1(), "value": normalized }),
             );
             self.status_hint = format!("已更新 {}", target.to_a1());
         }
 
         self.cell_editing = false;
+        self.formula_point_anchor = None;
+        self.formula_point_span = None;
+        self.formula_ac_index = 0;
         self.sync_formula_bar_from_active_cell(Some(window), cx);
         window.focus(&self.workspace_focus, cx);
         cx.notify();
@@ -630,6 +634,10 @@ impl PlumeWorkspace {
         self.context_menu = None;
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
+        self.formula_dialog_open = false;
+        self.formula_point_anchor = None;
+        self.formula_point_span = None;
         self.filter_popup_col = None;
         self.format_painter = None;
         self.format_painter_locked = false;
@@ -658,6 +666,10 @@ impl PlumeWorkspace {
         self.context_menu = None;
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
+        self.formula_dialog_open = false;
+        self.formula_point_anchor = None;
+        self.formula_point_span = None;
         self.filter_popup_col = None;
         self.format_painter = None;
         self.format_painter_locked = false;
@@ -734,6 +746,8 @@ impl PlumeWorkspace {
             self.context_menu = None;
             self.file_menu_open = false;
             self.ribbon_popup = None;
+            self.formula_menu = None;
+            self.formula_dialog_open = false;
             self.close_prompt = Some(ClosePrompt::CloseTab(idx));
             cx.notify();
         } else {
@@ -745,6 +759,8 @@ impl PlumeWorkspace {
     pub(super) fn request_app_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
+        self.formula_dialog_open = false;
         self.context_menu = None;
         if self.handle_window_should_close(window, cx) {
             self.force_close_confirmed = true;
@@ -908,6 +924,8 @@ impl PlumeWorkspace {
     ) {
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
+        self.formula_dialog_open = false;
         let norm = path.display().to_string();
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
             t.file_path()
@@ -1221,24 +1239,35 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 将公式补全候选函数插入公式输入框（替换末尾已输入的英文前缀）。
-    pub(super) fn apply_formula_suggestion(
+    /// 将公式补全候选函数插入光标处（精确替换 `prefix_start..prefix_end`，保留光标后已有文本并自动弹出参数提示条）。
+    pub(super) fn apply_formula_suggestion_at(
         &mut self,
         prefix_start: usize,
+        prefix_end: usize,
         func_name: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record_recent_function(func_name);
+        self.formula_ac_index = 0;
         let cur = self.formula_input.read(cx).text().to_string();
         let safe_start = prefix_start.min(cur.len());
-        let next = format!("{}{func_name}(", &cur[..safe_start]);
+        let safe_end = prefix_end.clamp(safe_start, cur.len());
+        let zero_arg = lookup_formula_function(func_name).is_some_and(|f| f.params.is_empty());
+        let snippet = if zero_arg {
+            format!("{func_name}()")
+        } else {
+            format!("{func_name}(")
+        };
+        let next = format!("{}{snippet}{}", &cur[..safe_start], &cur[safe_end..]);
+        let next_cursor = safe_start + snippet.len();
         self.formula_input.update(cx, |input, cx| {
-            input.set_text(next, Some(window), cx);
+            input.set_text_with_cursor(next, next_cursor, Some(window), cx);
         });
         let handle = self.formula_input.focus_handle(cx);
         window.focus(&handle, cx);
         window.prevent_default();
-        self.status_hint = format!("已补全函数 {func_name}()");
+        self.status_hint = format!("已补全函数 {func_name}()（点选单元格可自动插入引用）");
         cx.notify();
     }
 

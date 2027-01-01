@@ -4,8 +4,11 @@ use gpui::{
     Context, CursorStyle, Focusable, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ScrollDelta, ScrollEvent, Window,
 };
-use plume_io::col_to_name;
-use plume_sheet::{CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX};
+use plume_io::{col_to_name, parse_range_ref};
+use plume_sheet::{
+    CellCoord, CellRange, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
+    formula_can_insert_cell_ref,
+};
 
 use crate::sheet_canvas::ResizeGuide;
 
@@ -47,7 +50,8 @@ impl PlumeWorkspace {
             || self.doc_find_input.focus_handle(cx).is_focused(window)
             || self.doc_replace_input.focus_handle(cx).is_focused(window)
             || self.sheet_comment_input.focus_handle(cx).is_focused(window)
-            || self.custom_color_input.focus_handle(cx).is_focused(window);
+            || self.custom_color_input.focus_handle(cx).is_focused(window)
+            || self.formula_dialog_search.focus_handle(cx).is_focused(window);
 
         if ctrl && key_lower == "enter" {
             if self.doc_editing_table_cell.is_some() {
@@ -69,6 +73,10 @@ impl PlumeWorkspace {
         if key_lower == "escape" {
             self.file_menu_open = false;
             self.ribbon_popup = None;
+            self.formula_menu = None;
+            self.formula_dialog_open = false;
+            self.formula_point_anchor = None;
+            self.formula_point_span = None;
             self.context_menu = None;
             self.close_prompt = None;
             self.filter_popup_col = None;
@@ -214,6 +222,7 @@ impl PlumeWorkspace {
     ) {
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
         self.context_menu = None;
         self.renaming_sheet_idx = None;
 
@@ -306,8 +315,51 @@ impl PlumeWorkspace {
         }
         self.filter_popup_col = None;
 
-        // 若正在原位编辑，先提交当前编辑内容
-        if self.cell_editing {
+        // 1.5. Excel / WPS 核心公式点选引用模式：编辑 `=` 公式且光标在待输入引用位时，点选/拖选单元格直接插入或改写引用（如 `E6` / `E3:E7`），绝不退出编辑！
+        let formula_focused = self.formula_input.focus_handle(cx).is_focused(window);
+        if (self.cell_editing || formula_focused)
+            && let Some(coord) = snap.hit_test_cell(event.position)
+        {
+            let (text, sel, cursor) = {
+                let inp = self.formula_input.read(cx);
+                (inp.text().to_string(), inp.selected_range(), inp.cursor_offset())
+            };
+            if text.trim_start().starts_with('=') {
+                let replace_span = if !sel.is_empty()
+                    && sel.end <= text.len()
+                    && parse_range_ref(&text[sel.clone()]).is_some()
+                {
+                    Some(sel)
+                } else {
+                    formula_can_insert_cell_ref(&text, cursor)
+                };
+                if let Some(span) = replace_span {
+                    let anchor = match self.current_tab() {
+                        Some(DocumentTab::Sheet(sheet)) => sheet.resolve_merge_anchor(coord),
+                        _ => coord,
+                    };
+                    let ref_str = anchor.to_a1();
+                    let next = format!("{}{ref_str}{}", &text[..span.start], &text[span.end..]);
+                    let new_end = span.start + ref_str.len();
+                    self.formula_input.update(cx, |inp, cx| {
+                        inp.set_text_with_cursor(next, new_end, Some(window), cx);
+                    });
+                    self.formula_point_anchor = Some(anchor);
+                    self.formula_point_span = Some(span.start..new_end);
+                    let h = self.formula_input.focus_handle(cx);
+                    window.focus(&h, cx);
+                    window.prevent_default();
+                    self.status_hint = format!(
+                        "已引用 {ref_str}（拖动框选区域，F4 切换 $ 绝对引用，Enter 确认计算）"
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // 若正在原位编辑或公式栏直接编辑且本次点击非引用插入，先提交当前内容再切换目标单元格
+        if self.cell_editing || formula_focused {
             let text = self.formula_input.read(cx).text().to_string();
             self.commit_active_cell_input(text, 0, 0, window, cx);
         }
@@ -456,6 +508,49 @@ impl PlumeWorkspace {
             return;
         }
 
+        // 公式点选引用拖拽扩展区域（如从 E3 拖到 E7 实时改写为 E3:E7，与网格彩框同步刷新）
+        if let (Some(anchor), Some(span)) =
+            (self.formula_point_anchor, self.formula_point_span.clone())
+        {
+            if !event.dragging() {
+                self.formula_point_anchor = None;
+                self.formula_point_span = None;
+                return;
+            }
+            if let Some(coord) = snap.hit_test_cell(event.position) {
+                let end_coord = match self.current_tab() {
+                    Some(DocumentTab::Sheet(sheet)) => sheet.resolve_merge_anchor(coord),
+                    _ => coord,
+                };
+                let range = CellRange::new(anchor, end_coord);
+                let ref_str = if range.is_single() {
+                    anchor.to_a1()
+                } else {
+                    range.to_a1()
+                };
+                let cur_text = self.formula_input.read(cx).text().to_string();
+                if span.start <= span.end && span.end <= cur_text.len() {
+                    let old_slice = &cur_text[span.start..span.end];
+                    if old_slice != ref_str {
+                        let next = format!(
+                            "{}{ref_str}{}",
+                            &cur_text[..span.start],
+                            &cur_text[span.end..]
+                        );
+                        let new_end = span.start + ref_str.len();
+                        self.formula_point_span = Some(span.start..new_end);
+                        self.formula_input.update(cx, |inp, cx| {
+                            inp.set_text_with_cursor(next, new_end, None, cx);
+                        });
+                        self.status_hint =
+                            format!("正在框选公式引用区域 {ref_str}（松开继续输入或按 Enter 确认）");
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
         if self.fill_dragging {
             if let Some(coord) = snap.hit_test_cell(event.position)
                 && let Some(DocumentTab::Sheet(sheet)) = self.current_tab()
@@ -488,6 +583,15 @@ impl PlumeWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.formula_point_anchor.is_some() {
+            self.formula_point_anchor = None;
+            self.formula_point_span = None;
+            let h = self.formula_input.focus_handle(cx);
+            window.focus(&h, cx);
+            cx.notify();
+            return;
+        }
+
         if let Some((col, _, _)) = self.resizing_col.take() {
             self.resize_guide = None;
             if let Some(DocumentTab::Sheet(sheet)) = self.current_tab() {
@@ -583,6 +687,7 @@ impl PlumeWorkspace {
         window.prevent_default();
         self.file_menu_open = false;
         self.ribbon_popup = None;
+        self.formula_menu = None;
         self.filter_popup_col = None;
         self.renaming_sheet_idx = None;
 
@@ -644,6 +749,7 @@ impl PlumeWorkspace {
     pub(super) fn on_grid_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.ribbon_popup = None;
+        self.formula_menu = None;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
             ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),

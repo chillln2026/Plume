@@ -14,14 +14,16 @@ use gpui::{
 };
 use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign, format_font_size_label};
 use plume_sheet::{
-    PageMarginPreset, PageOrientation, PaperSizeKind, SheetViewMode, SheetVisualTheme,
-    TableStylePreset,
+    FunctionCategory, PageMarginPreset, PageOrientation, PaperSizeKind, SheetViewMode,
+    SheetVisualTheme, TableStylePreset,
 };
 
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::theme::{OfficeMode, OfficeTheme};
 
-use super::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind, display_font_name_cn};
+use super::{
+    DocumentTab, FormulaMenuKind, PlumeWorkspace, RibbonTab, TaskPaneKind, display_font_name_cn,
+};
 
 impl PlumeWorkspace {
     pub(super) fn render_ribbon(
@@ -233,6 +235,7 @@ impl PlumeWorkspace {
         let reading_mode = sheet.reading_mode;
         let show_comments = sheet.show_comments;
         let trace_precedents = sheet.trace_precedents;
+        let show_formulas = sheet.show_formulas;
         let view_mode = sheet.view_mode;
         let visual_theme = sheet.visual_theme;
         let is_merged = sheet.is_active_merged();
@@ -843,133 +846,123 @@ impl PlumeWorkspace {
                         .into_any_element(),
                 )),
 
-            // ==================== 4. 公式 ====================
+            // ==================== 4. 公式（完整对齐 WPS 经典函数库下拉、级联菜单与公式审核） ====================
             RibbonTab::FormulasOrRefs => div()
                 .flex()
                 .flex_row()
                 .items_stretch()
-                .gap(px(4.0))
+                .gap(px(2.0))
                 .child(Self::ribbon_group(
                     "函数库",
                     theme,
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(4.0))
+                        .items_center()
+                        .gap(px(2.0))
                         .child(Self::ribbon_tall_btn(
                             "fx-insert",
                             LucideIcon::SquareFunction,
                             "插入函数",
                             theme,
-                            |this, w, cx| this.begin_cell_edit(Some("=".into()), w, cx),
-                            cx,
-                        ))
-                        .child(Self::ribbon_tall_btn(
-                            "fx-autosum",
-                            LucideIcon::Sigma,
-                            "自动求和",
-                            theme,
                             |this, w, cx| {
-                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
-                                    && let Ok(f) = s.apply_auto_sum()
-                                {
-                                    this.status_hint = format!("已插入公式 {f}");
-                                }
-                                this.sync_formula_bar_from_active_cell(Some(w), cx);
-                                cx.notify();
+                                this.open_insert_function_dialog(
+                                    Some(FunctionCategory::Common),
+                                    w,
+                                    cx,
+                                )
                             },
                             cx,
                         ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(2.0))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-sum",
-                                            "常用:SUM",
-                                            false,
-                                            theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=SUM(".into()), w, cx),
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-fin",
-                                            "财务:PMT",
-                                            false,
-                                            theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=PMT(".into()), w, cx),
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-logic",
-                                            "逻辑:IF",
-                                            false,
-                                            theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=IF(".into()), w, cx),
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-text",
-                                            "文本:MID",
-                                            false,
-                                            theme,
-                                            |this, w, cx| this.begin_cell_edit(Some("=MID(".into()), w, cx),
-                                            cx,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(2.0))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-date",
-                                            "日期:TODAY",
-                                            false,
-                                            theme,
-                                            |this, w, cx| {
-                                                this.commit_active_cell_input("=TODAY()".into(), 0, 0, w, cx)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-lookup",
-                                            "查找:VLOOKUP",
-                                            false,
-                                            theme,
-                                            |this, w, cx| {
-                                                this.begin_cell_edit(Some("=VLOOKUP(".into()), w, cx)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-xlookup",
-                                            "引用:XLOOKUP",
-                                            false,
-                                            theme,
-                                            |this, w, cx| {
-                                                this.begin_cell_edit(Some("=XLOOKUP(".into()), w, cx)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(Self::ribbon_small_btn(
-                                            "fx-math",
-                                            "数学:ROUND",
-                                            false,
-                                            theme,
-                                            |this, w, cx| {
-                                                this.begin_cell_edit(Some("=ROUND(".into()), w, cx)
-                                            },
-                                            cx,
-                                        )),
-                                ),
-                        )
+                        .child(self.wps_autosum_split_btn(
+                            "fx-autosum-apply",
+                            "fx-autosum-drop",
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-common",
+                            0x5BA4D6,
+                            "★",
+                            "常用函数",
+                            FormulaMenuKind::Category(Some(FunctionCategory::Common)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-all",
+                            0x4C7FD6,
+                            "≡",
+                            "全部",
+                            FormulaMenuKind::Category(None),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-fin",
+                            0x5AA566,
+                            "¥",
+                            "财务",
+                            FormulaMenuKind::Category(Some(FunctionCategory::Financial)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-logic",
+                            0xA86BC4,
+                            "?",
+                            "逻辑",
+                            FormulaMenuKind::Category(Some(FunctionCategory::Logical)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-text",
+                            0xE39B47,
+                            "a",
+                            "文本",
+                            FormulaMenuKind::Category(Some(FunctionCategory::Text)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-date",
+                            0xD8665E,
+                            "◷",
+                            "日期和时间",
+                            FormulaMenuKind::Category(Some(FunctionCategory::DateTime)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-lookup",
+                            0x9C69C4,
+                            "⌕",
+                            "查找与引用",
+                            FormulaMenuKind::Category(Some(FunctionCategory::LookupRef)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-math",
+                            0x747AD8,
+                            "θ",
+                            "数学和三角",
+                            FormulaMenuKind::Category(Some(FunctionCategory::MathTrig)),
+                            theme,
+                            cx,
+                        ))
+                        .child(self.wps_formula_cat_btn(
+                            "fx-cat-more",
+                            0xE28448,
+                            "…",
+                            "其他函数",
+                            FormulaMenuKind::MoreFunctions {
+                                active_sub: FunctionCategory::Statistical,
+                            },
+                            theme,
+                            cx,
+                        ))
                         .into_any_element(),
                 ))
                 .child(Self::ribbon_group(
@@ -978,7 +971,7 @@ impl PlumeWorkspace {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(4.0))
+                        .gap(px(3.0))
                         .child(Self::ribbon_tall_toggle_btn(
                             "fx-trace",
                             LucideIcon::Crosshair,
@@ -992,6 +985,25 @@ impl PlumeWorkspace {
                                         "已开启公式前驱引用追踪（选中含公式单元格即彩色框显引用区）".to_string()
                                     } else {
                                         "已移去公式引用追踪高亮".to_string()
+                                    };
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(Self::ribbon_tall_toggle_btn(
+                            "fx-show-formulas",
+                            LucideIcon::Eye,
+                            "显示公式",
+                            show_formulas,
+                            theme,
+                            |this, _, cx| {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                    s.show_formulas = !s.show_formulas;
+                                    this.status_hint = if s.show_formulas {
+                                        "已开启「显示公式」模式（单元格直接显示原始公式）".to_string()
+                                    } else {
+                                        "已恢复显示公式计算结果".to_string()
                                     };
                                 }
                                 cx.notify();
@@ -1032,7 +1044,7 @@ impl PlumeWorkspace {
                     Self::ribbon_tall_btn(
                         "fx-recalc",
                         LucideIcon::RefreshCw,
-                        "重算工作簿",
+                        "立即重算",
                         theme,
                         |this, w, cx| {
                             if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -2286,20 +2298,10 @@ impl PlumeWorkspace {
                             .flex()
                             .flex_row()
                             .gap(px(2.0))
-                            .child(Self::ribbon_tall_btn(
-                                "rb-autosum",
-                                LucideIcon::Sigma,
-                                "求和",
+                            .child(self.wps_autosum_split_btn(
+                                "rb-autosum-apply",
+                                "rb-autosum-drop",
                                 theme,
-                                |this, w, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
-                                        && let Ok(f) = s.apply_auto_sum()
-                                    {
-                                        this.status_hint = format!("已自动求和 {f}");
-                                    }
-                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
-                                    cx.notify();
-                                },
                                 cx,
                             ))
                             .child(Self::ribbon_tall_toggle_btn(

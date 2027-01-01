@@ -25,14 +25,14 @@ pub const ROW_HEADER_WIDTH: f32 = 46.0;
 /// 顶部列字母标题栏逻辑高度（像素）。
 pub const COL_HEADER_HEIGHT: f32 = 24.0;
 
-/// 公式彩色引用高亮调色板（6 组高对比度配色：边框色, 填充色）。
-const FORMULA_REF_PALETTE: [(u32, u32); 6] = [
-    (0x2563EB, 0x2563EB1A), // 蓝
-    (0xD97706, 0xD977061A), // 橙
-    (0x7C3AED, 0x7C3AED1A), // 紫
-    (0x0D9488, 0x0D94881A), // 青
-    (0xDC2626, 0xDC26261A), // 红
-    (0x16A34A, 0x16A34A1A), // 绿
+/// 公式彩色引用高亮调色板（6 组高对比度配色：边框/文字色, 柔光填充色）。
+pub const FORMULA_REF_PALETTE: [(u32, u32); 6] = [
+    (0x2563EB, 0x2563EB1F), // 蓝
+    (0xD97706, 0xD977061F), // 橙
+    (0x7C3AED, 0x7C3AED1F), // 紫
+    (0x0D9488, 0x0D94881F), // 青
+    (0xDC2626, 0xDC26261F), // 红
+    (0x16A34A, 0x16A34A1F), // 绿
 ];
 
 /// 拖拽表头列宽或行高分隔线时的实时辅助指示线坐标（相对画布左上角）。
@@ -916,7 +916,7 @@ fn paint_spreadsheet(
             ));
         }
 
-        // 公式彩色引用框（公式栏/原位编辑时高亮引用的区域）
+        // 公式彩色引用框（公式栏/原位编辑时高亮引用的区域，带 WPS 风格四角拖拽锚点）
         for href in &p.formula_refs {
             if let Some((rx, ry, rw, rh)) =
                 range_local_rect(&snap.col_spans, &snap.row_spans, href.range)
@@ -936,6 +936,28 @@ fn paint_spreadsheet(
                     rgb(border_hex),
                     BorderStyle::Solid,
                 ));
+                // 四角 5×5px 实心彩色小方块锚点（与 WPS/Excel 公式编辑框完全一致）
+                let hs = 5.0f32;
+                let half = hs * 0.5;
+                let corners = [
+                    (ox + rx - half, oy + ry - half),
+                    (ox + rx + rw - half, oy + ry - half),
+                    (ox + rx - half, oy + ry + rh - half),
+                    (ox + rx + rw - half, oy + ry + rh - half),
+                ];
+                for (cx_h, cy_h) in corners {
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(snap_px(cx_h, scale), snap_px(cy_h, scale)),
+                            size(px(hs), px(hs)),
+                        ),
+                        px(0.5),
+                        rgb(border_hex),
+                        px(0.8),
+                        p.theme.surface_white,
+                        BorderStyle::Solid,
+                    ));
+                }
             }
         }
 

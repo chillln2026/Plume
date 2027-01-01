@@ -14,6 +14,7 @@ mod actions;
 mod chrome_bars;
 mod context_menu;
 mod events;
+mod formula_ui;
 mod home_page;
 mod overlays;
 mod ribbon_doc;
@@ -33,7 +34,10 @@ use gpui::{
 use plume_core::{CellStyle, ColorRgb, WalJournal, WalRecord};
 use plume_doc::WordDocument;
 use plume_io::{DocumentFormat, parse_cell_ref};
-use plume_sheet::{CellCoord, CellRange, SheetDocument};
+use plume_sheet::{
+    CellCoord, CellRange, FunctionCategory, SheetDocument, cycle_formula_ref_abs_at,
+    search_formula_functions, suggest_formula_functions_at,
+};
 
 use crate::doc_editor::{DocEditorEvent, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
@@ -45,6 +49,7 @@ use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
+use self::formula_ui::{FormulaMenuKind, FormulaMenuState};
 use self::home_page::RecentFilter;
 use self::ribbon_popups::{RibbonPopupState, display_font_name_cn};
 
@@ -264,6 +269,24 @@ pub struct PlumeWorkspace {
     last_text_color: ColorRgb,
     /// 调色板「其他颜色(M)...」内的自定义 HEX 输入框实体。
     custom_color_input: Entity<PlumeTextInput>,
+    /// 当前展开的 WPS「公式」页签下拉菜单（自动求和 / 分类函数 / 其他函数级联）。
+    formula_menu: Option<FormulaMenuState>,
+    /// WPS「插入函数」搜索向导弹窗是否打开。
+    formula_dialog_open: bool,
+    /// 「插入函数」向导当前选中的函数分类（`None` 表示「全部」）。
+    formula_dialog_category: Option<FunctionCategory>,
+    /// 「插入函数」向导当前高亮选中的函数名。
+    formula_dialog_selected: &'static str,
+    /// 「插入函数」向导搜索框实体。
+    formula_dialog_search: Entity<PlumeTextInput>,
+    /// 最近使用过的公式函数列表（置顶展示于「常用函数 ▾」）。
+    recent_functions: Vec<&'static str>,
+    /// 公式自动补全弹窗中键盘当前高亮的候选项索引。
+    formula_ac_index: usize,
+    /// 公式编辑时鼠标点选/框选单元格插入引用的起始锚格。
+    formula_point_anchor: Option<CellCoord>,
+    /// 公式编辑时鼠标点选/框选单元格正在实时改写的公式字节区间。
+    formula_point_span: Option<std::ops::Range<usize>>,
     /// 右侧任务窗格当前展开的面板（默认 `None` 收起，仅露 32px 垂直图标轨）。
     task_pane: Option<TaskPaneKind>,
     /// 表格公式栏与单元格原位编辑共用的单行输入框实体。
@@ -362,7 +385,12 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let workspace_focus = cx.focus_handle();
-        let formula_input = cx.new(|cx| PlumeTextInput::new("输入数值、文本或 =公式...", cx));
+        let formula_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("输入数值、文本或 =公式...", cx);
+            input.formula_highlight = true;
+            input.intercept_up_down = true;
+            input
+        });
         let doc_editor = cx.new(PlumeDocEditor::new);
         let doc_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("", cx);
@@ -396,6 +424,12 @@ impl PlumeWorkspace {
         let custom_color_input = cx.new(|cx| {
             let mut input = PlumeTextInput::new("#1D6F42", cx);
             input.font_size_px = 11.5;
+            input
+        });
+        let formula_dialog_search = cx.new(|cx| {
+            let mut input =
+                PlumeTextInput::new("输入函数名或中文关键词搜索（如 SUM / 求和 / 查找）...", cx);
+            input.font_size_px = 12.0;
             input
         });
 
@@ -434,30 +468,88 @@ impl PlumeWorkspace {
             input.set_text(initial_formula, Some(window), cx);
         });
 
-        // 订阅公式栏 / 单元格原位输入框事件
+        // 订阅公式栏 / 单元格原位输入框事件（含自动补全上下选择/Tab 补全、F4 切换 $ 绝对引用与点击同步）
         let sub_formula = cx.subscribe_in(
             &formula_input,
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed(_) => {
+                    this.formula_ac_index = 0;
+                    this.formula_point_anchor = None;
+                    this.formula_point_span = None;
+                    cx.notify();
+                }
+                TextInputEvent::Focused => {
+                    if let Some(DocumentTab::Sheet(s)) = this.current_tab() {
+                        this.editing_coord = s.active_cell;
+                    }
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
                     this.commit_active_cell_input(val.clone(), 1, 0, window, cx);
                 }
                 TextInputEvent::TabSubmitted { value, shift } => {
+                    let cursor = this.formula_input.read(cx).cursor_offset();
+                    if !*shift
+                        && let Some((ps, pe, list)) = suggest_formula_functions_at(value, cursor)
+                        && let Some(item) = list
+                            .get(this.formula_ac_index.min(list.len().saturating_sub(1)))
+                            .or_else(|| list.first())
+                    {
+                        this.apply_formula_suggestion_at(ps, pe, item.name, window, cx);
+                        return;
+                    }
                     let dc = if *shift { -1 } else { 1 };
                     this.commit_active_cell_input(value.clone(), 0, dc, window, cx);
                 }
                 TextInputEvent::Cancelled => {
                     this.cell_editing = false;
+                    this.formula_point_anchor = None;
+                    this.formula_point_span = None;
+                    this.formula_ac_index = 0;
                     this.sync_formula_bar_from_active_cell(Some(window), cx);
                     window.focus(&this.workspace_focus, cx);
                     cx.notify();
                 }
-                TextInputEvent::BackspaceAtStart
-                | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                TextInputEvent::MoveOutUp => {
+                    let (txt, cur) = {
+                        let inp = this.formula_input.read(cx);
+                        (inp.text().to_string(), inp.cursor_offset())
+                    };
+                    if let Some((_, _, list)) = suggest_formula_functions_at(&txt, cur)
+                        && !list.is_empty()
+                    {
+                        let len = list.len();
+                        this.formula_ac_index = (this.formula_ac_index + len - 1) % len;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::MoveOutDown => {
+                    let (txt, cur) = {
+                        let inp = this.formula_input.read(cx);
+                        (inp.text().to_string(), inp.cursor_offset())
+                    };
+                    if let Some((_, _, list)) = suggest_formula_functions_at(&txt, cur)
+                        && !list.is_empty()
+                    {
+                        this.formula_ac_index = (this.formula_ac_index + 1) % list.len();
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::CycleRefAbs => {
+                    let (txt, cur) = {
+                        let inp = this.formula_input.read(cx);
+                        (inp.text().to_string(), inp.cursor_offset())
+                    };
+                    if let Some((next, next_cur)) = cycle_formula_ref_abs_at(&txt, cur) {
+                        this.formula_input.update(cx, |inp, cx| {
+                            inp.set_text_with_cursor(next, next_cur, Some(window), cx);
+                        });
+                        this.status_hint = "已切换公式绝对/相对引用模式 (F4)".to_string();
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::BackspaceAtStart => {}
                 TextInputEvent::Undo => {
                     let cur_txt = this.formula_input.read(cx).text().to_string();
                     let orig_txt = match this.current_tab() {
@@ -466,6 +558,8 @@ impl PlumeWorkspace {
                     };
                     if this.cell_editing && cur_txt != orig_txt {
                         this.cell_editing = false;
+                        this.formula_point_anchor = None;
+                        this.formula_point_span = None;
                         this.sync_formula_bar_from_active_cell(Some(window), cx);
                         window.focus(&this.workspace_focus, cx);
                         this.status_hint = "已取消当前单元格编辑".to_string();
@@ -513,7 +607,9 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
                 TextInputEvent::Undo => {
                     let cur_val = this.doc_input.read(cx).text().to_string();
                     this.commit_active_doc_editor(cur_val, window, cx);
@@ -550,7 +646,9 @@ impl PlumeWorkspace {
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown
                 | TextInputEvent::Undo
-                | TextInputEvent::Redo => {}
+                | TextInputEvent::Redo
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
             },
         );
 
@@ -590,7 +688,9 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
                 TextInputEvent::Undo => this.undo_action(window, cx),
                 TextInputEvent::Redo => this.redo_action(window, cx),
             },
@@ -624,7 +724,9 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::BackspaceAtStart
                 | TextInputEvent::MoveOutUp
-                | TextInputEvent::MoveOutDown => {}
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
                 TextInputEvent::Undo => this.undo_action(window, cx),
                 TextInputEvent::Redo => this.redo_action(window, cx),
             },
@@ -651,7 +753,9 @@ impl PlumeWorkspace {
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown
                 | TextInputEvent::Undo
-                | TextInputEvent::Redo => {}
+                | TextInputEvent::Redo
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
             },
         );
         // 订阅调色板自定义 HEX 色值输入框事件
@@ -675,7 +779,49 @@ impl PlumeWorkspace {
                 | TextInputEvent::MoveOutUp
                 | TextInputEvent::MoveOutDown
                 | TextInputEvent::Undo
-                | TextInputEvent::Redo => {}
+                | TextInputEvent::Redo
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
+            },
+        );
+        // 订阅「插入函数」向导搜索框事件
+        let sub_formula_dialog = cx.subscribe_in(
+            &formula_dialog_search,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(q) => {
+                    if let Some(first) =
+                        search_formula_functions(q, this.formula_dialog_category).first()
+                    {
+                        this.formula_dialog_selected = first.name;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    let q = this.formula_dialog_search.read(cx).text().to_string();
+                    let list = search_formula_functions(&q, this.formula_dialog_category);
+                    let target = list
+                        .iter()
+                        .find(|f| f.name == this.formula_dialog_selected)
+                        .or_else(|| list.first())
+                        .map(|f| f.name);
+                    if let Some(name) = target {
+                        this.insert_formula_function_call(name, window, cx);
+                    }
+                }
+                TextInputEvent::Cancelled => {
+                    this.formula_dialog_open = false;
+                    this.restore_primary_focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::TabSubmitted { .. }
+                | TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::Undo
+                | TextInputEvent::Redo
+                | TextInputEvent::CycleRefAbs
+                | TextInputEvent::Focused => {}
             },
         );
 
@@ -730,6 +876,15 @@ impl PlumeWorkspace {
             last_fill_color: ColorRgb::from_u32_rgb(0xFFFF00),
             last_text_color: ColorRgb::from_u32_rgb(0xC00000),
             custom_color_input,
+            formula_menu: None,
+            formula_dialog_open: false,
+            formula_dialog_category: Some(FunctionCategory::Common),
+            formula_dialog_selected: "SUM",
+            formula_dialog_search,
+            recent_functions: vec!["SUM", "AVERAGE", "IF", "COUNT", "MAX", "SUMIF"],
+            formula_ac_index: 0,
+            formula_point_anchor: None,
+            formula_point_span: None,
             task_pane: None,
             formula_input,
             doc_editor,
@@ -776,6 +931,7 @@ impl PlumeWorkspace {
                 sub_doc_replace,
                 sub_sheet_comment,
                 sub_custom_color,
+                sub_formula_dialog,
             ],
         }
     }
@@ -1071,14 +1227,24 @@ impl Render for PlumeWorkspace {
 
         if let Some(ac_popup) = self.render_formula_autocomplete_overlay(theme, window, cx) {
             root = root.child(ac_popup);
+        } else if let Some(param_tip) = self.render_formula_param_tooltip(theme, window, cx) {
+            root = root.child(param_tip);
         }
 
         if let Some(popup) = self.ribbon_popup {
             root = root.child(self.render_ribbon_popup_overlay(popup, theme, window, cx));
         }
 
+        if let Some(fmenu) = self.formula_menu {
+            root = root.child(self.render_formula_menu_overlay(fmenu, theme, window, cx));
+        }
+
         if let Some(menu) = self.context_menu {
             root = root.child(self.render_context_menu_overlay(menu, theme, window, cx));
+        }
+
+        if self.formula_dialog_open {
+            root = root.child(self.render_insert_function_dialog(theme, cx));
         }
 
         if let Some(prompt) = self.close_prompt {

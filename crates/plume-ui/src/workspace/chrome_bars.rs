@@ -1,7 +1,8 @@
 //! 区域 3 / 4 / 7：快捷工具栏、下置文档标签栏、上下文栏（公式栏 / 水平标尺）、工作表切换栏与底部状态栏。
 
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb,
+    AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px,
+    rgb,
 };
 
 use crate::doc_canvas::render_horizontal_ruler;
@@ -434,13 +435,19 @@ impl PlumeWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
-                                            this.begin_cell_edit(Some("=SUM(".into()), w, cx);
+                                            cx.stop_propagation();
+                                            w.prevent_default();
+                                            this.open_insert_function_dialog(
+                                                Some(plume_sheet::FunctionCategory::Common),
+                                                w,
+                                                cx,
+                                            );
                                         }),
                                     )
                                     .child(lucide_icon(LucideIcon::SquareFunction, 15.0, theme.accent)),
                             ),
                     )
-                    // 公式输入区（原位编辑时同步回显实时文本，非原位编辑时直接承载可编辑输入框）
+                    // 公式输入区（原位编辑时带彩色引用底块同步回显，点击公式栏可直接转入公式栏光标精修）
                     .child(
                         div()
                             .flex_1()
@@ -452,7 +459,25 @@ impl PlumeWorkspace {
                             .text_size(px(12.5))
                             .text_color(theme.text_primary)
                             .child(if self.cell_editing {
-                                div().size_full().flex().items_center().child(live_preview).into_any_element()
+                                div()
+                                    .id("fb-live-preview")
+                                    .size_full()
+                                    .cursor_text()
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            w.prevent_default();
+                                            this.cell_editing = false;
+                                            let h = this.formula_input.focus_handle(cx);
+                                            w.focus(&h, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.render_colored_formula_preview(&live_preview, theme))
+                                    .into_any_element()
                             } else {
                                 self.formula_input.clone().into_any_element()
                             }),

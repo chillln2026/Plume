@@ -10,7 +10,10 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point,
     prelude::*, px, relative, rgb, rgba, size,
 };
+use plume_sheet::extract_formula_references;
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::sheet_canvas::FORMULA_REF_PALETTE;
 
 actions!(
     plume_input,
@@ -35,6 +38,7 @@ actions!(
         InputCancel,
         InputUndo,
         InputRedo,
+        InputF4,
     ]
 );
 
@@ -63,6 +67,7 @@ pub fn register_text_input_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-z", InputUndo, ctx),
         KeyBinding::new("ctrl-y", InputRedo, ctx),
         KeyBinding::new("ctrl-shift-z", InputRedo, ctx),
+        KeyBinding::new("f4", InputF4, ctx),
     ]);
 }
 
@@ -87,6 +92,10 @@ pub enum TextInputEvent {
     Undo,
     /// 用户在输入框聚焦状态下按下 `Ctrl+Y` / `Ctrl+Shift+Z`（交由上层重做）。
     Redo,
+    /// 用户按下 `F4` 切换公式光标处单元格引用的绝对/相对模式（`E6` -> `$E$6` -> `E$6` -> `$E6`）。
+    CycleRefAbs,
+    /// 用户通过鼠标点击主动聚焦了输入框（用于公式栏直接点击激活同步编辑态）。
+    Focused,
 }
 
 /// 轻量自研 GPUI 文本输入框（同时支持单行公式/查找编辑与多行无边框所见即所得 Word 段落编辑）。
@@ -115,6 +124,10 @@ pub struct PlumeTextInput {
     pub accent_color: Rgba,
     /// 首次进入编辑态时记录的鼠标点击坐标，首帧排版完成后直接将光标落点对准点击字间。
     pub pending_click_pos: Option<Point<Pixels>>,
+    /// 是否启用 Excel 公式引用彩色高亮（公式栏与单元格原位编辑开启，使 `E6` 等引用与网格彩框同色呼应）。
+    pub formula_highlight: bool,
+    /// 单行模式下是否将 `↑` / `↓` 方向键作为 `MoveOutUp` / `MoveOutDown` 上抛（用于公式自动补全菜单键盘上下选择）。
+    pub intercept_up_down: bool,
 }
 
 impl EventEmitter<TextInputEvent> for PlumeTextInput {}
@@ -140,6 +153,8 @@ impl PlumeTextInput {
             multiline: false,
             accent_color: rgb(0x1D6F42),
             pending_click_pos: None,
+            formula_highlight: false,
+            intercept_up_down: false,
         }
     }
 
@@ -167,6 +182,11 @@ impl PlumeTextInput {
         }
     }
 
+    /// 读取当前文本选区 UTF-8 字节范围。
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
     /// 以编程方式设置文本内容并将光标移至末尾。
     pub fn set_text(
         &mut self,
@@ -177,6 +197,29 @@ impl PlumeTextInput {
         let next: SharedString = text.into();
         let len = next.len();
         self.set_text_with_cursor(next, len, window, cx);
+    }
+
+    /// 以编程方式设置文本内容并选中指定 UTF-8 字节范围（用于自动求和选中 `E3:E7` 便于直接改拖区域）。
+    pub fn set_text_with_selection(
+        &mut self,
+        text: impl Into<SharedString>,
+        sel: Range<usize>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next: SharedString = text.into();
+        let s = clamp_char_boundary(&next, sel.start);
+        let e = clamp_char_boundary(&next, sel.end).max(s);
+        self.content = next;
+        self.selected_range = s..e;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_x = px(0.0);
+        self.pending_click_pos = None;
+        if let Some(w) = window {
+            w.notify_text_input_changed(&self.focus_handle);
+        }
+        cx.notify();
     }
 
     /// 以编程方式设置文本内容并指定光标落点（自动安全对齐 UTF-8 字符边界）。
@@ -224,7 +267,11 @@ impl PlumeTextInput {
 
     fn up(&mut self, _: &InputUp, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
-            self.move_to(0, window, cx);
+            if self.intercept_up_down {
+                cx.emit(TextInputEvent::MoveOutUp);
+            } else {
+                self.move_to(0, window, cx);
+            }
             return;
         }
         if let Some(ref wrapped) = self.last_wrapped {
@@ -246,7 +293,11 @@ impl PlumeTextInput {
 
     fn down(&mut self, _: &InputDown, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
-            self.move_to(self.content.len(), window, cx);
+            if self.intercept_up_down {
+                cx.emit(TextInputEvent::MoveOutDown);
+            } else {
+                self.move_to(self.content.len(), window, cx);
+            }
             return;
         }
         if let Some(ref wrapped) = self.last_wrapped {
@@ -368,6 +419,10 @@ impl PlumeTextInput {
         cx.emit(TextInputEvent::Redo);
     }
 
+    fn cycle_ref_abs(&mut self, _: &InputF4, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::CycleRefAbs);
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -384,6 +439,7 @@ impl PlumeTextInput {
         } else {
             self.move_to(idx, window, cx);
         }
+        cx.emit(TextInputEvent::Focused);
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -706,11 +762,12 @@ impl EntityInputHandler for PlumeTextInput {
     }
 }
 
-/// 构造当前输入框对应的 `TextRun` 列表（含 IME 组合态下划线标记）。
+/// 构造当前输入框对应的 `TextRun` 列表（含 IME 组合态下划线与可选 Excel 公式引用彩色高亮）。
 fn build_input_runs(
     content: &SharedString,
     placeholder: &SharedString,
     marked_range: Option<&Range<usize>>,
+    formula_highlight: bool,
     style: &gpui::TextStyle,
 ) -> (SharedString, Vec<TextRun>) {
     let (display_text, text_color) = if content.is_empty() {
@@ -755,10 +812,49 @@ fn build_input_runs(
         .into_iter()
         .filter(|r| r.len > 0)
         .collect();
-        (display_text, runs)
-    } else {
-        (display_text, vec![base_run])
+        return (display_text, runs);
     }
+
+    if formula_highlight && content.trim_start().starts_with('=') {
+        let refs = extract_formula_references(content);
+        if !refs.is_empty() {
+            let mut runs = Vec::with_capacity(refs.len() * 2 + 1);
+            let mut pos = 0usize;
+            for href in refs {
+                let rs = href.span.start.min(display_text.len());
+                let re = href.span.end.min(display_text.len());
+                if rs < pos || re <= rs {
+                    continue;
+                }
+                if rs > pos {
+                    runs.push(TextRun {
+                        len: rs - pos,
+                        ..base_run.clone()
+                    });
+                }
+                let (fg_hex, bg_hex) =
+                    FORMULA_REF_PALETTE[href.color_index % FORMULA_REF_PALETTE.len()];
+                runs.push(TextRun {
+                    len: re - rs,
+                    color: rgb(fg_hex).into(),
+                    background_color: Some(rgba(bg_hex).into()),
+                    ..base_run.clone()
+                });
+                pos = re;
+            }
+            if pos < display_text.len() {
+                runs.push(TextRun {
+                    len: display_text.len() - pos,
+                    ..base_run.clone()
+                });
+            }
+            if !runs.is_empty() {
+                return (display_text, runs);
+            }
+        }
+    }
+
+    (display_text, vec![base_run])
 }
 
 struct InputTextElement {
@@ -832,6 +928,7 @@ impl gpui::Element for InputTextElement {
                     &input.content,
                     &input.placeholder,
                     input.marked_range.as_ref(),
+                    input.formula_highlight,
                     &style_for_measure,
                 );
                 let measured_h = window
@@ -878,6 +975,7 @@ impl gpui::Element for InputTextElement {
             &content,
             &input.placeholder,
             input.marked_range.as_ref(),
+            input.formula_highlight,
             inherited_style,
         );
 
@@ -1146,6 +1244,7 @@ impl Render for PlumeTextInput {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::cycle_ref_abs))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

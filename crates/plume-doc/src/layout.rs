@@ -51,6 +51,13 @@ pub enum PageBlock {
         /// 文本框占据的视觉高度（逻辑像素）。
         height_px: f32,
     },
+    /// 结构化内容控件块（如 `<w:sdt>` 自动目录 TOC 等，保持只读富文本展示与真实分页）。
+    ContentControl {
+        /// 内容控件内部的只读富文本段落列表。
+        paragraphs: Vec<ParagraphView>,
+        /// 占据的视觉高度（逻辑像素）。
+        height_px: f32,
+    },
 }
 
 /// 单页 A4 排版结果。
@@ -395,7 +402,7 @@ pub fn estimate_table_row_height_px(table: &TableView, row_idx: usize, avail_w: 
     let styles = table.cell_styles.get(row_idx);
     let col_count = row.len().max(1);
     let total_grid_pt: f32 = table.col_widths_pt.iter().copied().sum();
-    let mut max_h = 16.0f32;
+    let mut max_h = 14.0f32;
     let mut grid_cursor = 0usize;
 
     for (c_idx, text) in row.iter().enumerate() {
@@ -417,7 +424,7 @@ pub fn estimate_table_row_height_px(table: &TableView, row_idx: usize, avail_w: 
         };
         grid_cursor += span;
 
-        let inner_w = (cell_w - 8.0).max(24.0);
+        let inner_w = (cell_w - 6.0).max(24.0);
         let mut lines = 0usize;
         for part in text.split('\n') {
             let line_w: f32 = part
@@ -426,7 +433,7 @@ pub fn estimate_table_row_height_px(table: &TableView, row_idx: usize, avail_w: 
                 .sum();
             lines += (line_w / inner_w).ceil().max(1.0) as usize;
         }
-        let text_h = lines.max(1) as f32 * (font_px * 1.24) + 5.0;
+        let text_h = lines.max(1) as f32 * (font_px * 1.12) + 3.0;
         let img_h: f32 = cell_st
             .map(|s| {
                 s.images
@@ -554,19 +561,29 @@ pub fn paginate_lazy_with_setup(
                     lines.len() as f32 * line_h
                 };
                 let max_img_h = (content_h * 0.82).max(180.0);
-                let images_h: f32 = para
-                    .images
-                    .iter()
-                    .map(|im| {
-                        let scale_w = if im.width_px > avail_w && im.width_px > 1.0 {
-                            avail_w / im.width_px
-                        } else {
-                            1.0
-                        };
-                        let scaled_h = im.height_px * scale_w;
-                        scaled_h.min(max_img_h).max(20.0) + 6.0
-                    })
-                    .sum();
+                // 按 flex-wrap 横排换行精确累加段内多图高度（避免同段横排多图被误算成竖排叠加溢出至下一页）
+                let mut images_h = 0.0f32;
+                let mut img_row_w = 0.0f32;
+                let mut img_row_h = 0.0f32;
+                let img_gap = 8.0f32;
+                for im in &para.images {
+                    let scale = (avail_w / im.width_px.max(1.0))
+                        .min(max_img_h / im.height_px.max(1.0))
+                        .min(1.0);
+                    let dw = (im.width_px * scale).max(16.0);
+                    let dh = (im.height_px * scale).max(16.0);
+                    if img_row_w > 0.5 && img_row_w + img_gap + dw > avail_w {
+                        images_h += img_row_h + img_gap;
+                        img_row_w = dw;
+                        img_row_h = dh;
+                    } else {
+                        img_row_w += if img_row_w > 0.5 { img_gap + dw } else { dw };
+                        img_row_h = img_row_h.max(dh);
+                    }
+                }
+                if img_row_h > 0.0 {
+                    images_h += img_row_h + 8.0;
+                }
                 let block_h = space_before_px + text_h + images_h + space_after_px;
 
                 let page_has_blocks = !pages.last().unwrap().blocks.is_empty();
@@ -624,7 +641,7 @@ pub fn paginate_lazy_with_setup(
                     let mut row_start = 0usize;
                     let mut hit_limit = false;
                     while row_start < total_rows {
-                        let mut chunk_h = 8.0f32;
+                        let mut chunk_h = 4.0f32;
                         let mut row_end = row_start;
                         while row_end < total_rows {
                             let rh = estimate_table_row_height_px(table, row_end, col_w);
@@ -689,6 +706,37 @@ pub fn paginate_lazy_with_setup(
                     text: text.clone(),
                     height_px: block_h,
                 });
+            }
+            BodyBlockView::ContentControl { paragraphs } => {
+                let mut block_h = 4.0f32;
+                let mut triggers_break_after = false;
+                for p in paragraphs {
+                    let (font_px, line_h) =
+                        paragraph_metrics_px_with_grid(p, setup.doc_grid_line_pitch_pt);
+                    let lines = wrap_cjk_mixed_lines(&p.text, col_w.max(100.0), font_px, 0.0);
+                    block_h += p.space_before_pt * (96.0 / 72.0)
+                        + lines.len().max(1) as f32 * line_h
+                        + p.space_after_pt * (96.0 / 72.0);
+                    if p.page_break_after {
+                        triggers_break_after = true;
+                    }
+                }
+                if cur_col_h > 0.5 && cur_col_h + block_h > content_h {
+                    if !advance_slot(&mut pages, &mut cur_col_idx, &mut cur_col_h, false) {
+                        has_more_pages = true;
+                        break;
+                    }
+                }
+                cur_col_h += block_h;
+                let page = pages.last_mut().unwrap();
+                page.used_height_px = page.used_height_px.max(cur_col_h);
+                page.blocks.push(PageBlock::ContentControl {
+                    paragraphs: paragraphs.clone(),
+                    height_px: block_h,
+                });
+                if triggers_break_after {
+                    pending_hard_page_break = true;
+                }
             }
         }
         processed_blocks += 1;

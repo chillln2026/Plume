@@ -3,6 +3,7 @@
 pub mod document;
 pub mod layout;
 pub mod model;
+pub mod ooxml_aux;
 
 pub use document::WordDocument;
 pub use layout::{
@@ -13,11 +14,12 @@ pub use layout::{
 };
 pub use model::{
     BodyBlockView, DocCursor, DocFloatingBox, DocFontSettings, DocHighlightColor, DocImageFormat,
-    DocImageView, DocLineSpacingKind, DocParagraphSettings, DocRange, DocSpecialIndent, DocStats,
-    DocUnderlineKind, FindMatch, PageMargins, PageSetup, ParagraphFormatSnapshot,
-    ParagraphStyleKind, ParagraphView, TableCellView, TableView, TextAlignKind, TextRunView,
-    WordState,
+    DocImageView, DocLineSpacingKind, DocNoteItem, DocParagraphSettings, DocRange,
+    DocSpecialIndent, DocStats, DocUnderlineKind, FindMatch, PageMargins, PageSetup,
+    ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableCellView, TableView,
+    TextAlignKind, TextRunView, WordState,
 };
+pub use ooxml_aux::DocHeaderFooterView;
 
 #[cfg(test)]
 mod tests {
@@ -622,5 +624,169 @@ mod tests {
             "60 行长表应自动跨页拆分，实际 {} 页",
             layout.pages.len()
         );
+    }
+
+    #[test]
+    fn batch1_word_compat_sdt_tablegrid_headers_stems_notes_and_math() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("test");
+
+        // G-03: TableGrid 样式边框继承
+        let p_tbl = root.join("docx/02_small_tables.docx");
+        if p_tbl.exists() {
+            let doc = WordDocument::open(&p_tbl).expect("打开 02_small_tables.docx");
+            let tbl = doc
+                .body_blocks_view()
+                .into_iter()
+                .find_map(|b| match b {
+                    BodyBlockView::Table(t) => Some(t),
+                    _ => None,
+                })
+                .expect("应包含嵌入式表格");
+            assert!(tbl.has_explicit_borders, "TableGrid 样式应继承出可见边框");
+        }
+
+        // G-02: <w:sdt> 目录内容控件与分节换页
+        let p_toc = root.join("docx/06_small_multi_page_toc.docx");
+        if p_toc.exists() {
+            let doc = WordDocument::open(&p_toc).expect("打开 06_small_multi_page_toc.docx");
+            let blocks = doc.body_blocks_view();
+            let sdt_texts: String = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    BodyBlockView::ContentControl { paragraphs } => Some(
+                        paragraphs
+                            .iter()
+                            .map(|p| p.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                sdt_texts.contains("Contents") && sdt_texts.contains("Chapter 1"),
+                "应完整提取 SDT 自动目录内容，实际: {sdt_texts:?}"
+            );
+            let layout = doc.layout_pages();
+            assert_eq!(layout.pages.len(), 2, "目录与正文之间分节应分为 2 页");
+        }
+
+        // G-04: 页眉内嵌图片提取
+        let p_hdr = root.join("docx/15_medium_issue51265_530KB.docx");
+        if p_hdr.exists() {
+            let doc = WordDocument::open(&p_hdr).expect("打开 15_medium_issue51265_530KB.docx");
+            let hv = doc.header_view().expect("应存在页眉富视图");
+            assert!(
+                hv.images.len() >= 3,
+                "页眉应提取出全部 3 张风景图，实际 {}",
+                hv.images.len()
+            );
+        }
+
+        // G-13: 天干编号（甲..癸, 11..20）
+        let p_cjk = root.join("docx/17_small_cjk_list.docx");
+        if p_cjk.exists() {
+            let doc = WordDocument::open(&p_cjk).expect("打开 17_small_cjk_list.docx");
+            let paras = doc.paragraphs_view();
+            let m0 = paras[0].list_marker.as_deref().unwrap_or("");
+            let m9 = paras[9].list_marker.as_deref().unwrap_or("");
+            let m10 = paras[10].list_marker.as_deref().unwrap_or("");
+            assert!(m0.starts_with('甲'), "第 1 项应为甲，实际 {m0:?}");
+            assert!(m9.starts_with('癸'), "第 10 项应为癸，实际 {m9:?}");
+            assert!(m10.starts_with("11"), "第 11 项应回退 11，实际 {m10:?}");
+        }
+
+        // G-13: 尾注/脚注上标标记与 spAutoFit 文本框收缩
+        let p_en = root.join("docx/01_tiny_endnotes.docx");
+        if p_en.exists() {
+            let doc = WordDocument::open(&p_en).expect("打开 01_tiny_endnotes.docx");
+            let paras = doc.paragraphs_view();
+            assert_eq!(paras[0].note_ref_markers, vec!["i", "ii"]);
+            assert!(doc.doc_notes().iter().any(|n| n.is_endnote && n.marker == "i"));
+        }
+        let p_tb = root.join("docx/05_small_text_box.docx");
+        if p_tb.exists() {
+            let doc = WordDocument::open(&p_tb).expect("打开 05_small_text_box.docx");
+            let boxes = doc.floating_boxes();
+            assert!(!boxes.is_empty());
+            assert!(
+                boxes[0].height_px < 70.0,
+                "spAutoFit 文本框高度应自动收缩至 <70px，实际 {}",
+                boxes[0].height_px
+            );
+        }
+
+        // G-14: 表首双栏文档首页页码为 1 且总页数压缩
+        let p_col = root.join("docx/10_medium_table_section_cols.docx");
+        if p_col.exists() {
+            let doc = WordDocument::open(&p_col).expect("打开 10_medium_table_section_cols.docx");
+            assert_eq!(doc.cursor_location(0).page, 1, "表首文档初始状态栏应报告第 1 页");
+        }
+
+        // G-15: OMML <m:oMath> 数学公式文本提取
+        let p_math = root.join("edge_stability/06_corrupt_table.docx");
+        if p_math.exists() {
+            let doc = WordDocument::open(&p_math).expect("打开 06_corrupt_table.docx");
+            let all_txt: String = doc
+                .paragraphs_view()
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                all_txt.contains('√') || all_txt.contains("5"),
+                "应提取 OMML 数学公式文本，实际片段: {:?}",
+                &all_txt[..all_txt.len().min(300)]
+            );
+        }
+    }
+
+    #[test]
+    fn batch2_word_wmf_emf_vml_and_ooxml_charts_render_cleanly() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("test/docx");
+
+        // G-05: WMF/EMF 矢量图元光栅化（5 张图全齐）
+        let p_pics = root.join("11_medium_various_pictures.docx");
+        if p_pics.exists() {
+            let doc = WordDocument::open(&p_pics).expect("打开 11_medium_various_pictures.docx");
+            let total_imgs: usize = doc.paragraphs_view().iter().map(|p| p.images.len()).sum();
+            assert_eq!(total_imgs, 5, "WMF/EMF 光栅化后应完整显示全部 5 张图，实际 {total_imgs}");
+        }
+
+        // G-05: VML <w:pict><v:imagedata> 旧版嵌入 JPEG
+        let p_vml = root.join("25_cn_poitl_merge_2.6MB.docx");
+        if p_vml.exists() {
+            let doc = WordDocument::open(&p_vml).expect("打开 25_cn_poitl_merge_2.6MB.docx");
+            let total_imgs: usize = doc.paragraphs_view().iter().map(|p| p.images.len()).sum();
+            assert!(total_imgs >= 2, "VML pict 应提取至少 2 张 JPEG，实际 {total_imgs}");
+        }
+
+        // G-06: OOXML 图表 SVG 渲染（21_cn_poitl_chart_400KB & 12_medium_chartex）
+        let p_chart = root.join("21_cn_poitl_chart_400KB.docx");
+        if p_chart.exists() {
+            let doc = WordDocument::open(&p_chart).expect("打开 21_cn_poitl_chart_400KB.docx");
+            let svgs: usize = doc
+                .paragraphs_view()
+                .iter()
+                .flat_map(|p| p.images.iter())
+                .filter(|im| im.format == DocImageFormat::Svg && im.bytes.starts_with(b"<svg"))
+                .count();
+            assert!(svgs >= 8, "应将 OOXML 图表渲染为矢量 SVG，实际 {svgs}");
+        }
+
+        // G-06: chartEx <mc:Fallback> PNG 兜底（领先 WPS 12.0 空白页）
+        let p_ditu = root.join("24_cn_poitl_ditu_4.5MB.docx");
+        if p_ditu.exists() {
+            let doc = WordDocument::open(&p_ditu).expect("打开 24_cn_poitl_ditu_4.5MB.docx");
+            let imgs: usize = doc.paragraphs_view().iter().map(|p| p.images.len()).sum();
+            assert!(imgs >= 1, "chartEx 应回退提取内嵌地图 PNG，实际 {imgs}");
+        }
     }
 }

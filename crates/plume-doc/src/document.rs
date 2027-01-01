@@ -10,10 +10,11 @@ use crate::layout::{
     CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy_with_setup,
 };
 use crate::model::{
-    BodyBlockView, DocCursor, DocFloatingBox, DocFontSettings, DocRange, DocStats, FindMatch,
-    PageMargins, PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView,
+    BodyBlockView, DocCursor, DocFloatingBox, DocFontSettings, DocNoteItem, DocRange, DocStats,
+    FindMatch, PageMargins, PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView,
     TextAlignKind, WordState,
 };
+use crate::ooxml_aux::DocHeaderFooterView;
 
 /// 单段文本修改命令（同时保存变更前后的 Run 列表，确保撤销/重做不丢失局部字符样式）。
 #[derive(Debug)]
@@ -407,8 +408,14 @@ pub struct WordDocument {
     header_text: Option<String>,
     /// 主节页脚文本缓存。
     footer_text: Option<String>,
+    /// 主节页眉富视图（含对齐与页眉内嵌图片）。
+    header_view: Option<DocHeaderFooterView>,
+    /// 主节页脚富视图（含对齐与页脚内嵌图片）。
+    footer_view: Option<DocHeaderFooterView>,
     /// 文档脚注与尾注条目缓存。
     notes: Vec<(i32, String)>,
+    /// 结构化脚注与尾注列表（区分脚注/尾注及超链接样式）。
+    doc_notes: Vec<DocNoteItem>,
     /// 懒分页当前已展开排版的页数上限（首屏优先排版前 4 页，滚动按需增量扩展）。
     pub rendered_page_limit: usize,
     /// 非撤销栈格式/表格结构变更脏标记（确保仅修改格式或插表后退出同样触发未保存提示）。
@@ -452,12 +459,16 @@ impl WordDocument {
         let setup = state.page_setup();
         let header_text = state.header_text();
         let footer_text = state.footer_text();
+        let header_view = state.header_view();
+        let footer_view = state.footer_view();
         let notes = state.notes();
+        let doc_notes = state.doc_notes();
+        let starts_with_table = state.first_body_block_is_table();
         Self {
             state,
             undo_stack: UndoStack::new(500),
             active_paragraph: 0,
-            active_table: None,
+            active_table: starts_with_table.then_some(0),
             file_path,
             title,
             zoom: 1.0,
@@ -471,7 +482,10 @@ impl WordDocument {
             show_line_numbers: setup.show_line_numbers,
             header_text,
             footer_text,
+            header_view,
+            footer_view,
             notes,
+            doc_notes,
             rendered_page_limit: 4,
             format_dirty: false,
             body_blocks_cache: RefCell::new(None),
@@ -500,10 +514,28 @@ impl WordDocument {
         self.footer_text.as_deref()
     }
 
+    /// 返回缓存的主节页眉富视图（含对齐与页眉图片）。
+    #[inline]
+    pub fn header_view(&self) -> Option<&DocHeaderFooterView> {
+        self.header_view.as_ref()
+    }
+
+    /// 返回缓存的主节页脚富视图（含对齐与页脚图片）。
+    #[inline]
+    pub fn footer_view(&self) -> Option<&DocHeaderFooterView> {
+        self.footer_view.as_ref()
+    }
+
     /// 返回缓存的文档脚注与尾注条目列表。
     #[inline]
     pub fn notes(&self) -> &[(i32, String)] {
         &self.notes
+    }
+
+    /// 返回结构化脚注与尾注列表（区分脚注/尾注及超链接标记）。
+    #[inline]
+    pub fn doc_notes(&self) -> &[DocNoteItem] {
+        &self.doc_notes
     }
 
     /// 切换页面页边距预设并同步写回 `.docx` 底层 `<w:sectPr><w:pgMar>`。
@@ -1442,6 +1474,25 @@ impl WordDocument {
     /// 计算活动段落与字符列对应的精确页码/行号/列号。
     pub fn cursor_location(&self, char_col: usize) -> CursorLocation {
         let layout = self.layout_pages();
+        // 当文档以嵌入式表格开头且当前激活焦点停留在表内时，按该表格首页报告页码（避免首页误报末页）
+        if let Some(t_idx) = self.active_table {
+            for page in &layout.pages {
+                if page.blocks.iter().any(|b| {
+                    matches!(
+                        b,
+                        crate::layout::PageBlock::Table { table, .. } if table.table_index == t_idx
+                    )
+                }) {
+                    return CursorLocation {
+                        page: page.page_number,
+                        total_pages: layout.estimated_total_pages.max(1),
+                        section: 1,
+                        line: 1,
+                        col: char_col + 1,
+                    };
+                }
+            }
+        }
         locate_paragraph_cursor(&layout, self.active_paragraph, char_col)
     }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use oxml_drawing::color::ColorChoice as DrawColorChoice;
 use plume_core::{BorderEdge, BorderLineStyle, Borders, ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
-use rdocx::paragraph::ParagraphBorderEdge;
+use rdocx::paragraph::{ParagraphBorderEdge, ParagraphItemRef};
 use rdocx::run::{BreakKind, RunItemRef};
 use rdocx::table::{CellBorderEdge, TableBorderEdge, TableBorderRef, VMerge};
 use rdocx::{
@@ -17,13 +17,18 @@ use rdocx::{
     RunFontSlot as RdocxFontSlot, ST_DocGrid, StoryKind, TableRef,
     UnderlineStyle as RdocxUnderlineStyle,
 };
+use rdocx_oxml::borders::CT_BorderEdge;
+use rdocx_oxml::content_control::{CT_Sdt, SdtContent};
 use rdocx_oxml::document::BodyContent as OxmlBodyContent;
 use rdocx_oxml::drawing::{
     AnchorAlignH, AnchorAlignV, CT_Anchor, CT_Drawing, CT_ShapeColor, ST_RelativeFromH,
     ST_RelativeFromV,
 };
-use rdocx_oxml::text::{CT_P, RunContent as OxmlRunContent};
+use rdocx_oxml::math::{MathArgument, MathExpression, OfficeMath};
+use rdocx_oxml::text::{BreakType as OxmlBreakType, CT_P, RunContent as OxmlRunContent};
 use rustc_hash::FxHashMap;
+
+use crate::ooxml_aux::{DocAuxAssets, DocHeaderFooterView, decode_or_rasterize_image};
 
 /// Word 段落内置样式类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -776,6 +781,8 @@ pub struct ParagraphView {
     pub shading_fill: Option<ColorRgb>,
     /// 段内超链接字节区间列表（用于蓝色下划线渲染）。
     pub hyperlink_ranges: Vec<(usize, usize)>,
+    /// 段落内引用的脚注/尾注上标标记列表（如 `["i", "ii"]` 或 `["1"]`，仅用于展示不污染可编辑正文）。
+    pub note_ref_markers: Vec<String>,
     /// 中文避头尾控制。
     pub kinsoku: bool,
     /// 允许西文在单词中间换行。
@@ -953,7 +960,22 @@ pub struct TableView {
     pub has_explicit_borders: bool,
 }
 
-/// 文档正文有序流块（精确保持段落、表格与文本框在原 `.docx` 中的穿插顺序）。
+/// 文档脚注或尾注条目（区分脚注/尾注排版位置与超链接样式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocNoteItem {
+    /// OOXML 编号 ID。
+    pub id: i32,
+    /// 显示标号（脚注用 `1, 2...`，尾注用小写罗马 `i, ii...`）。
+    pub marker: String,
+    /// 注释正文。
+    pub text: String,
+    /// `true` 为尾注（紧随正文末尾展示），`false` 为脚注（固定在页底展示）。
+    pub is_endnote: bool,
+    /// 注释正文是否含超链接（展示蓝色下划线链接风格）。
+    pub has_hyperlink: bool,
+}
+
+/// 文档正文有序流块（精确保持段落、表格、内容控件与文本框在原 `.docx` 中的穿插顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BodyBlockView {
     /// 文本段落块。
@@ -962,6 +984,8 @@ pub enum BodyBlockView {
     Table(TableView),
     /// 独立浮动文本框块（如封面/证书/文本框文档中的 `<w:txbxContent>`）。
     TextBox { text: String },
+    /// 结构化内容控件块（如 `<w:sdt>` 自动目录 TOC，保持只读富文本呈现与真实位置）。
+    ContentControl { paragraphs: Vec<ParagraphView> },
 }
 
 /// 查找命中结果条目。
@@ -1096,8 +1120,10 @@ pub struct DocStats {
 
 /// Word 文档内部状态，直接持有 `rdocx::Document` 以确保复杂 `.docx` 节点的无损透传。
 pub struct WordState {
-    /// 底层 `rdocx` 文档实例。
-    inner: RdocxDoc,
+    /// 底层 `rdocx` 文档实例（堆装箱以避免在 Windows 1–2MB 默认栈上触发大帧溢出）。
+    inner: Box<RdocxDoc>,
+    /// 从 `.docx` 归档轻量提取的只读辅助渲染资源（页眉/页脚富图文与脚注超链接标记）。
+    aux: DocAuxAssets,
 }
 
 impl fmt::Debug for WordState {
@@ -1124,7 +1150,10 @@ impl WordState {
             p.mark().set_font("SimSun");
             p.mark().set_size(10.5);
         }
-        Self { inner }
+        Self {
+            inner: Box::new(inner),
+            aux: DocAuxAssets::default(),
+        }
     }
 
     /// 创建中文排版演示文档，展示标题样式、首行缩进、1.5 倍行距、中文避头尾断行与嵌入式表格。
@@ -1229,25 +1258,30 @@ impl WordState {
             p.mark().set_size(10.5);
             p.mark().set_font("SimSun");
         }
-        Self { inner }
+        Self {
+            inner: Box::new(inner),
+            aux: DocAuxAssets::default(),
+        }
     }
 
     /// 通过 `plume-io` 适配层打开本地 `.docx` 文档。
     pub fn open_file(path: &Path) -> PlumeResult<Self> {
-        let mut inner = RdocxCodec.open_file(path)?;
+        let mut inner = Box::new(RdocxCodec.open_file(path)?);
         if inner.paragraph_count() == 0 {
             inner.add_paragraph("");
         }
-        Ok(Self { inner })
+        let aux = DocAuxAssets::load_from_path(path);
+        Ok(Self { inner, aux })
     }
 
     /// 通过 `plume-io` 适配层从字节流加载 `.docx` 文档。
     pub fn open_bytes(bytes: &[u8]) -> PlumeResult<Self> {
-        let mut inner = RdocxCodec.open_bytes(bytes)?;
+        let mut inner = Box::new(RdocxCodec.open_bytes(bytes)?);
         if inner.paragraph_count() == 0 {
             inner.add_paragraph("");
         }
-        Ok(Self { inner })
+        let aux = DocAuxAssets::load_from_bytes(bytes);
+        Ok(Self { inner, aux })
     }
 
     /// 通过 `plume-io` 适配层无损保存至 `.docx` 文件。
@@ -1346,29 +1380,91 @@ impl WordState {
 
     /// 读取文档主节页眉纯文本（无页眉或仅空白时返回 `None`）。
     pub fn header_text(&self) -> Option<String> {
-        self.inner
-            .header_text()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        self.aux
+            .header
+            .as_ref()
+            .and_then(|h| h.text.clone())
+            .or_else(|| {
+                self.inner
+                    .header_text()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     /// 读取文档主节页脚纯文本（无页脚或仅空白时返回 `None`）。
     pub fn footer_text(&self) -> Option<String> {
-        self.inner
-            .footer_text()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        self.aux
+            .footer
+            .as_ref()
+            .and_then(|f| f.text.clone())
+            .or_else(|| {
+                self.inner
+                    .footer_text()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
     }
 
-    /// 读取文档全部脚注与尾注条目 `(编号, 文本)`（对长文档避免全量 XML 故事重扫描以保持毫秒级打开）。
-    pub fn notes(&self) -> Vec<(i32, String)> {
-        let mut out: Vec<(i32, String)> = self
-            .inner
-            .footnotes()
-            .into_iter()
-            .filter(|(_, txt)| !txt.trim().is_empty())
-            .collect();
-        if self.inner.paragraph_count() <= 30
+    /// 读取主节页眉富视图（包含页眉内嵌图片与段落对齐方式；无辅助解析数据时回退纯文本视图）。
+    pub fn header_view(&self) -> Option<DocHeaderFooterView> {
+        if let Some(ref h) = self.aux.header
+            && !h.is_empty()
+        {
+            return Some(h.clone());
+        }
+        self.header_text().map(|t| DocHeaderFooterView {
+            text: Some(t),
+            alignment: TextAlignKind::Center,
+            images: Vec::new(),
+        })
+    }
+
+    /// 读取主节页脚富视图（包含页脚内嵌图片与段落对齐方式）。
+    pub fn footer_view(&self) -> Option<DocHeaderFooterView> {
+        if let Some(ref f) = self.aux.footer
+            && !f.is_empty()
+        {
+            return Some(f.clone());
+        }
+        self.footer_text().map(|t| DocHeaderFooterView {
+            text: Some(t),
+            alignment: TextAlignKind::Center,
+            images: Vec::new(),
+        })
+    }
+
+    /// 判断文档正文首个可见块是否为表格（用于表首文档正确初始化首页页码与焦点）。
+    pub fn first_body_block_is_table(&self) -> bool {
+        matches!(
+            self.inner.raw_ct_document().body.content.first().map(AsRef::as_ref),
+            Some(OxmlBodyContent::Table(_))
+        )
+    }
+
+    /// 读取结构化脚注与尾注条目（区分脚注/尾注展示位置、罗马/阿拉伯编号及超链接样式）。
+    pub fn doc_notes(&self) -> Vec<DocNoteItem> {
+        let mut out = Vec::new();
+        for (id, txt) in self.inner.footnotes() {
+            let trimmed = txt.trim();
+            if trimmed.is_empty() || id <= 0 {
+                continue;
+            }
+            let has_hyperlink = self
+                .aux
+                .footnote_has_hyperlink
+                .get(&id)
+                .copied()
+                .unwrap_or(false);
+            out.push(DocNoteItem {
+                id,
+                marker: id.to_string(),
+                text: trimmed.to_string(),
+                is_endnote: false,
+                has_hyperlink,
+            });
+        }
+        if self.inner.paragraph_count() <= 40
             && let Ok(stories) = self.inner.other_story_texts()
         {
             let mut en_id = 1i32;
@@ -1382,13 +1478,27 @@ impl WordState {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if !joined.is_empty() {
-                        out.push((en_id, joined));
+                        out.push(DocNoteItem {
+                            id: en_id,
+                            marker: to_roman(en_id as u32).to_ascii_lowercase(),
+                            text: joined,
+                            is_endnote: true,
+                            has_hyperlink: false,
+                        });
                         en_id += 1;
                     }
                 }
             }
         }
         out
+    }
+
+    /// 读取文档全部脚注与尾注条目 `(编号, 文本)`（对长文档避免全量 XML 故事重扫描以保持毫秒级打开）。
+    pub fn notes(&self) -> Vec<(i32, String)> {
+        self.doc_notes()
+            .into_iter()
+            .map(|n| (n.id, n.text))
+            .collect()
     }
 
     /// 将用户在界面切换的页边距同步写入底层 OOXML `<w:sectPr><w:pgMar>`（保存 `.docx` 时持久化生效）。
@@ -1430,11 +1540,11 @@ impl WordState {
         None
     }
 
-    /// 读取指定段落纯文本。
+    /// 读取指定段落纯文本（当段落内含 `<m:oMath>` 数学公式时按出现顺序内联拼接公式文本，确保编辑器与渲染字节一致）。
     pub fn paragraph_text(&self, index: usize) -> String {
         self.inner
             .paragraph(index)
-            .map(|p| p.text())
+            .map(|p| extract_paragraph_text_with_math(&p))
             .unwrap_or_default()
     }
 
@@ -2305,17 +2415,30 @@ impl WordState {
         let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
         let mut style_cache = StyleResolveCache::default();
         let mut img_cache = ImageBytesCache::default();
+        let raw_ct_p = self
+            .inner
+            .raw_ct_document()
+            .body
+            .content
+            .get(slot)
+            .and_then(|c| match c.as_ref() {
+                OxmlBodyContent::Paragraph(cp) => Some(cp.as_ref()),
+                _ => None,
+            });
         self.inner.paragraph(para_index).map(|p| {
-            build_paragraph_view(
+            let mut pv = build_paragraph_view(
                 &self.inner,
                 para_index,
                 slot,
                 &p,
+                raw_ct_p,
                 grid_pitch,
                 &mut style_cache,
                 &mut img_cache,
                 None,
-            )
+            );
+            append_aux_para_images(&mut pv.images, self.aux.para_extras.get(&para_index));
+            pv
         })
     }
 
@@ -2327,25 +2450,33 @@ impl WordState {
         let mut num_tracker = NumberingTracker::new(&self.inner);
         let mut out = Vec::new();
         let mut p_idx = 0usize;
+        let raw_items = &self.inner.raw_ct_document().body.content;
         for (slot, item) in self.inner.body_items().enumerate() {
             if let BodyItemRef::Paragraph(p) = item {
-                out.push(build_paragraph_view(
+                let raw_ct_p = raw_items.get(slot).and_then(|c| match c.as_ref() {
+                    OxmlBodyContent::Paragraph(cp) => Some(cp.as_ref()),
+                    _ => None,
+                });
+                let mut pv = build_paragraph_view(
                     &self.inner,
                     p_idx,
                     slot,
                     &p,
+                    raw_ct_p,
                     grid_pitch,
                     &mut style_cache,
                     &mut img_cache,
                     Some(&mut num_tracker),
-                ));
+                );
+                append_aux_para_images(&mut pv.images, self.aux.para_extras.get(&p_idx));
+                out.push(pv);
                 p_idx += 1;
             }
         }
         out
     }
 
-    /// 按原始 `.docx` 正文出现顺序生成段落、表格与独立文本框的混合渲染块序列。
+    /// 按原始 `.docx` 正文出现顺序生成段落、表格、内容控件（如 TOC 自动目录）与独立文本框的混合渲染块序列。
     pub fn body_blocks_view(&self) -> Vec<BodyBlockView> {
         let grid_pitch = self.page_setup().doc_grid_line_pitch_pt;
         let mut style_cache = StyleResolveCache::default();
@@ -2354,19 +2485,27 @@ impl WordState {
         let mut out = Vec::new();
         let mut p_idx = 0usize;
         let mut t_idx = 0usize;
+        let raw_items = &self.inner.raw_ct_document().body.content;
         for (slot, item) in self.inner.body_items().enumerate() {
             match item {
                 BodyItemRef::Paragraph(p) => {
-                    out.push(BodyBlockView::Paragraph(build_paragraph_view(
+                    let raw_ct_p = raw_items.get(slot).and_then(|c| match c.as_ref() {
+                        OxmlBodyContent::Paragraph(cp) => Some(cp.as_ref()),
+                        _ => None,
+                    });
+                    let mut pv = build_paragraph_view(
                         &self.inner,
                         p_idx,
                         slot,
                         &p,
+                        raw_ct_p,
                         grid_pitch,
                         &mut style_cache,
                         &mut img_cache,
                         Some(&mut num_tracker),
-                    )));
+                    );
+                    append_aux_para_images(&mut pv.images, self.aux.para_extras.get(&p_idx));
+                    out.push(BodyBlockView::Paragraph(pv));
                     p_idx += 1;
                 }
                 BodyItemRef::Table(t) => {
@@ -2379,7 +2518,27 @@ impl WordState {
                     )));
                     t_idx += 1;
                 }
-                _ => {}
+                _ => {
+                    // 展开 `<w:sdt>` 结构化内容控件（例如自动目录 TOC），保留富文本样式与分节换页
+                    if let Some(OxmlBodyContent::ContentControl(sdt)) =
+                        raw_items.get(slot).map(AsRef::as_ref)
+                    {
+                        let mut sdt_paras = Vec::new();
+                        collect_sdt_paragraphs(
+                            &self.inner,
+                            sdt,
+                            grid_pitch,
+                            &mut style_cache,
+                            &mut img_cache,
+                            &mut sdt_paras,
+                        );
+                        if !sdt_paras.is_empty() {
+                            out.push(BodyBlockView::ContentControl {
+                                paragraphs: sdt_paras,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -2784,15 +2943,15 @@ impl ImageBytesCache {
             return entry.clone();
         }
         let loaded = doc.image_data(rel_id).filter(|b| !b.is_empty()).map(|raw| {
-            let fmt = DocImageFormat::sniff(&raw);
+            let (fmt, final_bytes) = decode_or_rasterize_image(raw);
             let mut hasher = rustc_hash::FxHasher::default();
             rel_id.hash(&mut hasher);
-            raw.len().hash(&mut hasher);
-            if let Some(head) = raw.get(..32.min(raw.len())) {
+            final_bytes.len().hash(&mut hasher);
+            if let Some(head) = final_bytes.get(..32.min(final_bytes.len())) {
                 head.hash(&mut hasher);
             }
             let id = hasher.finish().max(1);
-            (id, fmt, Arc::new(raw))
+            (id, fmt, Arc::new(final_bytes))
         });
         self.by_rel_id.insert(rel_id.to_string(), loaded.clone());
         loaded
@@ -2937,7 +3096,7 @@ fn normalize_bullet_glyph(raw: &str, level: usize) -> &'static str {
     }
 }
 
-/// 按 OOXML `w:numFmt` 格式化序号（支持阿拉伯数字、补零、大小写字母、罗马数字与中文数字）。
+/// 按 OOXML `w:numFmt` 格式化序号（支持阿拉伯数字、补零、大小写字母、罗马数字、天干地支与中文数字）。
 fn format_list_number(val: u32, fmt: &str) -> String {
     match fmt {
         "decimalZero" => format!("{val:02}"),
@@ -2951,12 +3110,35 @@ fn format_list_number(val: u32, fmt: &str) -> String {
         }
         "lowerRoman" => to_roman(val).to_ascii_lowercase(),
         "upperRoman" => to_roman(val),
+        // ECMA-376 §17.18.59: ideographTraditional 对应天干甲乙丙丁戊己庚辛壬癸（超过 10 回退阿拉伯数字）
+        "ideographTraditional" => to_heavenly_stem(val),
+        "ideographZodiac" => to_earthly_branch(val),
         "chineseCounting"
         | "chineseCountingThousand"
-        | "ideographTraditional"
+        | "taiwaneseCounting"
         | "japaneseCounting"
         | "japaneseDigitalTenThousand" => to_chinese_numeral(val),
         _ => val.to_string(),
+    }
+}
+
+fn to_heavenly_stem(n: u32) -> String {
+    const STEMS: &[char] = &['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
+    if (1..=10).contains(&n) {
+        STEMS[(n - 1) as usize].to_string()
+    } else {
+        n.to_string()
+    }
+}
+
+fn to_earthly_branch(n: u32) -> String {
+    const BRANCHES: &[char] = &[
+        '子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥',
+    ];
+    if (1..=12).contains(&n) {
+        BRANCHES[(n - 1) as usize].to_string()
+    } else {
+        n.to_string()
     }
 }
 
@@ -3058,6 +3240,324 @@ fn parse_table_border_ref(b: Option<TableBorderRef<'_>>) -> BorderEdge {
     }
 }
 
+/// 将 `CT_BorderEdge`（来自 `styles.xml` 表格样式继承链）转换为内部 [`BorderEdge`]。
+fn parse_ct_border_edge(edge: Option<&CT_BorderEdge>) -> BorderEdge {
+    let Some(b) = edge else {
+        return BorderEdge::default();
+    };
+    let name = b.val.to_str();
+    if name.eq_ignore_ascii_case("none") || name.eq_ignore_ascii_case("nil") {
+        return BorderEdge::default();
+    }
+    let sz = b.sz.unwrap_or(4);
+    let style = if name.contains("double") {
+        BorderLineStyle::Double
+    } else if name.contains("dot") {
+        BorderLineStyle::Dotted
+    } else if name.contains("dash") {
+        BorderLineStyle::Dashed
+    } else if sz >= 18 {
+        BorderLineStyle::Thick
+    } else if sz >= 10 {
+        BorderLineStyle::Medium
+    } else {
+        BorderLineStyle::Thin
+    };
+    let color = b
+        .color
+        .as_deref()
+        .and_then(ColorRgb::from_hex)
+        .unwrap_or(ColorRgb::from_u32_rgb(0x475569));
+    BorderEdge {
+        style,
+        color: Some(color),
+    }
+}
+
+/// 沿 `styles.xml` 表格样式继承链（`style_id -> basedOn -> ...`）合并默认边框与底纹，修复 `TableGrid` 等内置表样式边框丢失。
+fn resolve_table_style_borders_and_shading(
+    doc: &RdocxDoc,
+    style_id: Option<&str>,
+) -> ([BorderEdge; 6], Option<ColorRgb>) {
+    let mut borders = [BorderEdge::default(); 6];
+    let mut shading: Option<ColorRgb> = None;
+    let Some(mut cur_id) = style_id.map(str::to_string) else {
+        return (borders, shading);
+    };
+    // 收集从基样式到子样式的顺序，子样式覆盖基样式
+    let mut chain = Vec::new();
+    for _ in 0..8 {
+        let Some(st) = doc.style(&cur_id) else {
+            break;
+        };
+        let next = st.based_on().map(str::to_string);
+        chain.push(cur_id);
+        match next {
+            Some(parent) if !chain.contains(&parent) => cur_id = parent,
+            _ => break,
+        }
+    }
+    for id in chain.into_iter().rev() {
+        let Some(st) = doc.style(&id) else {
+            continue;
+        };
+        if let Some(tbl_pr) = st.table_properties() {
+            if let Some(ref tb) = tbl_pr.borders {
+                let edges = [
+                    tb.top.as_ref(),
+                    tb.bottom.as_ref(),
+                    tb.left.as_ref(),
+                    tb.right.as_ref(),
+                    tb.inside_h.as_ref(),
+                    tb.inside_v.as_ref(),
+                ];
+                for (slot, edge_opt) in edges.into_iter().enumerate() {
+                    if let Some(e) = edge_opt {
+                        borders[slot] = parse_ct_border_edge(Some(e));
+                    }
+                }
+            }
+            if let Some(col) = tbl_pr
+                .shading
+                .as_ref()
+                .and_then(|s| s.fill.as_deref())
+                .and_then(ColorRgb::from_hex)
+                .filter(|c| *c != ColorRgb::WHITE)
+            {
+                shading = Some(col);
+            }
+        }
+    }
+    // 兜底：若显式引用标准 `TableGrid` 且样式库未内联定义（极简生成文档），补齐标准细黑网格线
+    if style_id.is_some_and(|s| s.eq_ignore_ascii_case("TableGrid"))
+        && borders.iter().all(|b| b.style == BorderLineStyle::None)
+    {
+        let grid_edge = BorderEdge {
+            style: BorderLineStyle::Thin,
+            color: Some(ColorRgb::from_u32_rgb(0x334155)),
+        };
+        borders = [grid_edge; 6];
+    }
+    (borders, shading)
+}
+
+/// 将 OOXML `<m:oMath>` / `<m:oMathPara>` 格式化为清晰可读的 Unicode 数学表达文本（如 `√(-5)`、`x^2`、`a/b`）。
+fn format_office_math(omath: &OfficeMath) -> String {
+    match omath {
+        OfficeMath::Inline(eq) => format_math_exprs(&eq.expressions),
+        OfficeMath::Display(para) => para
+            .equations
+            .iter()
+            .map(|eq| format_math_exprs(&eq.expressions))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  "),
+    }
+}
+
+fn format_math_arg(arg: &MathArgument) -> String {
+    format_math_exprs(&arg.expressions)
+}
+
+fn format_math_exprs(exprs: &[MathExpression]) -> String {
+    let mut out = String::new();
+    for expr in exprs {
+        match expr {
+            MathExpression::Run(r) => out.push_str(&r.text),
+            MathExpression::Fraction(f) => {
+                out.push_str(&format_math_arg(&f.numerator));
+                out.push('/');
+                out.push_str(&format_math_arg(&f.denominator));
+            }
+            MathExpression::Superscript(s) => {
+                out.push_str(&format_math_arg(&s.base));
+                let sc = format_math_arg(&s.script);
+                if !sc.is_empty() {
+                    out.push('^');
+                    out.push_str(&sc);
+                }
+            }
+            MathExpression::Subscript(s) => {
+                out.push_str(&format_math_arg(&s.base));
+                let sc = format_math_arg(&s.script);
+                if !sc.is_empty() {
+                    out.push('_');
+                    out.push_str(&sc);
+                }
+            }
+            MathExpression::SubSuperscript(s) => {
+                out.push_str(&format_math_arg(&s.base));
+                let sub = format_math_arg(&s.subscript);
+                let sup = format_math_arg(&s.superscript);
+                if !sub.is_empty() {
+                    out.push('_');
+                    out.push_str(&sub);
+                }
+                if !sup.is_empty() {
+                    out.push('^');
+                    out.push_str(&sup);
+                }
+            }
+            MathExpression::PreSubSuperscript(s) => {
+                out.push_str(&format_math_arg(&s.base));
+            }
+            MathExpression::Radical(r) => {
+                let deg = format_math_arg(&r.degree);
+                if !r.hide_degree && !deg.is_empty() {
+                    out.push_str(&deg);
+                }
+                out.push('√');
+                out.push_str(&format_math_arg(&r.base));
+            }
+            MathExpression::Delimiter(d) => {
+                let beg = if d.begin_character.is_empty() {
+                    "("
+                } else {
+                    d.begin_character.as_str()
+                };
+                let end = if d.end_character.is_empty() {
+                    ")"
+                } else {
+                    d.end_character.as_str()
+                };
+                let sep = if d.separator_character.is_empty() {
+                    ", "
+                } else {
+                    d.separator_character.as_str()
+                };
+                out.push_str(beg);
+                let parts: Vec<String> = d.arguments.iter().map(format_math_arg).collect();
+                out.push_str(&parts.join(sep));
+                out.push_str(end);
+            }
+            MathExpression::Nary(n) => {
+                out.push_str(if n.character.is_empty() {
+                    "∑"
+                } else {
+                    n.character.as_str()
+                });
+                let sub = format_math_arg(&n.subscript);
+                let sup = format_math_arg(&n.superscript);
+                if !n.hide_subscript && !sub.is_empty() {
+                    out.push('_');
+                    out.push_str(&sub);
+                }
+                if !n.hide_superscript && !sup.is_empty() {
+                    out.push('^');
+                    out.push_str(&sup);
+                }
+                out.push_str(&format_math_arg(&n.base));
+            }
+            MathExpression::Function(f) => {
+                out.push_str(&format_math_arg(&f.name));
+                out.push_str(&format_math_arg(&f.base));
+            }
+            MathExpression::LowerLimit(l) | MathExpression::UpperLimit(l) => {
+                out.push_str(&format_math_arg(&l.base));
+                let lim = format_math_arg(&l.limit);
+                if !lim.is_empty() {
+                    out.push('_');
+                    out.push_str(&lim);
+                }
+            }
+            MathExpression::Accent(a) => out.push_str(&format_math_arg(&a.base)),
+            MathExpression::Bar(b) => out.push_str(&format_math_arg(&b.base)),
+            MathExpression::Box(b) => out.push_str(&format_math_arg(&b.base)),
+            MathExpression::BorderBox(b) => out.push_str(&format_math_arg(&b.base)),
+            MathExpression::GroupCharacter(g) => out.push_str(&format_math_arg(&g.base)),
+            MathExpression::Phantom(p) => out.push_str(&format_math_arg(&p.base)),
+            MathExpression::Matrix(m) => {
+                let rows: Vec<String> = m
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.cells
+                            .iter()
+                            .map(format_math_arg)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .collect();
+                out.push_str(&rows.join("; "));
+            }
+            MathExpression::EquationArray(ea) => {
+                let eqs: Vec<String> = ea.equations.iter().map(format_math_arg).collect();
+                out.push_str(&eqs.join("; "));
+            }
+        }
+    }
+    out
+}
+
+/// 按源码顺序提取段落纯文本并内联展开 `<m:oMath>` 数学公式（无公式时直接走零开销 `p.text()`）。
+fn extract_paragraph_text_with_math(p: &ParagraphRef<'_>) -> String {
+    let mut has_math = false;
+    for item in p.items() {
+        if matches!(item, ParagraphItemRef::Equation(_)) {
+            has_math = true;
+            break;
+        }
+    }
+    if !has_math {
+        return p.text();
+    }
+    let mut out = String::new();
+    for item in p.items() {
+        match item {
+            ParagraphItemRef::Run(r) => out.push_str(&r.text()),
+            ParagraphItemRef::Hyperlink(h) => out.push_str(&h.text()),
+            ParagraphItemRef::Equation(omath) => out.push_str(&format_office_math(omath)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 将按段落采集的 VML 图片 / OOXML 图表 SVG / chartEx 回退图合并至段落图片列表（按 `rel_id` 去重）。
+fn append_aux_para_images(dst: &mut Vec<DocImageView>, extras: Option<&Vec<DocImageView>>) {
+    let Some(extras) = extras else {
+        return;
+    };
+    for ex in extras {
+        if !dst.iter().any(|existing| existing.rel_id == ex.rel_id) {
+            dst.push(ex.clone());
+        }
+    }
+}
+
+/// 递归提取 `<w:sdt><w:sdtContent>` 内的只读富文本段落（用于自动目录 TOC 等结构化内容控件）。
+fn collect_sdt_paragraphs(
+    doc: &RdocxDoc,
+    sdt: &CT_Sdt,
+    grid_pitch_pt: Option<f32>,
+    style_cache: &mut StyleResolveCache,
+    img_cache: &mut ImageBytesCache,
+    out: &mut Vec<ParagraphView>,
+) {
+    for item in &sdt.content {
+        match item {
+            SdtContent::Paragraph(ct_p) => {
+                let pv = build_ct_paragraph_view(
+                    doc,
+                    out.len(),
+                    ct_p,
+                    grid_pitch_pt,
+                    style_cache,
+                    img_cache,
+                    true,
+                );
+                if !pv.text.trim().is_empty() || !pv.images.is_empty() || pv.page_break_after {
+                    out.push(pv);
+                }
+            }
+            SdtContent::ContentControl(nested) => {
+                collect_sdt_paragraphs(doc, nested, grid_pitch_pt, style_cache, img_cache, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 从 `rdocx::Document` + `rdocx::ParagraphRef` 按完整 OOXML 继承链（`docDefaults` -> `styles.xml` -> `pPr`/`rPr`）提取 [`ParagraphView`] 快照。
 #[allow(clippy::too_many_arguments)]
 fn build_paragraph_view(
@@ -3065,6 +3565,7 @@ fn build_paragraph_view(
     index: usize,
     body_slot: usize,
     p: &ParagraphRef<'_>,
+    raw_ct_p: Option<&CT_P>,
     grid_pitch_pt: Option<f32>,
     style_cache: &mut StyleResolveCache,
     img_cache: &mut ImageBytesCache,
@@ -3143,7 +3644,33 @@ fn build_paragraph_view(
     }
 
     // 按完整 OOXML 继承链逐 Run 提取富文本样式、内嵌/锚定图片以及行内硬分页符 `<w:br w:type="page"/>`
-    let para_text = p.text();
+    let para_text = extract_paragraph_text_with_math(p);
+    let mut note_ref_markers = Vec::new();
+    if let Some(ct_p) = raw_ct_p {
+        let mut fn_seq = 0u32;
+        let mut en_seq = 0u32;
+        for ct_r in &ct_p.runs {
+            for c in &ct_r.content {
+                match c {
+                    OxmlRunContent::FootnoteRef { id, custom_mark } if *id > 0 => {
+                        fn_seq += 1;
+                        let m = custom_mark
+                            .clone()
+                            .unwrap_or_else(|| fn_seq.to_string());
+                        note_ref_markers.push(m);
+                    }
+                    OxmlRunContent::EndnoteRef { id, custom_mark } if *id > 0 => {
+                        en_seq += 1;
+                        let m = custom_mark
+                            .clone()
+                            .unwrap_or_else(|| to_roman(en_seq).to_ascii_lowercase());
+                        note_ref_markers.push(m);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut raw_runs = Vec::new();
     let mut assembled = String::with_capacity(para_text.len());
     let mut cursor_b = 0usize;
@@ -3398,12 +3925,16 @@ fn build_paragraph_view(
     let widow_control = eff_ppr.widow_control.unwrap_or(false);
     let keep_with_next = eff_ppr.keep_next.unwrap_or(false);
     let keep_together = eff_ppr.keep_lines.unwrap_or(false);
-    let section_page_break = eff_ppr.sect_pr.as_ref().is_some_and(|sp| {
-        !matches!(
-            sp.section_type.map(|st| st.to_str()),
-            Some("continuous")
-        )
-    });
+    let section_page_break = eff_ppr
+        .sect_pr
+        .as_ref()
+        .or_else(|| raw_ct_p.and_then(|cp| cp.properties.as_ref()).and_then(|p| p.sect_pr.as_ref()))
+        .is_some_and(|sp| {
+            !matches!(
+                sp.section_type.map(|st| st.to_str()),
+                Some("continuous")
+            )
+        });
     let page_break_before = eff_ppr.page_break_before.unwrap_or(false) || inline_break_before;
     let page_break_after = inline_break_after || section_page_break;
     let kinsoku = eff_ppr.kinsoku.unwrap_or(true);
@@ -3482,6 +4013,7 @@ fn build_paragraph_view(
         border_bottom,
         shading_fill,
         hyperlink_ranges,
+        note_ref_markers,
         kinsoku,
         allow_latin_mid_word_wrap,
         overflow_punct,
@@ -3506,16 +4038,26 @@ fn build_table_view(
         .filter(|&pt| pt > 1.0)
         .collect();
 
-    let tbl_top = parse_table_border_ref(t.border(TableBorderEdge::Top));
-    let tbl_bottom = parse_table_border_ref(t.border(TableBorderEdge::Bottom));
-    let tbl_left = parse_table_border_ref(t.border(TableBorderEdge::Left));
-    let tbl_right = parse_table_border_ref(t.border(TableBorderEdge::Right));
-    let tbl_inside_h = parse_table_border_ref(t.border(TableBorderEdge::InsideHorizontal));
-    let tbl_inside_v = parse_table_border_ref(t.border(TableBorderEdge::InsideVertical));
+    let ([st_top, st_bottom, st_left, st_right, st_in_h, st_in_v], st_shading) =
+        resolve_table_style_borders_and_shading(doc, t.style_id());
+    let resolve_tbl_edge = |edge: TableBorderEdge, fallback: BorderEdge| {
+        if let Some(b) = t.border(edge) {
+            parse_table_border_ref(Some(b))
+        } else {
+            fallback
+        }
+    };
+    let tbl_top = resolve_tbl_edge(TableBorderEdge::Top, st_top);
+    let tbl_bottom = resolve_tbl_edge(TableBorderEdge::Bottom, st_bottom);
+    let tbl_left = resolve_tbl_edge(TableBorderEdge::Left, st_left);
+    let tbl_right = resolve_tbl_edge(TableBorderEdge::Right, st_right);
+    let tbl_inside_h = resolve_tbl_edge(TableBorderEdge::InsideHorizontal, st_in_h);
+    let tbl_inside_v = resolve_tbl_edge(TableBorderEdge::InsideVertical, st_in_v);
     let tbl_shading = t
         .shading_fill()
         .and_then(ColorRgb::from_hex)
-        .filter(|c| *c != ColorRgb::WHITE);
+        .filter(|c| *c != ColorRgb::WHITE)
+        .or(st_shading);
 
     let mut has_explicit_borders = tbl_top.style != BorderLineStyle::None
         || tbl_bottom.style != BorderLineStyle::None
@@ -3766,7 +4308,7 @@ fn build_floating_box_from_anchor(
     }
 
     let width_px = (anchor.extent_cx.0 as f64 / EMU_PER_PX).max(2.0) as f32;
-    let height_px = (anchor.extent_cy.0 as f64 / EMU_PER_PX).max(2.0) as f32;
+    let mut height_px = (anchor.extent_cy.0 as f64 / EMU_PER_PX).max(2.0) as f32;
 
     let (base_x, ref_w) = match anchor.pos_h_relative_from {
         ST_RelativeFromH::Page | ST_RelativeFromH::LeftMargin => (0.0, setup.width_px),
@@ -3883,7 +4425,28 @@ fn build_floating_box_from_anchor(
                 setup.doc_grid_line_pitch_pt,
                 style_cache,
                 img_cache,
+                false,
             ));
+        }
+
+        // 遵循 `<a:spAutoFit/>`：按文本框内实际段落行数自动收缩高度（避免如 05_small_text_box.docx 虚高 3 倍）
+        if shape.body_pr.as_ref().is_some_and(|b| b.sp_auto_fit)
+            && image.is_none()
+            && !paragraphs.is_empty()
+        {
+            let inner_w = (width_px - insets_px.0 - insets_px.2).max(24.0);
+            let mut est_content_h = insets_px.1 + insets_px.3 + 4.0;
+            for p in &paragraphs {
+                let font_px = (p.font_size_tenth_pt as f32 / 10.0 * (96.0 / 72.0)).clamp(10.0, 72.0);
+                let chars_per_line = (inner_w / (font_px * 0.56)).max(1.0);
+                let lines = (p.text.chars().count() as f32 / chars_per_line)
+                    .ceil()
+                    .max(1.0);
+                let lh = font_px * 1.28 * p.line_spacing_multiple.max(1.0);
+                est_content_h += lines * lh
+                    + (p.space_before_pt + p.space_after_pt) * (96.0 / 72.0);
+            }
+            height_px = est_content_h.clamp(28.0, height_px.max(28.0));
         }
     }
 
@@ -3936,7 +4499,7 @@ fn build_floating_box_from_anchor(
     })
 }
 
-/// 从 `CT_P`（如浮动文本框 `<w:txbxContent>` 内段落）走完整 `styles.xml` 样式继承链提取 [`ParagraphView`]。
+/// 从 `CT_P`（如浮动文本框 `<w:txbxContent>` 或 `<w:sdt>` 内容控件内段落）走完整 `styles.xml` 样式继承链提取 [`ParagraphView`]。
 fn build_ct_paragraph_view(
     doc: &RdocxDoc,
     index: usize,
@@ -3944,6 +4507,7 @@ fn build_ct_paragraph_view(
     grid_pitch_pt: Option<f32>,
     style_cache: &mut StyleResolveCache,
     img_cache: &mut ImageBytesCache,
+    preserve_tab: bool,
 ) -> ParagraphView {
     let p_style_id = ct_p.properties.as_ref().and_then(|p| p.style_id.as_deref());
     let mut eff_ppr = doc.resolve_paragraph_properties(p_style_id);
@@ -3978,6 +4542,16 @@ fn build_ct_paragraph_view(
     let mut full_text = String::new();
     let mut raw_runs = Vec::new();
     let mut images = Vec::new();
+    let mut ct_page_break_after = eff_ppr
+        .sect_pr
+        .as_ref()
+        .or_else(|| ct_p.properties.as_ref().and_then(|p| p.sect_pr.as_ref()))
+        .is_some_and(|sp| {
+            !matches!(
+                sp.section_type.map(|st| st.to_str()),
+                Some("continuous")
+            )
+        });
 
     for ct_r in &ct_p.runs {
         let mut run_txt = String::new();
@@ -3985,8 +4559,20 @@ fn build_ct_paragraph_view(
         for item in &ct_r.content {
             match item {
                 OxmlRunContent::Text(t) => run_txt.push_str(&t.text),
-                OxmlRunContent::Tab => run_txt.push_str("    "),
-                OxmlRunContent::Break(_) => run_txt.push('\n'),
+                OxmlRunContent::Tab => {
+                    if preserve_tab {
+                        run_txt.push('\t');
+                    } else {
+                        run_txt.push_str("    ");
+                    }
+                }
+                OxmlRunContent::Break(bt) => {
+                    if matches!(bt, OxmlBreakType::Page) {
+                        ct_page_break_after = true;
+                    } else {
+                        run_txt.push('\n');
+                    }
+                }
                 OxmlRunContent::Field(f) => {
                     let segs = f.cached_display_segments();
                     if !segs.is_empty() {
@@ -4160,8 +4746,8 @@ fn build_ct_paragraph_view(
         widow_control: false,
         keep_with_next: false,
         keep_together: false,
-        page_break_before: false,
-        page_break_after: false,
+        page_break_before: eff_ppr.page_break_before.unwrap_or(false),
+        page_break_after: ct_page_break_after,
         list_marker: None,
         list_marker_is_bullet: false,
         images,
@@ -4171,6 +4757,7 @@ fn build_ct_paragraph_view(
         border_bottom,
         shading_fill,
         hyperlink_ranges: Vec::new(),
+        note_ref_markers: Vec::new(),
         kinsoku: true,
         allow_latin_mid_word_wrap: false,
         overflow_punct: true,

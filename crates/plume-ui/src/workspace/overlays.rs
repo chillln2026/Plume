@@ -71,16 +71,18 @@ impl PlumeWorkspace {
                     .on_scroll(cx.listener(Self::on_grid_scroll))
                     .child(grid_canvas);
 
-                // 单元格原位浮层编辑器（精确覆盖活动单元格，支持中文 IME 组合框跟随）
+                // 单元格原位浮层编辑器（精确覆盖活动单元格并随长公式自动向右展宽，支持中文 IME 组合框跟随）
                 if self.cell_editing
                     && let Some((ax, ay, aw, ah)) = self.grid_layout.borrow().active_cell_rect
                 {
+                    let live_len = self.formula_input.read(cx).text().chars().count() as f32;
+                    let dyn_w = aw.max((live_len * 9.0 + 34.0).clamp(120.0, 380.0));
                     container = container.child(
                         div()
                             .absolute()
                             .left(px(ax))
                             .top(px(ay))
-                            .w(px(aw.max(120.0)))
+                            .w(px(dyn_w))
                             .h(px(ah.max(24.0)))
                             .bg(theme.surface_white)
                             .border_2()
@@ -88,6 +90,7 @@ impl PlumeWorkspace {
                             .px(px(4.0))
                             .flex()
                             .items_center()
+                            .overflow_hidden()
                             .shadow_sm()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                 cx.stop_propagation();
@@ -300,6 +303,7 @@ impl PlumeWorkspace {
                     .id("doc-canvas-host")
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .size_full()
                     .overflow_hidden()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -352,7 +356,7 @@ impl PlumeWorkspace {
             .absolute()
             .top(px(12.0))
             .right(px(20.0))
-            .w(px(360.0))
+            .w(px(388.0))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(theme.surface_white)
@@ -427,6 +431,7 @@ impl PlumeWorkspace {
             // 查找行
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -434,15 +439,19 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .flex_1()
-                            .h(px(24.0))
+                            .min_w_0()
+                            .h(px(25.0))
                             .px(px(6.0))
                             .rounded(px(4.0))
                             .bg(theme.ribbon_bg)
                             .border_1()
                             .border_color(theme.border_subtle)
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
                             .child(self.doc_find_input.clone()),
                     )
-                    .child(Self::ribbon_icon_btn(
+                    .child(div().flex_shrink_0().child(Self::ribbon_icon_btn(
                         "doc-find-prev",
                         LucideIcon::ArrowUp,
                         "",
@@ -456,8 +465,8 @@ impl PlumeWorkspace {
                             }
                         },
                         cx,
-                    ))
-                    .child(Self::ribbon_icon_btn(
+                    )))
+                    .child(div().flex_shrink_0().child(Self::ribbon_icon_btn(
                         "doc-find-next",
                         LucideIcon::ArrowDown,
                         "",
@@ -471,8 +480,8 @@ impl PlumeWorkspace {
                             }
                         },
                         cx,
-                    ))
-                    .child(Self::ribbon_small_btn(
+                    )))
+                    .child(div().flex_shrink_0().child(Self::ribbon_small_btn(
                         "doc-find-cs",
                         "Aa",
                         cs_active,
@@ -488,11 +497,12 @@ impl PlumeWorkspace {
                             }
                         },
                         cx,
-                    )),
+                    ))),
             )
             // 替换行
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -500,15 +510,19 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .flex_1()
-                            .h(px(24.0))
+                            .min_w_0()
+                            .h(px(25.0))
                             .px(px(6.0))
                             .rounded(px(4.0))
                             .bg(theme.ribbon_bg)
                             .border_1()
                             .border_color(theme.border_subtle)
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
                             .child(self.doc_replace_input.clone()),
                     )
-                    .child(Self::ribbon_small_btn(
+                    .child(div().flex_shrink_0().child(Self::ribbon_small_btn(
                         "doc-replace-one",
                         "替换",
                         false,
@@ -521,8 +535,8 @@ impl PlumeWorkspace {
                             }
                         },
                         cx,
-                    ))
-                    .child(Self::ribbon_small_btn(
+                    )))
+                    .child(div().flex_shrink_0().child(Self::ribbon_small_btn(
                         "doc-replace-all",
                         "全替换",
                         false,
@@ -535,7 +549,7 @@ impl PlumeWorkspace {
                             }
                         },
                         cx,
-                    )),
+                    ))),
             )
             .into_any_element()
     }
@@ -547,6 +561,11 @@ impl PlumeWorkspace {
         theme: OfficeTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (note_bg, note_border, note_title_fg) = if theme.appearance.is_dark() {
+            (rgb(0x2D281D), rgb(0xB45309), rgb(0xFCD34D))
+        } else {
+            (rgb(0xFEFCE8), rgb(0xD97706), rgb(0x92400E))
+        };
         div()
             .id("sheet-comment-editor")
             .absolute()
@@ -555,9 +574,9 @@ impl PlumeWorkspace {
             .w(px(280.0))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .bg(gpui::rgb(0xFEFCE8))
+            .bg(note_bg)
             .border_1()
-            .border_color(gpui::rgb(0xD97706))
+            .border_color(note_border)
             .rounded(px(6.0))
             .shadow_lg()
             .p(px(8.0))
@@ -582,7 +601,7 @@ impl PlumeWorkspace {
                             .gap(px(4.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(0x92400E))
+                            .text_color(note_title_fg)
                             .child(lucide_icon(
                                 LucideIcon::MessageSquarePlus,
                                 13.0,
@@ -620,7 +639,7 @@ impl PlumeWorkspace {
                     .rounded(px(4.0))
                     .bg(theme.surface_white)
                     .border_1()
-                    .border_color(gpui::rgb(0xFCD34D))
+                    .border_color(note_border)
                     .child(self.sheet_comment_input.clone()),
             )
             .child(

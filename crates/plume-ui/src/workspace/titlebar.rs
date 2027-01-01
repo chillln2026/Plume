@@ -156,12 +156,14 @@ impl PlumeWorkspace {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(gpui::white())
+                            .whitespace_nowrap()
                             .child(format!("{doc_title}{dirty_mark}")),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(rgba(0xFFFFFFA8))
+                            .whitespace_nowrap()
                             .child("— Plume Office"),
                     ),
             )
@@ -317,6 +319,7 @@ impl PlumeWorkspace {
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(14.0))
                 .cursor_pointer()
                 .text_size(px(12.0))
                 .text_color(theme.text_primary)
@@ -333,11 +336,14 @@ impl PlumeWorkspace {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .whitespace_nowrap()
                         .child(lucide_icon(icon, 14.0, icon_color))
                         .child(title),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
                         .child(shortcut),
@@ -348,7 +354,7 @@ impl PlumeWorkspace {
             .absolute()
             .top(px(32.0))
             .left(px(4.0))
-            .w(px(236.0))
+            .w(px(272.0))
             .occlude()
             .bg(theme.surface_white)
             .border_1()
@@ -375,7 +381,11 @@ impl PlumeWorkspace {
             .child(menu_item(
                 "menu-new-sheet",
                 LucideIcon::FileSpreadsheet,
-                rgb(0x1D6F42),
+                if theme.appearance.is_dark() {
+                    rgb(0x38B872)
+                } else {
+                    rgb(0x1D6F42)
+                },
                 "新建空白表格 (.xlsx)",
                 "Ctrl+N",
                 Box::new(|this, w, cx| this.create_new_sheet(false, w, cx)),
@@ -383,7 +393,11 @@ impl PlumeWorkspace {
             .child(menu_item(
                 "menu-new-doc",
                 LucideIcon::FileText,
-                rgb(0x2B579A),
+                if theme.appearance.is_dark() {
+                    rgb(0x5B9BF0)
+                } else {
+                    rgb(0x2B579A)
+                },
                 "新建空白文档 (.docx)",
                 "Ctrl+Shift+N",
                 Box::new(|this, w, cx| this.create_new_doc(false, w, cx)),
@@ -417,7 +431,11 @@ impl PlumeWorkspace {
             .child(menu_item(
                 "menu-exit",
                 LucideIcon::X,
-                rgb(0xC62828),
+                if theme.appearance.is_dark() {
+                    rgb(0xF87171)
+                } else {
+                    rgb(0xC62828)
+                },
                 "退出 Plume Office",
                 "Alt+F4",
                 Box::new(|this, w, cx| this.request_app_close(w, cx)),

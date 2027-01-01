@@ -911,10 +911,11 @@ impl gpui::Element for InputTextElement {
                     .width
                     .or_else(|| match available_space.width {
                         AvailableSpace::Definite(w) => Some(w),
-                        _ => None,
+                        AvailableSpace::MinContent => Some(px(24.0)),
+                        AvailableSpace::MaxContent => Some(if multiline { px(480.0) } else { px(120.0) }),
                     })
-                    .unwrap_or(px(480.0))
-                    .max(px(24.0));
+                    .unwrap_or(if multiline { px(480.0) } else { px(24.0) })
+                    .max(px(16.0));
 
                 if !multiline {
                     let h = known_dimensions

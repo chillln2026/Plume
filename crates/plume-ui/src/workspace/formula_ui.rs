@@ -508,9 +508,9 @@ impl PlumeWorkspace {
     ) -> AnyElement {
         let vp_w = f32::from(window.viewport_size().width).max(640.0);
         let panel_w = match menu.kind {
-            FormulaMenuKind::AutoSum => 158.0,
-            FormulaMenuKind::Category(_) => 232.0,
-            FormulaMenuKind::MoreFunctions { .. } => 332.0,
+            FormulaMenuKind::AutoSum => 162.0,
+            FormulaMenuKind::Category(_) => 264.0,
+            FormulaMenuKind::MoreFunctions { .. } => 378.0,
         };
         let left = menu.anchor_x.clamp(8.0, (vp_w - panel_w - 8.0).max(8.0));
         let top = menu.anchor_y;
@@ -709,7 +709,7 @@ impl PlumeWorkspace {
                     .h(px(27.0))
                     .flex_shrink_0()
                     .pl(px(12.0))
-                    .pr(px(14.0))
+                    .pr(px(18.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -727,9 +727,11 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
+                            .whitespace_nowrap()
                             .child(item.name),
                     )
                     .child(
@@ -737,7 +739,9 @@ impl PlumeWorkspace {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_size(px(10.0))
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
                             .text_color(theme.text_muted)
                             .child(item.description),
                     ),
@@ -763,7 +767,7 @@ impl PlumeWorkspace {
         }
 
         div()
-            .w(px(232.0))
+            .w(px(264.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
@@ -914,12 +918,12 @@ impl PlumeWorkspace {
                     .h(px(27.0))
                     .flex_shrink_0()
                     .pl(px(12.0))
-                    .pr(px(14.0))
+                    .pr(px(18.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.accent_tint))
                     .on_mouse_down(
@@ -932,9 +936,11 @@ impl PlumeWorkspace {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
+                            .whitespace_nowrap()
                             .child(item.name),
                     )
                     .child(
@@ -942,7 +948,9 @@ impl PlumeWorkspace {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_size(px(10.0))
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
                             .text_color(theme.text_muted)
                             .child(item.description),
                     ),
@@ -968,7 +976,7 @@ impl PlumeWorkspace {
         }
 
         let right_col = div()
-            .w(px(218.0))
+            .w(px(264.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
@@ -1309,6 +1317,7 @@ impl PlumeWorkspace {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(11.0))
                                 .text_color(theme.text_secondary)
                                 .child(item.description),
@@ -1434,7 +1443,13 @@ impl PlumeWorkspace {
                             .items_center()
                             .gap(px(6.0))
                             .child(lucide_icon(LucideIcon::Search, 13.5, theme.text_muted))
-                            .child(self.formula_dialog_search.clone()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(self.formula_dialog_search.clone()),
+                            ),
                     )
                     // 分类胶囊栏
                     .child(cat_bar)

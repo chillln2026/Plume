@@ -2329,151 +2329,177 @@ fn shape_mixed_lines(
 
     for piece in pieces {
         let piece_bg = piece.run.background_color;
-        let piece_str: SharedString = text[piece.byte_start..piece.byte_end].to_string().into();
-        let mut rem_shaped =
-            window
-                .text_system()
-                .shape_line(piece_str, piece.font_size, &[piece.run], None);
-        let mut rem_start = piece.byte_start;
-        let piece_end = piece.byte_end;
-
-        while rem_start < piece_end {
-            let is_first = lines.is_empty();
-            let avail = if is_first && width > first_indent + px(28.0) {
-                (width - first_indent).max(px(24.0))
-            } else {
-                width.max(px(24.0))
-            };
-            let rem_w = (avail - cur_x).max(px(0.0));
-            let shaped_w = rem_shaped.width();
-
-            if shaped_w <= rem_w + px(0.5) {
-                cur_segments.push(MixedSegment {
-                    byte_start: rem_start,
-                    byte_end: piece_end,
-                    x_in_line: cur_x,
-                    y_shift: piece.y_shift,
-                    background_color: piece_bg,
-                    shaped: Rc::new(rem_shaped),
-                });
-                cur_x += shaped_w;
-                break;
+        let raw_piece = &text[piece.byte_start..piece.byte_end];
+        // 防御段落软回车（`\n`/`\r`）直接进入 `shape_line` 触发 GPUI panic：按换行拆分子片段并强制起新视觉行
+        let mut sub_start = 0usize;
+        let mut sub_spans: Vec<(usize, usize, bool)> = Vec::new();
+        for (rel, ch) in raw_piece.char_indices() {
+            if ch == '\n' || ch == '\r' {
+                sub_spans.push((sub_start, rel, ch == '\n'));
+                sub_start = rel + ch.len_utf8();
             }
+        }
+        if sub_start <= raw_piece.len() {
+            sub_spans.push((sub_start, raw_piece.len(), false));
+        }
 
-            let rem_slice = &text[rem_start..piece_end];
-            let raw_idx = rem_shaped.index_for_x(rem_w).unwrap_or_else(|| {
-                let mut guess = rem_shaped.closest_index_for_x(rem_w);
-                while guess > 0 && rem_shaped.x_for_index(guess) > rem_w {
-                    guess = prev_char_boundary(rem_slice, guess);
-                }
-                guess
-            });
-            let mut cut = clamp_char_boundary(rem_slice, raw_idx);
-            while cut > 0 && rem_shaped.x_for_index(cut) > rem_w + px(0.5) {
-                cut = prev_char_boundary(rem_slice, cut);
-            }
+        for (seg_rel_s, seg_rel_e, forced_break) in sub_spans {
+            let abs_s = piece.byte_start + seg_rel_s;
+            let abs_e = piece.byte_start + seg_rel_e;
+            if abs_s < abs_e {
+                let piece_str: SharedString = text[abs_s..abs_e].to_string().into();
+                let mut sub_run = piece.run.clone();
+                sub_run.len = piece_str.len();
+                let mut rem_shaped =
+                    window
+                        .text_system()
+                        .shape_line(piece_str, piece.font_size, &[sub_run], None);
+                let mut rem_start = abs_s;
+                let piece_end = abs_e;
 
-            // 1. 西文单词完整性：尽量避免从英文/数字单词中间硬切断
-            if cut > 0
-                && cut < rem_slice.len()
-                && rem_slice[cut..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && rem_slice[..cut]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-            {
-                let mut wb = cut;
-                while wb > 0
-                    && rem_slice[..wb]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric())
-                {
-                    wb = prev_char_boundary(rem_slice, wb);
-                }
-                if wb > 0 || !cur_segments.is_empty() {
-                    cut = wb;
-                }
-            }
-
-            // 2. 中文标点避头尾禁则（防止逗号、句号、顿号等避头标点孤立掉入下一行首，或前括号/书名号孤立留在行尾）
-            if kinsoku && cut > 0 && cut < rem_slice.len() {
-                if let Some(next_ch) = rem_slice[cut..].chars().next()
-                    && is_kinsoku_no_start(next_ch)
-                {
-                    let next_end = cut + next_ch.len_utf8();
-                    let overflow_allow = if is_cjk_justify_char(next_ch) {
-                        piece.font_size * 0.48
+                while rem_start < piece_end {
+                    let is_first = lines.is_empty();
+                    let avail = if is_first && width > first_indent + px(28.0) {
+                        (width - first_indent).max(px(24.0))
                     } else {
-                        px(6.0)
+                        width.max(px(24.0))
                     };
-                    if rem_shaped.x_for_index(next_end) <= rem_w + overflow_allow {
-                        // 允许避头标点按 Word/WPS `w:overflowPunct` 规则微溢出纳入当前行尾
-                        cut = next_end;
-                    } else {
-                        let back = prev_char_boundary(rem_slice, cut);
-                        if back > 0 {
+                    let rem_w = (avail - cur_x).max(px(0.0));
+                    let shaped_w = rem_shaped.width();
+
+                    if shaped_w <= rem_w + px(0.5) {
+                        cur_segments.push(MixedSegment {
+                            byte_start: rem_start,
+                            byte_end: piece_end,
+                            x_in_line: cur_x,
+                            y_shift: piece.y_shift,
+                            background_color: piece_bg,
+                            shaped: Rc::new(rem_shaped),
+                        });
+                        cur_x += shaped_w;
+                        break;
+                    }
+
+                    let rem_slice = &text[rem_start..piece_end];
+                    let raw_idx = rem_shaped.index_for_x(rem_w).unwrap_or_else(|| {
+                        let mut guess = rem_shaped.closest_index_for_x(rem_w);
+                        while guess > 0 && rem_shaped.x_for_index(guess) > rem_w {
+                            guess = prev_char_boundary(rem_slice, guess);
+                        }
+                        guess
+                    });
+                    let mut cut = clamp_char_boundary(rem_slice, raw_idx);
+                    while cut > 0 && rem_shaped.x_for_index(cut) > rem_w + px(0.5) {
+                        cut = prev_char_boundary(rem_slice, cut);
+                    }
+
+                    // 1. 西文单词完整性：尽量避免从英文/数字单词中间硬切断
+                    if cut > 0
+                        && cut < rem_slice.len()
+                        && rem_slice[cut..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                        && rem_slice[..cut]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        let mut wb = cut;
+                        while wb > 0
+                            && rem_slice[..wb]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_ascii_alphanumeric())
+                        {
+                            wb = prev_char_boundary(rem_slice, wb);
+                        }
+                        if wb > 0 || !cur_segments.is_empty() {
+                            cut = wb;
+                        }
+                    }
+
+                    // 2. 中文标点避头尾禁则（防止逗号、句号、顿号等避头标点孤立掉入下一行首，或前括号/书名号孤立留在行尾）
+                    if kinsoku && cut > 0 && cut < rem_slice.len() {
+                        if let Some(next_ch) = rem_slice[cut..].chars().next()
+                            && is_kinsoku_no_start(next_ch)
+                        {
+                            let next_end = cut + next_ch.len_utf8();
+                            let overflow_allow = if is_cjk_justify_char(next_ch) {
+                                piece.font_size * 0.48
+                            } else {
+                                px(6.0)
+                            };
+                            if rem_shaped.x_for_index(next_end) <= rem_w + overflow_allow {
+                                // 允许避头标点按 Word/WPS `w:overflowPunct` 规则微溢出纳入当前行尾
+                                cut = next_end;
+                            } else {
+                                let back = prev_char_boundary(rem_slice, cut);
+                                if back > 0 {
+                                    cut = back;
+                                }
+                            }
+                        }
+                        while cut > 0
+                            && rem_slice[..cut]
+                                .chars()
+                                .next_back()
+                                .is_some_and(is_kinsoku_no_end)
+                        {
+                            let back = prev_char_boundary(rem_slice, cut);
+                            if back == 0 && cur_segments.is_empty() {
+                                break;
+                            }
                             cut = back;
                         }
                     }
-                }
-                while cut > 0
-                    && rem_slice[..cut]
-                        .chars()
-                        .next_back()
-                        .is_some_and(is_kinsoku_no_end)
-                {
-                    let back = prev_char_boundary(rem_slice, cut);
-                    if back == 0 && cur_segments.is_empty() {
+
+                    if cut == 0 {
+                        if !cur_segments.is_empty() {
+                            finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+                            cur_x = px(0.0);
+                            continue;
+                        }
+                        // 极窄容器保底推进 1 个字符，杜绝死循环
+                        cut = rem_slice
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(rem_slice.len());
+                    }
+
+                    if cut >= rem_slice.len() {
+                        cur_segments.push(MixedSegment {
+                            byte_start: rem_start,
+                            byte_end: piece_end,
+                            x_in_line: cur_x,
+                            y_shift: piece.y_shift,
+                            background_color: piece_bg,
+                            shaped: Rc::new(rem_shaped),
+                        });
+                        cur_x += shaped_w;
                         break;
                     }
-                    cut = back;
-                }
-            }
 
-            if cut == 0 {
-                if !cur_segments.is_empty() {
+                    let (head_shaped, tail_shaped) = rem_shaped.split_at(cut);
+                    cur_segments.push(MixedSegment {
+                        byte_start: rem_start,
+                        byte_end: rem_start + cut,
+                        x_in_line: cur_x,
+                        y_shift: piece.y_shift,
+                        background_color: piece_bg,
+                        shaped: Rc::new(head_shaped),
+                    });
                     finalize_line(&mut cur_segments, &mut lines, &mut running_y);
                     cur_x = px(0.0);
-                    continue;
+                    rem_start += cut;
+                    rem_shaped = tail_shaped;
                 }
-                // 极窄容器保底推进 1 个字符，杜绝死循环
-                cut = rem_slice
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(rem_slice.len());
             }
-
-            if cut >= rem_slice.len() {
-                cur_segments.push(MixedSegment {
-                    byte_start: rem_start,
-                    byte_end: piece_end,
-                    x_in_line: cur_x,
-                    y_shift: piece.y_shift,
-                    background_color: piece_bg,
-                    shaped: Rc::new(rem_shaped),
-                });
-                cur_x += shaped_w;
-                break;
+            if forced_break {
+                finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+                cur_x = px(0.0);
             }
-
-            let (head_shaped, tail_shaped) = rem_shaped.split_at(cut);
-            cur_segments.push(MixedSegment {
-                byte_start: rem_start,
-                byte_end: rem_start + cut,
-                x_in_line: cur_x,
-                y_shift: piece.y_shift,
-                background_color: piece_bg,
-                shaped: Rc::new(head_shaped),
-            });
-            finalize_line(&mut cur_segments, &mut lines, &mut running_y);
-            cur_x = px(0.0);
-            rem_start += cut;
-            rem_shaped = tail_shaped;
         }
     }
 

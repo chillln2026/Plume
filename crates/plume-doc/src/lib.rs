@@ -12,8 +12,8 @@ pub use layout::{
     wrap_cjk_mixed_lines,
 };
 pub use model::{
-    BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView,
-    DocLineSpacingKind, DocParagraphSettings, DocRange, DocSpecialIndent, DocStats,
+    BodyBlockView, DocCursor, DocFloatingBox, DocFontSettings, DocHighlightColor, DocImageFormat,
+    DocImageView, DocLineSpacingKind, DocParagraphSettings, DocRange, DocSpecialIndent, DocStats,
     DocUnderlineKind, FindMatch, PageMargins, PageSetup, ParagraphFormatSnapshot,
     ParagraphStyleKind, ParagraphView, TableCellView, TableView, TextAlignKind, TextRunView,
     WordState,
@@ -98,6 +98,32 @@ mod tests {
         let pb_layout = pb_doc.layout_pages();
         assert_eq!(pb_layout.pages.len(), 2);
         assert_eq!(pb_doc.cursor_location(0).page, 2);
+    }
+
+    #[test]
+    fn certificate_docx_extracts_floating_background_border_and_styled_textboxes() {
+        let path = std::path::Path::new(
+            r"c:\Users\Administrator\Documents\GitHub\Plume\test\docx\22_cn_poitl_certificate_1.1MB.docx",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let doc = WordDocument::open(path).expect("open certificate docx");
+        let setup = doc.effective_page_setup();
+        assert!(setup.width_px > setup.height_px, "证书应为横向 A4 页面");
+        assert_eq!(doc.layout_pages().pages.len(), 1, "证书应严格保持 1 页不溢出");
+
+        let fbs = doc.floating_boxes();
+        assert_eq!(fbs.len(), 9, "应完整提取全部 9 个页面锚定浮动对象");
+        // 最底层为全页蓝色花纹背景图
+        assert!(fbs[0].image.is_some());
+        assert!(fbs[0].width_px > 1100.0 && fbs[0].height_px > 780.0);
+        // 第二层为金色内框（主题 accent3 = #E2C07E）
+        assert_eq!(fbs[1].stroke, Some((2.0, ColorRgb::from_u32_rgb(0xE2C07E))));
+        // 包含日期复杂域缓存文本与部门文本
+        assert!(fbs.iter().any(|b| b.paragraphs.iter().any(|p| p.text.contains("{{y}}年{{m}}月{{d}}日"))));
+        assert!(fbs.iter().any(|b| b.paragraphs.iter().any(|p| p.text.contains("{{department}}"))));
+        assert!(fbs.iter().any(|b| b.paragraphs.iter().any(|p| p.text.contains("证书"))));
     }
 
     #[test]

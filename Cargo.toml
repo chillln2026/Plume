@@ -35,6 +35,9 @@ quick-xml = "0.42"
 
 # Word 全栈（读写 + 无损透传 + 排版）
 rdocx = { version = "0.19.0", default-features = false, features = ["system-fonts"] }
+rdocx-oxml = "0.19.0"
+oxml-drawing = "0.17.1"
+oxml-media = "0.17.1"
 
 # 性能与系统基建
 mimalloc = "3.7.3"

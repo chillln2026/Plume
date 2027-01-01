@@ -5,17 +5,24 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
+use oxml_drawing::color::ColorChoice as DrawColorChoice;
 use plume_core::{BorderEdge, BorderLineStyle, Borders, ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
 use rdocx::paragraph::ParagraphBorderEdge;
 use rdocx::run::{BreakKind, RunItemRef};
 use rdocx::table::{CellBorderEdge, TableBorderEdge, TableBorderRef, VMerge};
 use rdocx::{
-    Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, CT_RPr,
-    Document as RdocxDoc, Length as RdocxLength, ListLevelSuffix, ParagraphRef,
+    Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, CT_OfficeStyleSheet,
+    CT_RPr, Document as RdocxDoc, Length as RdocxLength, ListLevelSuffix, ParagraphRef,
     RunFontSlot as RdocxFontSlot, ST_DocGrid, StoryKind, TableRef,
     UnderlineStyle as RdocxUnderlineStyle,
 };
+use rdocx_oxml::document::BodyContent as OxmlBodyContent;
+use rdocx_oxml::drawing::{
+    AnchorAlignH, AnchorAlignV, CT_Anchor, CT_Drawing, CT_ShapeColor, ST_RelativeFromH,
+    ST_RelativeFromV,
+};
+use rdocx_oxml::text::{CT_P, RunContent as OxmlRunContent};
 use rustc_hash::FxHashMap;
 
 /// Word 段落内置样式类型。
@@ -599,6 +606,8 @@ impl DocImageFormat {
 pub struct DocImageView {
     /// 基于关系 ID 与字节指纹生成的稳定缓存键（供 GPUI 纹理缓存复用）。
     pub id: u64,
+    /// OOXML 图片关系 ID（如 `"rId7"`，供缩放、替换与删除图片精确定位）。
+    pub rel_id: String,
     /// 目标逻辑渲染宽度（96 DPI 像素）。
     pub width_px: f32,
     /// 目标逻辑渲染高度（96 DPI 像素）。
@@ -609,6 +618,35 @@ pub struct DocImageView {
     pub bytes: Arc<Vec<u8>>,
     /// 嗅探到的图片格式。
     pub format: DocImageFormat,
+}
+
+/// 页面级绝对定位浮动对象（承载全页背景底图、装饰边框形状与绝对定位富文本文本框，如荣誉证书、封面页与定位文本框）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocFloatingBox {
+    /// 相对于页面左上角的 X 坐标（96 DPI 逻辑像素）。
+    pub x_px: f32,
+    /// 相对于页面左上角的 Y 坐标（96 DPI 逻辑像素）。
+    pub y_px: f32,
+    /// 目标逻辑宽度（96 DPI 像素）。
+    pub width_px: f32,
+    /// 目标逻辑高度（96 DPI 像素）。
+    pub height_px: f32,
+    /// 是否位于正文下方（`wp:anchor/@behindDoc`）。
+    pub behind_doc: bool,
+    /// OOXML Z 轴相对高度（`wp:anchor/@relativeHeight`，值越大越靠前）。
+    pub z_order: u32,
+    /// 形状背景填充色（`None` 表示透明 / `noFill`）。
+    pub fill_color: Option<ColorRgb>,
+    /// 形状描边边框 `(线宽 px, 颜色)`（`None` 表示无边框 / `noFill`）。
+    pub stroke: Option<(f32, ColorRgb)>,
+    /// 文本框四边内边距 `(left, top, right, bottom)`（96 DPI 像素）。
+    pub insets_px: (f32, f32, f32, f32),
+    /// 文本框垂直对齐方式（`0` = 顶对齐，`1` = 垂直居中，`2` = 底对齐）。
+    pub v_align: u8,
+    /// 纯浮动图片载荷（如全页背景花纹或浮动印章图）。
+    pub image: Option<DocImageView>,
+    /// 形状内 `<w:txbxContent>` 富文本段落列表（完整保留字体、字号、颜色、段落边框与内嵌图片）。
+    pub paragraphs: Vec<ParagraphView>,
 }
 
 impl Default for PageMargins {
@@ -2254,8 +2292,10 @@ impl WordState {
             }
         }
 
-        // 若文档正文段数极少（如 `05_small_text_box.docx` / 证书模板），提取独立浮动文本框正文展示，避免长文档重复扫描
+        // 若文档正文段数极少（如纯 VML 旧版文本框文档）且尚未由绝对定位浮动形状提取，则兜底提取文本框纯文本
+        let has_positioned_shapes = p_idx <= 10 && self.has_anchored_floating_shapes();
         if p_idx <= 10
+            && !has_positioned_shapes
             && let Ok(stories) = self.inner.other_story_texts()
         {
             for st in stories {
@@ -2273,6 +2313,75 @@ impl WordState {
                 }
             }
         }
+        out
+    }
+
+    /// 检查文档前若干段是否包含已由 DrawingML `wp:anchor` 建模的绝对定位形状/文本框（避免与 `other_story_texts` 重复堆叠）。
+    fn has_anchored_floating_shapes(&self) -> bool {
+        for item in &self.inner.raw_ct_document().body.content {
+            let OxmlBodyContent::Paragraph(ct_p) = item.as_ref() else {
+                continue;
+            };
+            for r in &ct_p.runs {
+                if r.alt_drawings
+                    .iter()
+                    .any(|d| d.anchor.as_ref().is_some_and(|a| a.shape.is_some()))
+                {
+                    return true;
+                }
+                if r.content.iter().any(|c| {
+                    matches!(
+                        c,
+                        OxmlRunContent::Drawing(d)
+                            if d.anchor.as_ref().is_some_and(|a| a.shape.is_some())
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 提取页面级绝对定位浮动对象（全页/页面锚定底图、装饰边框形状与 `<w:txbxContent>` 富文本文本框），按真实 Z 轴顺序排序。
+    pub fn floating_boxes(&self, setup: &PageSetup) -> Vec<DocFloatingBox> {
+        let mut out = Vec::new();
+        let para_count = self.inner.paragraph_count();
+        let collect_shapes = para_count <= 12;
+        let theme = self.inner.theme();
+        let mut img_cache = ImageBytesCache::default();
+        let mut style_cache = StyleResolveCache::default();
+
+        for item in &self.inner.raw_ct_document().body.content {
+            let OxmlBodyContent::Paragraph(ct_p) = item.as_ref() else {
+                continue;
+            };
+            for ct_r in &ct_p.runs {
+                let direct_drawings = ct_r.content.iter().filter_map(|c| match c {
+                    OxmlRunContent::Drawing(d) => Some(d),
+                    _ => None,
+                });
+                for drawing in direct_drawings.chain(ct_r.alt_drawings.iter()) {
+                    let Some(anchor) = &drawing.anchor else {
+                        continue;
+                    };
+                    if let Some(fbox) = build_floating_box_from_anchor(
+                        &self.inner,
+                        anchor,
+                        setup,
+                        theme,
+                        collect_shapes,
+                        &mut style_cache,
+                        &mut img_cache,
+                    ) {
+                        out.push(fbox);
+                    }
+                }
+            }
+        }
+
+        // 按 OOXML 堆叠规范排序：`behindDoc="1"` 位于底层，同层按 `relativeHeight` 升序叠加
+        out.sort_by_key(|b| (u8::from(!b.behind_doc), b.z_order));
         out
     }
 
@@ -2966,7 +3075,12 @@ fn build_paragraph_view(
                     }
                 }
                 RunItemRef::Drawing(d) => {
-                    if let Some(rel_id) = d.relationship_id()
+                    // 全页/页面绝对定位的锚定背景图已提升至 `floating_boxes` 按真实页面坐标渲染，此处仅保留流式内嵌/段落级图片
+                    let promoted_to_floating = d.is_anchor()
+                        && d.width().is_some_and(|w| (w.to_inches() as f32) * 96.0 > 700.0)
+                        && d.height().is_some_and(|h| (h.to_inches() as f32) * 96.0 > 600.0);
+                    if !promoted_to_floating
+                        && let Some(rel_id) = d.relationship_id()
                         && let Some((img_id, fmt, bytes)) = img_cache.load(doc, rel_id)
                         && fmt != DocImageFormat::Unknown
                     {
@@ -2987,6 +3101,7 @@ fn build_paragraph_view(
                             .to_string();
                         images.push(DocImageView {
                             id: img_id,
+                            rel_id: rel_id.to_string(),
                             width_px: w_px,
                             height_px: h_px,
                             alt_text,
@@ -3428,6 +3543,7 @@ fn build_table_view(
                                         .unwrap_or(96.0);
                                     cell_images.push(DocImageView {
                                         id: img_id,
+                                        rel_id: rel_id.to_string(),
                                         width_px: w_px,
                                         height_px: h_px,
                                         alt_text: d.description().unwrap_or("").to_string(),
@@ -3470,6 +3586,555 @@ fn build_table_view(
         cell_styles,
         has_explicit_borders,
     }
+}
+
+/// 96 DPI 下每逻辑像素对应的 EMU 数量（`914,400 EMU / 96 px = 9,525 EMU/px`）。
+const EMU_PER_PX: f64 = 9_525.0;
+
+/// 从主题色板解析 DrawingML `a:schemeClr` / `srgbClr` 颜色为 [`ColorRgb`]。
+fn resolve_theme_scheme_color(
+    scheme_name: &str,
+    theme: Option<&CT_OfficeStyleSheet>,
+) -> Option<ColorRgb> {
+    let cs = &theme?.theme_elements.color_scheme;
+    let choice = match scheme_name {
+        "dk1" | "tx1" => &cs.dark1,
+        "lt1" | "bg1" => &cs.light1,
+        "dk2" | "tx2" => &cs.dark2,
+        "lt2" | "bg2" => &cs.light2,
+        "accent1" => &cs.accent1,
+        "accent2" => &cs.accent2,
+        "accent3" => &cs.accent3,
+        "accent4" => &cs.accent4,
+        "accent5" => &cs.accent5,
+        "accent6" => &cs.accent6,
+        "hlink" => &cs.hyperlink,
+        "folHlink" => &cs.followed_hyperlink,
+        _ => return None,
+    };
+    match choice {
+        DrawColorChoice::Srgb { value, .. } => {
+            let [r, g, b] = value.components();
+            Some(ColorRgb::rgb(r, g, b))
+        }
+        DrawColorChoice::System {
+            last_color: Some(c),
+            ..
+        } => {
+            let [r, g, b] = c.components();
+            Some(ColorRgb::rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+/// 解析形状填充或边框颜色（同时支持直写 6 位 HEX 与主题方案色 `schemeClr`）。
+fn resolve_shape_color(
+    direct_hex: Option<&str>,
+    spec: Option<&CT_ShapeColor>,
+    theme: Option<&CT_OfficeStyleSheet>,
+) -> Option<ColorRgb> {
+    if let Some(col) = direct_hex.and_then(ColorRgb::from_hex) {
+        return Some(col);
+    }
+    let spec = spec?;
+    if let Some(col) = spec.srgb.as_deref().and_then(ColorRgb::from_hex) {
+        return Some(col);
+    }
+    if let Some(scheme) = spec.scheme.as_deref() {
+        return resolve_theme_scheme_color(scheme, theme);
+    }
+    None
+}
+
+/// 从单个 `wp:anchor` 构造页面级绝对定位 [`DocFloatingBox`]（支持全页背景图、装饰边框形状与 `<w:txbxContent>` 富文本文本框）。
+fn build_floating_box_from_anchor(
+    doc: &RdocxDoc,
+    anchor: &CT_Anchor,
+    setup: &PageSetup,
+    theme: Option<&CT_OfficeStyleSheet>,
+    collect_shapes: bool,
+    style_cache: &mut StyleResolveCache,
+    img_cache: &mut ImageBytesCache,
+) -> Option<DocFloatingBox> {
+    let is_shape = anchor.shape.is_some();
+    let is_page_anchored_image = !anchor.embed_id.is_empty()
+        && (anchor.behind_doc
+            || (matches!(
+                anchor.pos_h_relative_from,
+                ST_RelativeFromH::Page | ST_RelativeFromH::LeftMargin
+            ) && matches!(
+                anchor.pos_v_relative_from,
+                ST_RelativeFromV::Page | ST_RelativeFromV::TopMargin
+            )));
+
+    if (!is_shape || !collect_shapes) && !is_page_anchored_image {
+        return None;
+    }
+
+    let width_px = (anchor.extent_cx.0 as f64 / EMU_PER_PX).max(2.0) as f32;
+    let height_px = (anchor.extent_cy.0 as f64 / EMU_PER_PX).max(2.0) as f32;
+
+    let (base_x, ref_w) = match anchor.pos_h_relative_from {
+        ST_RelativeFromH::Page | ST_RelativeFromH::LeftMargin => (0.0, setup.width_px),
+        ST_RelativeFromH::RightMargin => (
+            setup.width_px - setup.margins.right_px,
+            setup.margins.right_px.max(24.0),
+        ),
+        _ => (
+            setup.margins.left_px,
+            (setup.width_px - setup.margins.left_px - setup.margins.right_px).max(100.0),
+        ),
+    };
+    let x_px = match anchor.pos_h_align {
+        Some(AnchorAlignH::Left | AnchorAlignH::Inside) => base_x,
+        Some(AnchorAlignH::Center) => base_x + (ref_w - width_px) * 0.5,
+        Some(AnchorAlignH::Right | AnchorAlignH::Outside) => base_x + ref_w - width_px,
+        None => base_x + (anchor.pos_h_offset.0 as f64 / EMU_PER_PX) as f32,
+    };
+
+    let (base_y, ref_h) = match anchor.pos_v_relative_from {
+        ST_RelativeFromV::Page | ST_RelativeFromV::TopMargin => (0.0, setup.height_px),
+        ST_RelativeFromV::BottomMargin => (
+            setup.height_px - setup.margins.bottom_px,
+            setup.margins.bottom_px.max(24.0),
+        ),
+        _ => (
+            setup.margins.top_px,
+            (setup.height_px - setup.margins.top_px - setup.margins.bottom_px).max(100.0),
+        ),
+    };
+    let y_px = match anchor.pos_v_align {
+        Some(AnchorAlignV::Top | AnchorAlignV::Inside) => base_y,
+        Some(AnchorAlignV::Center) => base_y + (ref_h - height_px) * 0.5,
+        Some(AnchorAlignV::Bottom | AnchorAlignV::Outside) => base_y + ref_h - height_px,
+        None => base_y + (anchor.pos_v_offset.0 as f64 / EMU_PER_PX) as f32,
+    };
+
+    let mut fill_color = None;
+    let mut stroke = None;
+    let mut insets_px = (0.0, 0.0, 0.0, 0.0);
+    let mut v_align = 0u8;
+    let mut image = None;
+    let mut paragraphs = Vec::new();
+
+    if let Some(shape) = &anchor.shape {
+        if !shape.explicit_no_fill {
+            fill_color = resolve_shape_color(
+                shape.solid_fill.as_deref(),
+                shape.fill_color.as_ref(),
+                theme,
+            );
+        }
+        if !shape.explicit_no_stroke
+            && let Some(sc) = resolve_shape_color(
+                shape.stroke_color.as_deref(),
+                shape.stroke_color_spec.as_ref(),
+                theme,
+            )
+        {
+            let sw = ((shape.stroke_width_emu.unwrap_or(9_525) as f64) / EMU_PER_PX)
+                .clamp(0.75, 12.0) as f32;
+            stroke = Some((sw, sc));
+        }
+        if let Some(ref bpr) = shape.body_pr {
+            insets_px = (
+                (bpr.l_ins_emu as f64 / EMU_PER_PX).max(0.0) as f32,
+                (bpr.t_ins_emu as f64 / EMU_PER_PX).max(0.0) as f32,
+                (bpr.r_ins_emu as f64 / EMU_PER_PX).max(0.0) as f32,
+                (bpr.b_ins_emu as f64 / EMU_PER_PX).max(0.0) as f32,
+            );
+            v_align = match bpr.anchor.as_deref() {
+                Some("ctr") => 1,
+                Some("b") => 2,
+                _ => 0,
+            };
+        } else {
+            insets_px = (7.2, 3.6, 7.2, 3.6);
+        }
+        if let Some(ref fill_rel) = shape.image_fill_embed_id
+            && let Some((img_id, fmt, bytes)) = img_cache.load(doc, fill_rel)
+            && fmt != DocImageFormat::Unknown
+        {
+            image = Some(DocImageView {
+                id: img_id,
+                rel_id: fill_rel.clone(),
+                width_px,
+                height_px,
+                alt_text: anchor.name.clone().unwrap_or_default(),
+                bytes,
+                format: fmt,
+            });
+        }
+
+        let ct_paras: Vec<&CT_P> = if !shape.text.is_empty() {
+            shape.text.iter().collect()
+        } else if let Some(ref tb) = shape.text_body {
+            tb.content
+                .iter()
+                .filter_map(|item| match item.as_ref() {
+                    OxmlBodyContent::Paragraph(p) => Some(p.as_ref()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (pi, ct_p) in ct_paras.into_iter().enumerate() {
+            paragraphs.push(build_ct_paragraph_view(
+                doc,
+                pi,
+                ct_p,
+                setup.doc_grid_line_pitch_pt,
+                style_cache,
+                img_cache,
+            ));
+        }
+    }
+
+    // `pic:pic` 锚定图片可能同时携带 `<pic:spPr>` 构造的 `CT_Shape` 与 `anchor.embed_id`，因此无论 `shape` 是否存在均补充提取图片载荷
+    if image.is_none()
+        && !anchor.embed_id.is_empty()
+        && let Some((img_id, fmt, bytes)) = img_cache.load(doc, &anchor.embed_id)
+        && fmt != DocImageFormat::Unknown
+    {
+        image = Some(DocImageView {
+            id: img_id,
+            rel_id: anchor.embed_id.clone(),
+            width_px,
+            height_px,
+            alt_text: anchor
+                .description
+                .clone()
+                .or_else(|| anchor.name.clone())
+                .unwrap_or_default(),
+            bytes,
+            format: fmt,
+        });
+    }
+
+    // 若浮动锚点既无填充、无边框、无图片又无非空内容段落，忽略空占位锚点
+    let has_content = fill_color.is_some()
+        || stroke.is_some()
+        || image.is_some()
+        || paragraphs
+            .iter()
+            .any(|p| !p.text.trim().is_empty() || !p.images.is_empty());
+    if !has_content {
+        return None;
+    }
+
+    Some(DocFloatingBox {
+        x_px,
+        y_px,
+        width_px,
+        height_px,
+        behind_doc: anchor.behind_doc,
+        z_order: anchor.relative_height,
+        fill_color,
+        stroke,
+        insets_px,
+        v_align,
+        image,
+        paragraphs,
+    })
+}
+
+/// 从 `CT_P`（如浮动文本框 `<w:txbxContent>` 内段落）走完整 `styles.xml` 样式继承链提取 [`ParagraphView`]。
+fn build_ct_paragraph_view(
+    doc: &RdocxDoc,
+    index: usize,
+    ct_p: &CT_P,
+    grid_pitch_pt: Option<f32>,
+    style_cache: &mut StyleResolveCache,
+    img_cache: &mut ImageBytesCache,
+) -> ParagraphView {
+    let p_style_id = ct_p.properties.as_ref().and_then(|p| p.style_id.as_deref());
+    let mut eff_ppr = doc.resolve_paragraph_properties(p_style_id);
+    if let Some(ref direct) = ct_p.properties {
+        eff_ppr.merge_from(direct);
+    }
+
+    let style = ParagraphStyleKind::from_oxml_style_id(p_style_id);
+    let alignment = match eff_ppr.jc.map(|jc| jc.to_str()) {
+        Some("center") => TextAlignKind::Center,
+        Some("right") | Some("end") => TextAlignKind::Right,
+        Some("both") | Some("distribute") => TextAlignKind::Justify,
+        _ => TextAlignKind::Left,
+    };
+
+    let snap_to_grid = eff_ppr.snap_to_grid.unwrap_or(false);
+    let style_rpr = style_cache.resolve_para_rpr(doc, p_style_id);
+    let base_fallback = DocFontSettings {
+        east_asia_font: "SimSun".to_string(),
+        ascii_font: "Calibri".to_string(),
+        font_size_tenth_pt: 105,
+        snap_to_grid,
+        ..DocFontSettings::default()
+    };
+    let mut para_default_font = extract_effective_rpr_font(style_rpr, &base_fallback);
+    if let Some(ref p_rpr) = eff_ppr.rpr {
+        let mut merged = style_rpr.clone();
+        merged.merge_from(p_rpr);
+        para_default_font = extract_effective_rpr_font(&merged, &para_default_font);
+    }
+
+    let mut full_text = String::new();
+    let mut raw_runs = Vec::new();
+    let mut images = Vec::new();
+
+    for ct_r in &ct_p.runs {
+        let mut run_txt = String::new();
+        let mut field_segments: Vec<(String, Option<CT_RPr>)> = Vec::new();
+        for item in &ct_r.content {
+            match item {
+                OxmlRunContent::Text(t) => run_txt.push_str(&t.text),
+                OxmlRunContent::Tab => run_txt.push_str("    "),
+                OxmlRunContent::Break(_) => run_txt.push('\n'),
+                OxmlRunContent::Field(f) => {
+                    let segs = f.cached_display_segments();
+                    if !segs.is_empty() {
+                        for (stxt, srpr) in segs {
+                            if !stxt.is_empty() {
+                                field_segments.push((stxt.to_string(), srpr.cloned()));
+                            }
+                        }
+                    } else if !f.cached_result.is_empty() {
+                        field_segments.push((f.cached_result.clone(), None));
+                    }
+                }
+                OxmlRunContent::Drawing(d) => {
+                    if let Some(im) = extract_drawing_image(doc, d, img_cache) {
+                        images.push(im);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for d in &ct_r.alt_drawings {
+            if let Some(im) = extract_drawing_image(doc, d, img_cache) {
+                images.push(im);
+            }
+        }
+        let r_style_id = ct_r.properties.as_ref().and_then(|r| r.style_id.as_deref());
+        let mut base_eff_rpr = doc.resolve_run_properties(p_style_id, r_style_id);
+        if let Some(ref direct_r) = ct_r.properties {
+            base_eff_rpr.merge_from(direct_r);
+        }
+        if !run_txt.is_empty() {
+            let rf = extract_effective_rpr_font(&base_eff_rpr, &para_default_font);
+            let byte_start = full_text.len();
+            full_text.push_str(&run_txt);
+            let byte_end = full_text.len();
+            raw_runs.push(TextRunView {
+                byte_start,
+                byte_end,
+                text: run_txt,
+                font: rf,
+            });
+        }
+        for (stxt, seg_rpr) in field_segments {
+            let seg_style = seg_rpr.as_ref().and_then(|r| r.style_id.as_deref()).or(r_style_id);
+            let mut eff_rpr = doc.resolve_run_properties(p_style_id, seg_style);
+            if let Some(ref direct_r) = ct_r.properties {
+                eff_rpr.merge_from(direct_r);
+            }
+            if let Some(ref sr) = seg_rpr {
+                eff_rpr.merge_from(sr);
+            }
+            let rf = extract_effective_rpr_font(&eff_rpr, &para_default_font);
+            let byte_start = full_text.len();
+            full_text.push_str(&stxt);
+            let byte_end = full_text.len();
+            raw_runs.push(TextRunView {
+                byte_start,
+                byte_end,
+                text: stxt,
+                font: rf,
+            });
+        }
+    }
+
+    let border_left = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.left.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let border_right = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.right.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let border_top = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.top.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let border_bottom = eff_ppr
+        .borders
+        .as_deref()
+        .and_then(|b| b.bottom.as_ref())
+        .and_then(|e| parse_p_border_parts(e.val.to_str(), e.sz, e.color.as_deref()));
+    let shading_fill = eff_ppr
+        .shading
+        .as_deref()
+        .and_then(|s| s.fill.as_deref())
+        .and_then(ColorRgb::from_hex)
+        .filter(|c| *c != ColorRgb::WHITE);
+
+    let lead_font = raw_runs
+        .first()
+        .map(|r| r.font.clone())
+        .unwrap_or_else(|| para_default_font.clone());
+
+    let eff_font_pt = (lead_font.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 96.0);
+    let pitch_for_lines = grid_pitch_pt.unwrap_or(eff_font_pt * 1.24);
+    let (line_spacing_exact_pt, line_spacing_at_least, line_spacing_multiple) =
+        if let Some(tw) = eff_ppr.line_spacing {
+            match eff_ppr.line_rule.as_deref() {
+                Some("exact") => (Some(tw.0 as f32 / 20.0), false, 1.0),
+                Some("atLeast") => (Some(tw.0 as f32 / 20.0), true, 1.0),
+                _ => (None, false, (tw.0 as f32 / 240.0).clamp(0.5, 6.0)),
+            }
+        } else {
+            (None, false, 1.0)
+        };
+    let space_before_pt = eff_ppr
+        .space_before
+        .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+        .unwrap_or(0.0);
+    let space_after_pt = eff_ppr
+        .space_after
+        .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+        .unwrap_or(0.0);
+    let _ = pitch_for_lines;
+
+    ParagraphView {
+        index,
+        body_slot: index,
+        text: full_text,
+        runs: raw_runs,
+        style,
+        outline_level: eff_ppr.outline_lvl.map(|l| l as u8),
+        alignment,
+        right_to_left: eff_ppr.bidi.unwrap_or(false),
+        font_family: lead_font.east_asia_font,
+        ascii_font_family: lead_font.ascii_font,
+        font_size_tenth_pt: lead_font.font_size_tenth_pt,
+        bold: lead_font.bold,
+        italic: lead_font.italic,
+        underline: lead_font.underline_kind != DocUnderlineKind::None,
+        underline_kind: lead_font.underline_kind,
+        text_color: lead_font.text_color,
+        highlight_color: lead_font.highlight_color,
+        strikethrough: lead_font.strikethrough,
+        double_strikethrough: lead_font.double_strikethrough,
+        superscript: lead_font.superscript,
+        subscript: lead_font.subscript,
+        small_caps: lead_font.small_caps,
+        all_caps: lead_font.all_caps,
+        hidden: lead_font.hidden,
+        char_scale_pct: lead_font.width_scale_pct,
+        char_spacing_pt: lead_font.char_spacing_pt,
+        char_position_pt: lead_font.char_position_pt,
+        char_kerning_pt: lead_font.kerning_enabled.then_some(lead_font.kerning_min_pt),
+        line_spacing_multiple,
+        line_spacing_exact_pt,
+        line_spacing_at_least,
+        indent_left_pt: eff_ppr
+            .ind_left
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0),
+        indent_right_pt: eff_ppr
+            .ind_right
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0),
+        first_line_indent_pt: eff_ppr
+            .ind_first_line
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0),
+        hanging_indent_pt: eff_ppr
+            .ind_hanging
+            .map(|tw| (tw.0 as f32 / 20.0).max(0.0))
+            .unwrap_or(0.0),
+        adjust_right_indent: true,
+        space_before_pt,
+        space_after_pt,
+        snap_to_grid,
+        widow_control: false,
+        keep_with_next: false,
+        keep_together: false,
+        page_break_before: false,
+        page_break_after: false,
+        list_marker: None,
+        list_marker_is_bullet: false,
+        images,
+        border_left,
+        border_right,
+        border_top,
+        border_bottom,
+        shading_fill,
+        hyperlink_ranges: Vec::new(),
+        kinsoku: true,
+        allow_latin_mid_word_wrap: false,
+        overflow_punct: true,
+        top_line_punct: false,
+        auto_space_de: true,
+        auto_space_dn: true,
+    }
+}
+
+/// 从 `CT_Drawing` 提取内嵌/锚定图片快照（供 `<w:txbxContent>` 内图片提取使用）。
+fn extract_drawing_image(
+    doc: &RdocxDoc,
+    d: &CT_Drawing,
+    img_cache: &mut ImageBytesCache,
+) -> Option<DocImageView> {
+    let (rel_id, cx, cy, alt) = if let Some(ref inl) = d.inline {
+        if inl.embed_id.is_empty() {
+            return None;
+        }
+        (
+            inl.embed_id.as_str(),
+            inl.extent_cx.0,
+            inl.extent_cy.0,
+            inl.description
+                .as_deref()
+                .or(inl.name.as_deref())
+                .unwrap_or(""),
+        )
+    } else if let Some(ref anc) = d.anchor {
+        if anc.embed_id.is_empty() {
+            return None;
+        }
+        (
+            anc.embed_id.as_str(),
+            anc.extent_cx.0,
+            anc.extent_cy.0,
+            anc.description
+                .as_deref()
+                .or(anc.name.as_deref())
+                .unwrap_or(""),
+        )
+    } else {
+        return None;
+    };
+    let (img_id, fmt, bytes) = img_cache.load(doc, rel_id)?;
+    if fmt == DocImageFormat::Unknown {
+        return None;
+    }
+    let width_px = ((cx as f64) / EMU_PER_PX).clamp(8.0, 1600.0) as f32;
+    let height_px = ((cy as f64) / EMU_PER_PX).clamp(8.0, 1600.0) as f32;
+    Some(DocImageView {
+        id: img_id,
+        rel_id: rel_id.to_string(),
+        width_px,
+        height_px,
+        alt_text: alt.to_string(),
+        bytes,
+        format: fmt,
+    })
 }
 
 /// 判断字符是否属于中日韩表意文字或全角中文标点（与 WPS / Word 中文「字数」统计口径一致）。

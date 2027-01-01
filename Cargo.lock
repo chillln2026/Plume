@@ -3900,9 +3900,12 @@ name = "plume-doc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "oxml-drawing",
+ "oxml-media",
  "plume-core",
  "plume-io",
  "rdocx",
+ "rdocx-oxml",
  "rustc-hash 2.1.5",
  "serde",
  "thiserror",

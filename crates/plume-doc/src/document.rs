@@ -10,9 +10,9 @@ use crate::layout::{
     CursorLocation, LazyPageLayout, locate_paragraph_cursor, paginate_lazy_with_setup,
 };
 use crate::model::{
-    BodyBlockView, DocCursor, DocFontSettings, DocRange, DocStats, FindMatch, PageMargins,
-    PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TextAlignKind,
-    WordState,
+    BodyBlockView, DocCursor, DocFloatingBox, DocFontSettings, DocRange, DocStats, FindMatch,
+    PageMargins, PageSetup, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView,
+    TextAlignKind, WordState,
 };
 
 /// 单段文本修改命令（同时保存变更前后的 Run 列表，确保撤销/重做不丢失局部字符样式）。
@@ -256,6 +256,8 @@ pub struct WordDocument {
     format_dirty: bool,
     /// 正文块快照缓存（避免每帧绘制重复走全文档 OOXML 样式继承解析）。
     body_blocks_cache: RefCell<Option<Vec<BodyBlockView>>>,
+    /// 页面级绝对定位浮动对象缓存（背景底图、装饰形状与定位文本框）。
+    floating_boxes_cache: RefCell<Option<(PageSetup, Vec<DocFloatingBox>)>>,
     /// 按 `(rendered_page_limit, PageSetup)` 键化的懒分页布局缓存。
     layout_cache: RefCell<Option<(usize, PageSetup, LazyPageLayout)>>,
 }
@@ -314,6 +316,7 @@ impl WordDocument {
             rendered_page_limit: 4,
             format_dirty: false,
             body_blocks_cache: RefCell::new(None),
+            floating_boxes_cache: RefCell::new(None),
             layout_cache: RefCell::new(None),
         }
     }
@@ -322,6 +325,7 @@ impl WordDocument {
     #[inline]
     pub fn invalidate_layout_cache(&self) {
         *self.body_blocks_cache.borrow_mut() = None;
+        *self.floating_boxes_cache.borrow_mut() = None;
         *self.layout_cache.borrow_mut() = None;
     }
 
@@ -1098,6 +1102,19 @@ impl WordDocument {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 获取页面级绝对定位浮动对象列表（背景底图、装饰边框形状与定位文本框，按 `(PageSetup)` 惰性缓存）。
+    pub fn floating_boxes(&self) -> Vec<DocFloatingBox> {
+        let setup = self.effective_page_setup();
+        if let Some((cached_setup, ref list)) = *self.floating_boxes_cache.borrow()
+            && cached_setup == setup
+        {
+            return list.clone();
+        }
+        let list = self.state.floating_boxes(&setup);
+        *self.floating_boxes_cache.borrow_mut() = Some((setup, list.clone()));
+        list
     }
 
     /// 获取有序正文块（段落 + 表格 + 文本框）渲染视图（带惰性缓存）。

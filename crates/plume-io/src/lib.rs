@@ -1,9 +1,16 @@
 //! Plume Office 内部文件读写适配层，通过 Trait 隔离 `ironcalc`、`calamine` 与 `rdocx` 等第三方库。
 
+pub mod biff8_style;
 pub mod coords;
 pub mod excel;
 pub mod traits;
 pub mod word;
+
+pub use biff8_style::{
+    Biff8ColWidth, Biff8DrawingItem, Biff8RowHeight, Biff8SheetStyles, Biff8WorkbookStyles,
+    biff8_active_tab_and_drawings_from_path, biff8_active_tab_from_path,
+    parse_biff8_styles_from_path,
+};
 
 pub use coords::{
     col_to_name, format_cell_ref, format_range_ref, name_to_col, parse_cell_ref, parse_range_ref,

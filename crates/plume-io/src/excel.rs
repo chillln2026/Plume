@@ -6,13 +6,21 @@ use std::path::Path;
 
 use calamine::{Data, Reader, Sheets, open_workbook_auto};
 use ironcalc::base::expressions::types::Area as IcArea;
-use ironcalc::base::types::CellType as IcCellType;
+use ironcalc::base::types::{
+    Alignment as IcAlignment, Border as IcBorder, BorderItem as IcBorderItem,
+    BorderStyle as IcBorderStyle, CellType as IcCellType, Color as IcColor,
+    HorizontalAlignment as IcHAlign, Style as IcStyle, VerticalAlignment as IcVAlign,
+};
 use ironcalc::base::{DefinedNameEntry, Model};
-use plume_core::{PlumeError, PlumeResult};
+use plume_core::{
+    BorderEdge, BorderLineStyle, CellStyle, HorizontalAlign, PlumeError, PlumeResult, VerticalAlign,
+};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event as XmlEvent;
 use rustc_hash::FxHashMap;
 use zip::ZipArchive;
+
+use crate::biff8_style::{Biff8WorkbookStyles, parse_biff8_styles_from_path};
 
 use crate::traits::{
     DocumentFormat, ImportedCell, ImportedCellValue, ImportedMergeRegion, ImportedSheet,
@@ -630,7 +638,7 @@ impl IronCalcCodec {
         let mut patched = false;
         for (sheet_idx, row_1, col_1, cached) in formula_fallbacks {
             if let Ok(val) = model.get_formatted_cell_value(sheet_idx, row_1, col_1)
-                && matches!(val.as_str(), "#SPILL!" | "#ERROR!" | "#NAME?")
+                && matches!(val.as_str(), "#SPILL!" | "#ERROR!" | "#NAME?" | "#VALUE!")
             {
                 write_legacy_literal_cell(&mut model, sheet_idx, row_1, col_1, &cached);
                 patched = true;
@@ -697,7 +705,15 @@ impl SpreadsheetCodec for IronCalcCodec {
                 .map_err(|e| PlumeError::Ooxml(format!("IronCalc 读取 XLSX 失败: {e:?}")))?;
                 Self::finalize_loaded_xlsx_model(model)
             }
-            DocumentFormat::Xls | DocumentFormat::Ods | DocumentFormat::Xlsb => {
+            DocumentFormat::Xls => {
+                let snapshot = CalamineImporter.import_file(path)?;
+                let mut model = self.build_model_from_snapshot(snapshot)?;
+                if let Some(biff) = parse_biff8_styles_from_path(path) {
+                    apply_biff8_styles_to_model(&mut model, &biff);
+                }
+                Ok(model)
+            }
+            DocumentFormat::Ods | DocumentFormat::Xlsb => {
                 let snapshot = CalamineImporter.import_file(path)?;
                 self.build_model_from_snapshot(snapshot)
             }
@@ -734,4 +750,138 @@ impl SpreadsheetCodec for IronCalcCodec {
             .map_err(|e| PlumeError::Ooxml(format!("IronCalc 序列化 XLSX 失败: {e:?}")))?;
         Ok(cursor.into_inner())
     }
+}
+
+/// 将 BIFF8 样式池、列宽、行高及单元格样式批量应用到已导入的 IronCalc 模型中。
+fn apply_biff8_styles_to_model(model: &mut Model<'static>, biff: &Biff8WorkbookStyles) {
+    // 1. 将每个去重后的 BIFF8 XF 预先转换为 IronCalc Style（O(XF 数)，典型 < 200 条）
+    let ic_styles: Vec<IcStyle> = biff.xfs.iter().map(cell_style_to_ic_style).collect();
+    let mut name_to_idx: FxHashMap<String, u32> = FxHashMap::default();
+    for (i, ws) in model.workbook.worksheets.iter().enumerate() {
+        name_to_idx.insert(ws.name.clone(), i as u32);
+    }
+
+    for (fallback_idx, sheet) in biff.sheets.iter().enumerate() {
+        let sheet_idx = name_to_idx
+            .get(&sheet.name)
+            .copied()
+            .unwrap_or(fallback_idx as u32);
+        if (sheet_idx as usize) >= model.workbook.worksheets.len() {
+            continue;
+        }
+
+        // 列宽（IronCalc `set_column_width` 接收像素值，系数 9.0 与 OOXML 一致）
+        for cw in &sheet.col_widths {
+            let width_px = (cw.width_chars * 9.0).clamp(18.0, 960.0);
+            for col in cw.min_col..=cw.max_col.min(cw.min_col.saturating_add(255)) {
+                let c1 = (col + 1) as i32;
+                if cw.hidden {
+                    let _ = model.set_column_hidden(sheet_idx, c1, true);
+                } else if (cw.width_chars - 8.43).abs() > 0.3 {
+                    let _ = model.set_column_width(sheet_idx, c1, width_px);
+                }
+            }
+        }
+
+        // 行高（IronCalc `set_row_height` 接收像素值，系数 1.5625 与 OOXML 一致）
+        for rh in &sheet.row_heights {
+            let r1 = (rh.row + 1) as i32;
+            if rh.hidden {
+                let _ = model.set_row_hidden(sheet_idx, r1, true);
+            } else {
+                let h_px = (rh.height_pt * 1.5625).clamp(16.0, 560.0);
+                let _ = model.set_row_height(sheet_idx, r1, h_px);
+            }
+        }
+
+        // 单元格样式（仅处理含可见视觉或数字格式的非默认 XF）
+        for &(row, col, xf_idx) in &sheet.cell_xfs {
+            let Some(ic_st) = ic_styles.get(xf_idx as usize) else {
+                continue;
+            };
+            let r1 = (row + 1) as i32;
+            let c1 = (col + 1) as i32;
+
+            // 若 calamine 已将该格识别为日期序列号，且 BIFF8 XF 未带自定义数字格式，则保留日期格式
+            let has_explicit_fmt = biff
+                .xfs
+                .get(xf_idx as usize)
+                .is_some_and(|st| st.number_format.is_some());
+            if !has_explicit_fmt
+                && let Ok(existing) = model.get_style_for_cell(sheet_idx, r1, c1)
+                && !existing.num_fmt.is_empty()
+                && !existing.num_fmt.eq_ignore_ascii_case("general")
+            {
+                let mut merged = ic_st.clone();
+                merged.num_fmt = existing.num_fmt;
+                let _ = model.set_cell_style(sheet_idx, r1, c1, &merged);
+            } else {
+                let _ = model.set_cell_style(sheet_idx, r1, c1, ic_st);
+            }
+        }
+    }
+}
+
+fn biff_edge_to_ic(edge: BorderEdge) -> Option<IcBorderItem> {
+    let style = match edge.style {
+        BorderLineStyle::None => return None,
+        BorderLineStyle::Thin => IcBorderStyle::Thin,
+        BorderLineStyle::Medium => IcBorderStyle::Medium,
+        BorderLineStyle::Thick => IcBorderStyle::Thick,
+        BorderLineStyle::Dashed => IcBorderStyle::MediumDashed,
+        BorderLineStyle::Dotted => IcBorderStyle::Dotted,
+        BorderLineStyle::Double => IcBorderStyle::Double,
+    };
+    let color = match edge.color {
+        Some(c) => IcColor::Rgb(c.to_hex_rgb()),
+        None => IcColor::None,
+    };
+    Some(IcBorderItem { style, color })
+}
+
+fn cell_style_to_ic_style(style: &CellStyle) -> IcStyle {
+    let mut ic = IcStyle::default();
+    ic.font.name = style.font_family.clone();
+    ic.font.sz = (style.font_size_tenth_pt / 10).max(6) as i32;
+    ic.font.b = style.bold;
+    ic.font.i = style.italic;
+    ic.font.u = style.underline;
+    ic.font.strike = style.strikethrough;
+    ic.font.color = match style.text_color {
+        Some(c) => IcColor::Rgb(c.to_hex_rgb()),
+        None => IcColor::None,
+    };
+    ic.fill.color = match style.fill_color {
+        Some(c) => IcColor::Rgb(c.to_hex_rgb()),
+        None => IcColor::None,
+    };
+    ic.border = IcBorder {
+        diagonal_up: false,
+        diagonal_down: false,
+        diagonal: None,
+        top: biff_edge_to_ic(style.borders.top),
+        right: biff_edge_to_ic(style.borders.right),
+        bottom: biff_edge_to_ic(style.borders.bottom),
+        left: biff_edge_to_ic(style.borders.left),
+    };
+    ic.alignment = Some(IcAlignment {
+        horizontal: match style.h_align {
+            HorizontalAlign::General => IcHAlign::General,
+            HorizontalAlign::Left => IcHAlign::Left,
+            HorizontalAlign::Center => IcHAlign::Center,
+            HorizontalAlign::Right => IcHAlign::Right,
+            HorizontalAlign::Justify => IcHAlign::Justify,
+        },
+        vertical: match style.v_align {
+            VerticalAlign::Top => IcVAlign::Top,
+            VerticalAlign::Middle => IcVAlign::Center,
+            VerticalAlign::Bottom => IcVAlign::Bottom,
+        },
+        wrap_text: style.wrap_text,
+    });
+    ic.num_fmt = style
+        .number_format
+        .clone()
+        .unwrap_or_else(|| "general".to_string());
+    ic
 }

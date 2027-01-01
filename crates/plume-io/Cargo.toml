@@ -9,6 +9,7 @@ authors.workspace = true
 plume-core.workspace = true
 ironcalc.workspace = true
 calamine.workspace = true
+cfb.workspace = true
 rdocx.workspace = true
 zip.workspace = true
 quick-xml.workspace = true

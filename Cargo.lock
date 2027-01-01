@@ -3920,6 +3920,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "calamine",
+ "cfb",
  "ironcalc",
  "plume-core",
  "quick-xml 0.42.0",
@@ -3938,12 +3939,14 @@ dependencies = [
  "ironcalc",
  "plume-core",
  "plume-io",
+ "quick-xml 0.42.0",
  "rayon",
  "roaring",
  "rustc-hash 2.1.5",
  "serde",
  "smallvec",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

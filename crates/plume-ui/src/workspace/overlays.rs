@@ -1,19 +1,80 @@
 //! 区域 5：核心 GPU 画布容器以及 Word 查找替换、表格自动筛选与公式函数自动补全浮层。
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, Context, CursorStyle, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    ScrollDelta, ScrollEvent, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, CursorStyle, Focusable, FontWeight, Image, ImageFormat, MouseButton,
+    MouseDownEvent, ObjectFit, ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px, rgb,
 };
 use plume_io::col_to_name;
-use plume_sheet::{SortKey, extract_formula_references, suggest_formula_functions_at};
+use plume_sheet::{
+    SheetDocument, SheetDrawingItem, SheetImageFormat, SortKey, extract_formula_references,
+    suggest_formula_functions_at,
+};
+use rustc_hash::FxHashMap;
 
 use crate::doc_canvas::{DocCanvasOptions, render_doc_canvas};
 use crate::icons::{LucideIcon, lucide_icon};
-use crate::sheet_canvas::{SheetPaintPayload, build_sheet_canvas};
+use crate::sheet_canvas::{
+    COL_HEADER_HEIGHT, ROW_HEADER_WIDTH, SheetPaintPayload, build_sheet_canvas,
+};
 use crate::theme::OfficeTheme;
 
 use super::ribbon_popups::render_popup_scrollbar_indicator;
 use super::{DocumentTab, PlumeWorkspace};
+
+thread_local! {
+    /// 按指纹缓存电子表格浮动图片与矢量图表 `Arc<gpui::Image>`，避免每帧重绘重复拷贝字节流。
+    static SHEET_DRAWING_CACHE: RefCell<FxHashMap<u64, Arc<Image>>> = RefCell::new(FxHashMap::default());
+}
+
+fn resolve_sheet_gpui_image(item: &SheetDrawingItem) -> Arc<Image> {
+    let format = match item.format {
+        SheetImageFormat::Png => ImageFormat::Png,
+        SheetImageFormat::Jpeg => ImageFormat::Jpeg,
+        SheetImageFormat::Gif => ImageFormat::Gif,
+        SheetImageFormat::Webp => ImageFormat::Webp,
+        SheetImageFormat::Bmp => ImageFormat::Bmp,
+        SheetImageFormat::Svg => ImageFormat::Svg,
+    };
+    SHEET_DRAWING_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(&item.id) {
+            return existing.clone();
+        }
+        if map.len() > 256 {
+            map.clear();
+        }
+        let arc = Arc::new(Image {
+            format,
+            bytes: (*item.bytes).clone(),
+            id: item.id,
+        });
+        map.insert(item.id, arc.clone());
+        arc
+    })
+}
+
+/// 计算指定工作表第 `col` 列左边缘相对网格原点的累计逻辑像素 X（未乘 `zoom`）。
+fn sheet_cumulative_col_x(sheet: &SheetDocument, col: u32) -> f32 {
+    let s = sheet.active_sheet;
+    let mut x = 0.0f32;
+    for c in 0..col.min(2048) {
+        x += sheet.state.col_width_px(s, c);
+    }
+    x
+}
+
+/// 计算指定工作表第 `row` 行上边缘相对网格原点的累计逻辑像素 Y（未乘 `zoom`）。
+fn sheet_cumulative_row_y(sheet: &SheetDocument, row: u32) -> f32 {
+    let s = sheet.active_sheet;
+    let mut y = 0.0f32;
+    for r in 0..row.min(50_000) {
+        y += sheet.state.row_height_px(s, r);
+    }
+    y
+}
 
 impl PlumeWorkspace {
     pub(super) fn render_main_canvas(
@@ -99,6 +160,82 @@ impl PlumeWorkspace {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_grid_mouse_up))
                     .on_scroll(cx.listener(Self::on_grid_scroll))
                     .child(grid_canvas);
+
+                // 电子表格浮动图片与矢量 SVG 图表图层（按视口裁剪在数据格区域内，绝不遮挡行列标题栏与交互浮层）
+                let drawings = sheet.state.sheet_drawings(sheet.active_sheet);
+                let mut max_drawing_bottom_y = 0.0f32;
+                if !drawings.is_empty() {
+                    let row_hdr_w = if sheet.show_headers { ROW_HEADER_WIDTH } else { 0.0 };
+                    let col_hdr_h = if sheet.show_headers { COL_HEADER_HEIGHT } else { 0.0 };
+                    let zoom = sheet.zoom;
+                    let view_w = (f32::from(vp.width) - row_hdr_w).max(200.0);
+                    let view_h = (f32::from(vp.height) - col_hdr_h).max(200.0);
+
+                    let mut drawing_layer = div()
+                        .absolute()
+                        .left(px(row_hdr_w))
+                        .top(px(col_hdr_h))
+                        .right_0()
+                        .bottom_0()
+                        .overflow_hidden();
+
+                    for item in drawings {
+                        let x0_doc = (sheet_cumulative_col_x(sheet, item.from_col)
+                            + item.from_col_off_px)
+                            * zoom;
+                        let y0_doc = (sheet_cumulative_row_y(sheet, item.from_row)
+                            + item.from_row_off_px)
+                            * zoom;
+                        let (w, h) = if let (Some(tc), Some(tr)) = (item.to_col, item.to_row) {
+                            let x1_doc =
+                                (sheet_cumulative_col_x(sheet, tc) + item.to_col_off_px) * zoom;
+                            let y1_doc =
+                                (sheet_cumulative_row_y(sheet, tr) + item.to_row_off_px) * zoom;
+                            ((x1_doc - x0_doc).max(24.0), (y1_doc - y0_doc).max(20.0))
+                        } else {
+                            (
+                                (item.fallback_width_px * zoom).max(24.0),
+                                (item.fallback_height_px * zoom).max(20.0),
+                            )
+                        };
+                        max_drawing_bottom_y = max_drawing_bottom_y.max(y0_doc + h);
+
+                        let lx = x0_doc - sheet.scroll_x;
+                        let ly = y0_doc - sheet.scroll_y;
+                        // 视口裁剪：完全在可视区之外的图表/图片直接跳过，确保 40+ 图表文档 120 FPS 流畅滚动
+                        if lx + w < -32.0 || ly + h < -32.0 || lx > view_w + 32.0 || ly > view_h + 32.0
+                        {
+                            continue;
+                        }
+                        let gpui_img = resolve_sheet_gpui_image(item);
+                        let fit = if item.is_chart {
+                            ObjectFit::Fill
+                        } else {
+                            ObjectFit::Contain
+                        };
+                        let is_in_cell_pic = !item.is_chart
+                            && item.to_col == Some(item.from_col + 1)
+                            && item.to_row == Some(item.from_row + 1);
+                        drawing_layer = drawing_layer.child(
+                            div()
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ly))
+                                .w(px(w))
+                                .h(px(h))
+                                .overflow_hidden()
+                                .when(is_in_cell_pic, |d| d.bg(theme.paper_bg))
+                                .when(item.is_chart, |d| {
+                                    d.bg(rgb(0xFFFFFF))
+                                        .rounded(px(2.0))
+                                        .border_1()
+                                        .border_color(rgb(0xD9E1EC))
+                                })
+                                .child(img(gpui_img).w_full().h_full().object_fit(fit)),
+                        );
+                    }
+                    container = container.child(drawing_layer);
+                }
 
                 // 单元格原位浮层编辑器（空态/短文本严格贴合当前单元格宽高，仅超长文本/公式才按需向右自然展宽）
                 if self.cell_editing
@@ -198,6 +335,7 @@ impl PlumeWorkspace {
                 let max_scroll_y = ((used_r + 60) as f32
                     * plume_sheet::DEFAULT_ROW_HEIGHT_PX
                     * sheet.zoom)
+                    .max(max_drawing_bottom_y + 240.0)
                     .max(sheet.scroll_y + 1000.0)
                     .max(2000.0);
                 let est_track_h = (f32::from(vp.height) - 246.0).max(160.0);

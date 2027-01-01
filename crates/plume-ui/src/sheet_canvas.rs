@@ -989,7 +989,9 @@ fn paint_spreadsheet(
                     rgb(0xDC2626),
                 ));
                 let suppressed = p.suppress_comment_cell == Some((cr, cc));
-                if !suppressed && (p.show_comments || (cr == p.active_cell.row && cc == p.active_cell.col)) {
+                // 默认仅显示右上角红三角标记（与 Excel/WPS 一致，防止自动遮挡右侧 B1:D1 表头），
+                // 开启「审阅 -> 显示所有批注」时才在画布常驻展开黄色便签
+                if !suppressed && p.show_comments {
                     let sanitized_comment = comment_text.replace(['\r', '\n'], " ");
                     let preview: SharedString = format!("批注: {sanitized_comment}").into();
                     let (note_bg, note_border, note_fg) = if p.theme.appearance.is_dark() {
@@ -1453,8 +1455,18 @@ fn paint_quadrant(
                         }
                         other => other,
                     };
-                    let mut clip_right = x1;
-                    if matches!(eff_align, HorizontalAlign::Left | HorizontalAlign::General)
+                    let is_filter_hdr = p.auto_filter.as_ref().is_some_and(|af| {
+                        r == af.header_row && c >= af.start_col && c <= af.end_col
+                    });
+                    let cell_w = x1 - x0;
+                    let text_w = if is_filter_hdr && cell_w > 26.0 {
+                        (cell_w - 18.0).max(8.0)
+                    } else {
+                        cell_w
+                    };
+                    let mut clip_right = x0 + text_w;
+                    if !is_filter_hdr
+                        && matches!(eff_align, HorizontalAlign::Left | HorizontalAlign::General)
                         && !cell.wrap_text
                     {
                         for &(nc, _, nx1) in col_spans.iter().skip(ci + 1) {
@@ -1473,7 +1485,7 @@ fn paint_quadrant(
                         cell,
                         ox + x0,
                         oy + y0,
-                        x1 - x0,
+                        text_w,
                         clip_right - x0,
                         y1 - y0,
                         p.zoom,

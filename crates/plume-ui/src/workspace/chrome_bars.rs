@@ -1169,6 +1169,18 @@ impl PlumeWorkspace {
             DocumentTab::Sheet(sheet) => {
                 let stats = sheet.selection_stats();
                 let mut text = self.status_hint.clone();
+                if let Some(cmt) = sheet.state.cell_comment(
+                    sheet.active_sheet,
+                    sheet.active_cell.row,
+                    sheet.active_cell.col,
+                ) {
+                    let clean: String = cmt
+                        .replace(['\r', '\n'], " ")
+                        .chars()
+                        .take(48)
+                        .collect();
+                    text.push_str(&format!("   |   批注: {clean}"));
+                }
                 if stats.numeric_count > 0 {
                     text.push_str(&format!(
                         "   |   平均值: {}   计数: {}   求和: {}",

@@ -11,9 +11,9 @@ use gpui::{
 };
 use plume_core::{BorderLineStyle, ColorRgb};
 use plume_doc::{
-    DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView, DocPage, DocUnderlineKind,
-    FindMatch, PageBlock, PageMargins, PageSetup, ParagraphView, TableCellView, TableView,
-    TextAlignKind, WordDocument, compute_word_line_height_px,
+    DocFloatingBox, DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView, DocPage,
+    DocUnderlineKind, FindMatch, PageBlock, PageMargins, PageSetup, ParagraphView, TableCellView,
+    TableView, TextAlignKind, WordDocument, compute_word_line_height_px,
 };
 use rustc_hash::FxHashMap;
 
@@ -264,6 +264,7 @@ pub fn render_doc_canvas(
     let header_text = doc.header_text();
     let footer_text = doc.footer_text();
     let notes = doc.notes();
+    let floating_boxes = doc.floating_boxes();
     let rendered_page_count = layout.pages.len();
 
     let focused_match_para = opts
@@ -291,6 +292,11 @@ pub fn render_doc_canvas(
             header_text,
             footer_text,
             if show_notes { notes } else { &[] },
+            if page.page_number == 1 {
+                &floating_boxes
+            } else {
+                &[]
+            },
             &opts,
             focused_match_para,
             on_action.clone(),
@@ -612,6 +618,244 @@ fn render_blocks_column(
     col
 }
 
+/// 将 macOS / 跨平台稀有字体名映射到 Windows 视觉风格最接近的系统字体，并标记是否应启用手写斜体风格。
+fn map_floating_font_family(name: &str, is_cjk: bool) -> (&str, bool) {
+    let lower = name.trim().to_ascii_lowercase();
+    if is_cjk {
+        match lower.as_str() {
+            "didot" | "arial unicode ms" | "" | "simsun" | "宋体" => ("SimSun", false),
+            "snell roundhand" | "kaiti" | "楷体" => ("KaiTi", false),
+            "copperplate" | "simhei" | "黑体" => ("Microsoft YaHei", false),
+            _ => (name, false),
+        }
+    } else {
+        match lower.as_str() {
+            "snell roundhand" => ("Segoe Script", true),
+            "didot" => ("Georgia", false),
+            "copperplate" => ("Georgia", true),
+            "arial unicode ms" | "" => ("Microsoft YaHei", false),
+            _ => (name, false),
+        }
+    }
+}
+
+/// 渲染单个页面级绝对定位浮动对象（全页背景图、装饰边框形状或 `<w:txbxContent>` 富文本文本框）。
+fn render_floating_box(fb: &DocFloatingBox, zoom: f32, theme: OfficeTheme) -> AnyElement {
+    let pt_to_px = (96.0 / 72.0) * zoom;
+    let mut box_div = div()
+        .absolute()
+        .left(px(fb.x_px * zoom))
+        .top(px(fb.y_px * zoom))
+        .w(px((fb.width_px * zoom).max(2.0)))
+        .h(px((fb.height_px * zoom).max(2.0)))
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    box_div = match fb.v_align {
+        1 => box_div.justify_center(),
+        2 => box_div.justify_end(),
+        _ => box_div.justify_start(),
+    };
+
+    if let Some(bg) = fb.fill_color {
+        box_div = box_div.bg(color_rgb_to_hsla(bg));
+    }
+    if let Some((sw, sc)) = fb.stroke {
+        box_div = box_div
+            .border(px((sw * zoom).max(1.0)))
+            .border_color(color_rgb_to_hsla(sc));
+    }
+
+    if let Some(ref im) = fb.image
+        && let Some(arc_img) = resolve_gpui_image(im)
+    {
+        box_div = box_div.child(
+            img(arc_img)
+                .size_full()
+                .object_fit(ObjectFit::Fill),
+        );
+    }
+
+    if !fb.paragraphs.is_empty() {
+        let (il, it, ir, ib) = fb.insets_px;
+        let mut content = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .pl(px(il * zoom))
+            .pt(px(it * zoom))
+            .pr(px(ir * zoom))
+            .pb(px(ib * zoom))
+            .flex()
+            .flex_col();
+        content = match fb.v_align {
+            1 => content.justify_center(),
+            2 => content.justify_end(),
+            _ => content.justify_start(),
+        };
+
+        for (p_idx, para) in fb.paragraphs.iter().enumerate() {
+            let space_before = if p_idx == 0 {
+                0.0
+            } else {
+                para.space_before_pt * pt_to_px
+            };
+            let space_after = para.space_after_pt * pt_to_px;
+            let mut p_wrap = div()
+                .w_full()
+                .pt(px(space_before))
+                .pb(px(space_after))
+                .flex()
+                .flex_col();
+
+            if let Some((bw, bcol)) = para.border_top {
+                p_wrap = p_wrap
+                    .border_t(px((bw * zoom).max(1.0)))
+                    .border_color(color_rgb_to_hsla(bcol))
+                    .pt(px(space_before + 2.0 * zoom));
+            }
+            if let Some((bw, bcol)) = para.border_bottom {
+                p_wrap = p_wrap
+                    .border_b(px((bw * zoom).max(1.0)))
+                    .border_color(color_rgb_to_hsla(bcol));
+            }
+            if let Some((bw, bcol)) = para.border_left {
+                p_wrap = p_wrap
+                    .border_l(px((bw * zoom).max(1.0)))
+                    .border_color(color_rgb_to_hsla(bcol));
+            }
+            if let Some((bw, bcol)) = para.border_right {
+                p_wrap = p_wrap
+                    .border_r(px((bw * zoom).max(1.0)))
+                    .border_color(color_rgb_to_hsla(bcol));
+            }
+
+            if !para.text.is_empty() {
+                let mut line_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_baseline();
+                line_row = match para.alignment {
+                    TextAlignKind::Center => line_row.justify_center(),
+                    TextAlignKind::Right => line_row.justify_end(),
+                    _ => line_row.justify_start(),
+                };
+                for run in &para.runs {
+                    let f = &run.font;
+                    let base_pt = (f.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 96.0);
+                    let font_px = (base_pt * pt_to_px).clamp(7.0, 128.0);
+                    let line_mult = if para.line_spacing_multiple > 0.4 {
+                        para.line_spacing_multiple
+                    } else {
+                        1.0
+                    };
+                    let line_h = (font_px * 1.24 * line_mult).max(font_px * 1.05);
+                    let has_cjk = run.text.chars().any(|c| !c.is_ascii());
+                    let raw_fam = if has_cjk {
+                        f.east_asia_font.as_str()
+                    } else {
+                        f.ascii_font.as_str()
+                    };
+                    let (fam, force_italic) = map_floating_font_family(raw_fam, has_cjk);
+                    let ink: Hsla = f
+                        .text_color
+                        .map(color_rgb_to_hsla)
+                        .unwrap_or_else(|| theme.text_primary.into());
+                    let display_txt = if f.all_caps {
+                        run.text.to_uppercase()
+                    } else {
+                        run.text.clone()
+                    };
+
+                    // 若声明了较大字符间距（如证书标题 `w:spacing val="228"`），逐字按精确间距排布以复刻典雅字距
+                    if f.char_spacing_pt > 1.5 && display_txt.chars().count() <= 32 {
+                        let gap_px = (f.char_spacing_pt * pt_to_px).clamp(1.0, 40.0);
+                        let chars: Vec<char> = display_txt.chars().collect();
+                        for (ci, ch) in chars.iter().enumerate() {
+                            let mut sp = div()
+                                .font_family(fam.to_string())
+                                .text_size(px(font_px))
+                                .line_height(px(line_h))
+                                .text_color(ink)
+                                .child(ch.to_string());
+                            if ci + 1 < chars.len() {
+                                sp = sp.mr(px(gap_px));
+                            }
+                            if f.bold {
+                                sp = sp.font_weight(FontWeight::BOLD);
+                            }
+                            if f.italic || force_italic {
+                                sp = sp.italic();
+                            }
+                            line_row = line_row.child(sp);
+                        }
+                    } else {
+                        let mut sp = div()
+                            .font_family(fam.to_string())
+                            .text_size(px(font_px))
+                            .line_height(px(line_h))
+                            .text_color(ink)
+                            .child(display_txt);
+                        if f.bold {
+                            sp = sp.font_weight(FontWeight::BOLD);
+                        }
+                        if f.italic || force_italic {
+                            sp = sp.italic();
+                        }
+                        line_row = line_row.child(sp);
+                    }
+                }
+                p_wrap = p_wrap.child(line_row);
+            }
+
+            if !para.images.is_empty() {
+                let mut img_row = div()
+                    .w_full()
+                    .my(px(4.0 * zoom))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0 * zoom));
+                img_row = match para.alignment {
+                    TextAlignKind::Center => img_row.justify_center(),
+                    TextAlignKind::Right => img_row.justify_end(),
+                    _ => img_row.justify_start(),
+                };
+                for im in &para.images {
+                    if let Some(arc_img) = resolve_gpui_image(im) {
+                        let dw = (im.width_px * zoom).min((fb.width_px * zoom).max(16.0));
+                        let dh = (im.height_px * zoom).min((fb.height_px * zoom).max(16.0));
+                        img_row = img_row.child(
+                            div()
+                                .p(px(2.0 * zoom))
+                                .bg(rgb(0xFFFFFF))
+                                .border_1()
+                                .border_color(rgb(0xCBD5E1))
+                                .shadow_sm()
+                                .child(
+                                    img(arc_img)
+                                        .w(px(dw))
+                                        .h(px(dh))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        );
+                    }
+                }
+                p_wrap = p_wrap.child(img_row);
+            }
+
+            content = content.child(p_wrap);
+        }
+
+        box_div = box_div.child(content);
+    }
+
+    box_div.into_any_element()
+}
+
 /// 渲染单张纸张及其内部的连续段落、多栏流、页眉页脚、脚注与嵌入式表格（严格采用 `.docx` 真实纸张尺寸、页边距与中文文档网格）。
 #[allow(clippy::too_many_arguments)]
 fn render_single_a4_page(
@@ -624,6 +868,7 @@ fn render_single_a4_page(
     header_text: Option<&str>,
     footer_text: Option<&str>,
     notes: &[(i32, String)],
+    floating_boxes: &[DocFloatingBox],
     opts: &DocCanvasOptions<'_>,
     focused_match_para: Option<usize>,
     on_action: impl Fn(DocCanvasAction, &mut Window, &mut App) + Clone + 'static,
@@ -692,9 +937,15 @@ fn render_single_a4_page(
         .into_any_element()
     };
 
-    let footer_display = footer_text
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("— 第 {} / {} 页 —", page.page_number, total_pages));
+    let has_full_page_bg = floating_boxes.iter().any(|b| {
+        b.image.is_some()
+            && b.width_px >= setup.width_px * 0.85
+            && b.height_px >= setup.height_px * 0.85
+    });
+
+    let footer_display = footer_text.map(str::to_string).or_else(|| {
+        (!has_full_page_bg).then(|| format!("— 第 {} / {} 页 —", page.page_number, total_pages))
+    });
 
     let mut page_div = div()
         .id(("a4-page", page.page_number))
@@ -711,11 +962,25 @@ fn render_single_a4_page(
         .pt(px(pad_t))
         .pb(px(pad_b))
         .flex()
-        .flex_col()
-        .child(crop_mark_corner(true, true, margins, zoom, theme))
-        .child(crop_mark_corner(true, false, margins, zoom, theme))
-        .child(crop_mark_corner(false, true, margins, zoom, theme))
-        .child(crop_mark_corner(false, false, margins, zoom, theme));
+        .flex_col();
+
+    // 底层浮动对象（全页背景图或 behindDoc="1" 锚点）先于正文与裁剪标记绘制
+    for fb in floating_boxes.iter().filter(|b| {
+        b.behind_doc
+            || (b.image.is_some()
+                && b.width_px >= setup.width_px * 0.85
+                && b.height_px >= setup.height_px * 0.85)
+    }) {
+        page_div = page_div.child(render_floating_box(fb, zoom, theme));
+    }
+
+    if !has_full_page_bg {
+        page_div = page_div
+            .child(crop_mark_corner(true, true, margins, zoom, theme))
+            .child(crop_mark_corner(true, false, margins, zoom, theme))
+            .child(crop_mark_corner(false, true, margins, zoom, theme))
+            .child(crop_mark_corner(false, false, margins, zoom, theme));
+    }
 
     if let Some(hdr) = header_text {
         page_div = page_div.child(
@@ -766,19 +1031,33 @@ fn render_single_a4_page(
         page_div = page_div.child(notes_box);
     }
 
-    page_div.child(
-        div()
-            .absolute()
-            .bottom(px((margins.bottom_px * zoom * 0.32).clamp(6.0, 26.0)))
-            .left(px(pad_l))
-            .right(px(pad_r))
-            .flex()
-            .justify_center()
-            .overflow_hidden()
-            .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
-            .text_color(theme.text_muted)
-            .child(footer_display),
-    )
+    // 前景浮动对象（装饰边框形状与绝对定位富文本文本框）按 OOXML `relativeHeight` Z 轴顺序叠置于页面之上
+    for fb in floating_boxes.iter().filter(|b| {
+        !(b.behind_doc
+            || (b.image.is_some()
+                && b.width_px >= setup.width_px * 0.85
+                && b.height_px >= setup.height_px * 0.85))
+    }) {
+        page_div = page_div.child(render_floating_box(fb, zoom, theme));
+    }
+
+    if let Some(footer_str) = footer_display {
+        page_div = page_div.child(
+            div()
+                .absolute()
+                .bottom(px((margins.bottom_px * zoom * 0.32).clamp(6.0, 26.0)))
+                .left(px(pad_l))
+                .right(px(pad_r))
+                .flex()
+                .justify_center()
+                .overflow_hidden()
+                .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+                .text_color(theme.text_muted)
+                .child(footer_str),
+        );
+    }
+
+    page_div
 }
 
 /// 判断字符是否更适合走西文字体槽位（ASCII 字母/数字/西文标点，如 `Times New Roman`）。

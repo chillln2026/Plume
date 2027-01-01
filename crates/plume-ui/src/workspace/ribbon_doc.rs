@@ -535,7 +535,7 @@ impl PlumeWorkspace {
                     let selected = cur_style == kind;
                     div()
                         .id(id)
-                        .w(px(58.0))
+                        .w(px(52.0))
                         .h(px(48.0))
                         .rounded(px(4.0))
                         .bg(if selected {
@@ -995,7 +995,7 @@ impl PlumeWorkspace {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(4.0))
+                            .gap(px(3.0))
                             .child(style_card(
                                 "doc-style-normal",
                                 ParagraphStyleKind::Normal,

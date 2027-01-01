@@ -10,7 +10,7 @@
 //! - `视图`：普通视图/分页预览/阅读模式（聚光灯）、编辑栏/任务窗格/网格线/行号列标开关、显示比例、护眼模式/夜间模式、冻结窗格
 
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb,
 };
 use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign, format_font_size_label};
 use plume_sheet::{
@@ -41,18 +41,19 @@ impl PlumeWorkspace {
             OfficeMode::Doc => self.render_doc_ribbon(theme, cx),
         };
         div()
+            .id("ribbon-strip-host")
             .h(px(78.0))
             .w_full()
             .bg(theme.ribbon_bg)
             .border_b_1()
             .border_color(theme.border_subtle)
-            .px_2()
+            .px(px(6.0))
             .py(px(4.0))
             .flex()
             .flex_row()
             .items_stretch()
-            .gap(px(4.0))
-            .overflow_hidden()
+            .gap(px(2.0))
+            .overflow_x_scroll()
             .child(body)
             .into_any_element()
     }
@@ -61,7 +62,7 @@ impl PlumeWorkspace {
         div()
             .h_full()
             .flex_shrink_0()
-            .px(px(6.0))
+            .px(px(5.0))
             .border_r_1()
             .border_color(theme.border_subtle)
             .flex()
@@ -268,7 +269,11 @@ impl PlumeWorkspace {
                     .when(!checked, |d| {
                         d.bg(theme.surface_white)
                             .border_1()
-                            .border_color(theme.border_subtle)
+                            .border_color(if theme.appearance.is_dark() {
+                                rgb(0x5B667A)
+                            } else {
+                                rgb(0x94A3B8)
+                            })
                     }),
             )
             .child(
@@ -2351,18 +2356,19 @@ impl PlumeWorkspace {
                             )
                             .into_any_element(),
                     ))
-                    // 5. 条件格式与表格样式（严格对齐 WPS 截图：条件格式 + 表格样式）
+                    // 5. 条件格式与表格样式（两行紧凑图标堆叠，为右侧「查找」留出充裕空间）
                     .child(Self::ribbon_group(
                         "样式",
                         theme,
                         div()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .gap(px(2.0))
-                            .child(Self::ribbon_tall_btn(
+                            .child(Self::ribbon_icon_btn(
                                 "rb-cf-bar",
                                 LucideIcon::BarChart2,
                                 "条件格式",
+                                false,
                                 theme,
                                 |this, _, cx| {
                                     if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -2373,10 +2379,11 @@ impl PlumeWorkspace {
                                 },
                                 cx,
                             ))
-                            .child(Self::ribbon_tall_btn(
+                            .child(Self::ribbon_icon_btn(
                                 "rb-table-style",
                                 LucideIcon::Table,
                                 "表格样式",
+                                false,
                                 theme,
                                 |this, _, cx| {
                                     if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
@@ -2389,13 +2396,14 @@ impl PlumeWorkspace {
                             ))
                             .into_any_element(),
                     ))
-                    // 6. WPS 经典高密度主区：求和 / 筛选 / 排序 / 格式(清除) / 行和列 / 工作表 / 冻结窗格 / 查找 / 符号
+                    // 6. WPS 经典高密度主区：自动求和▾ + 筛选/排序 + 行和列/工作表 + 冻结/查找（紧凑排布适配 1020px+ 零裁切）
                     .child(Self::ribbon_group(
                         "编辑与工具",
                         theme,
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(2.0))
                             .child(self.wps_autosum_split_btn(
                                 "rb-autosum-apply",
@@ -2403,99 +2411,100 @@ impl PlumeWorkspace {
                                 theme,
                                 cx,
                             ))
-                            .child(Self::ribbon_tall_toggle_btn(
-                                "rb-filter",
-                                LucideIcon::Filter,
-                                "筛选",
-                                has_filter,
-                                theme,
-                                |this, _, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        let on = s.toggle_auto_filter();
-                                        this.filter_popup_col = None;
-                                        this.status_hint = if on {
-                                            "已开启自动筛选（点击表头 ▾ 过滤）".to_string()
-                                        } else {
-                                            "已关闭自动筛选".to_string()
-                                        };
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_tall_btn(
-                                "rb-sort-asc",
-                                LucideIcon::ArrowDownAZ,
-                                "排序",
-                                theme,
-                                |this, w, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
-                                        && let Ok(n) = s.sort_active_column(true)
-                                    {
-                                        this.status_hint = format!("已按当前列升序排序（变更 {n} 格）");
-                                    }
-                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_tall_btn(
-                                "rb-rowcol-fit",
-                                LucideIcon::Columns3,
-                                "行和列",
-                                theme,
-                                |this, _, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        let c = s.active_cell.col;
-                                        let r = s.active_cell.row;
-                                        let fw = s.state.auto_fit_col_width(s.active_sheet, c);
-                                        let fh = s.state.auto_fit_row_height(s.active_sheet, r);
-                                        this.status_hint =
-                                            format!("已自适应当前列宽 ({fw:.0}px) 与行高 ({fh:.0}px)");
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_tall_btn(
-                                "rb-sheet-add",
-                                LucideIcon::Table2,
-                                "工作表",
-                                theme,
-                                |this, w, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        let idx = s.add_sheet();
-                                        this.status_hint = format!("已新建工作表 Sheet{}", idx + 1);
-                                    }
-                                    this.sync_formula_bar_from_active_cell(Some(w), cx);
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(Self::ribbon_tall_toggle_btn(
-                                "rb-freeze",
-                                LucideIcon::Snowflake,
-                                "冻结窗格",
-                                frozen_rows > 0 || frozen_cols > 0,
-                                theme,
-                                |this, _, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        if s.state.frozen_rows(s.active_sheet) > 0
-                                            || s.state.frozen_cols(s.active_sheet) > 0
-                                        {
-                                            s.state.set_frozen_panes(s.active_sheet, 0, 0);
-                                            this.status_hint = "已取消冻结窗格".to_string();
-                                        } else {
-                                            let r = s.active_cell.row.max(1);
-                                            let c = s.active_cell.col;
-                                            s.state.set_frozen_panes(s.active_sheet, r, c);
-                                            this.status_hint = format!("已冻结前 {r} 行、前 {c} 列");
-                                        }
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_icon_btn(
+                                        "rb-filter",
+                                        LucideIcon::Filter,
+                                        "筛选",
+                                        has_filter,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                let on = s.toggle_auto_filter();
+                                                this.filter_popup_col = None;
+                                                this.status_hint = if on {
+                                                    "已开启自动筛选（点击表头 ▾ 过滤）".to_string()
+                                                } else {
+                                                    "已关闭自动筛选".to_string()
+                                                };
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_icon_btn(
+                                        "rb-sort-asc",
+                                        LucideIcon::ArrowDownAZ,
+                                        "排序",
+                                        false,
+                                        theme,
+                                        |this, w, cx| {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
+                                                && let Ok(n) = s.sort_active_column(true)
+                                            {
+                                                this.status_hint =
+                                                    format!("已按当前列升序排序（变更 {n} 格）");
+                                            }
+                                            this.sync_formula_bar_from_active_cell(Some(w), cx);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(Self::ribbon_icon_btn(
+                                        "rb-rowcol-fit",
+                                        LucideIcon::Columns3,
+                                        "适宽",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                let c = s.active_cell.col;
+                                                let r = s.active_cell.row;
+                                                let fw = s.state.auto_fit_col_width(s.active_sheet, c);
+                                                let fh = s.state.auto_fit_row_height(s.active_sheet, r);
+                                                this.status_hint = format!(
+                                                    "已自适应当前列宽 ({fw:.0}px) 与行高 ({fh:.0}px)"
+                                                );
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_icon_btn(
+                                        "rb-freeze",
+                                        LucideIcon::Snowflake,
+                                        "冻结",
+                                        frozen_rows > 0 || frozen_cols > 0,
+                                        theme,
+                                        |this, _, cx| {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
+                                                if s.state.frozen_rows(s.active_sheet) > 0
+                                                    || s.state.frozen_cols(s.active_sheet) > 0
+                                                {
+                                                    s.state.set_frozen_panes(s.active_sheet, 0, 0);
+                                                    this.status_hint = "已取消冻结窗格".to_string();
+                                                } else {
+                                                    let r = s.active_cell.row.max(1);
+                                                    let c = s.active_cell.col;
+                                                    s.state.set_frozen_panes(s.active_sheet, r, c);
+                                                    this.status_hint = format!("已冻结前 {r} 行、前 {c} 列");
+                                                }
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
                             .child(Self::ribbon_tall_toggle_btn(
                                 "rb-find",
                                 LucideIcon::Search,
@@ -2503,17 +2512,6 @@ impl PlumeWorkspace {
                                 self.doc_find_open,
                                 theme,
                                 |this, w, cx| this.open_doc_find_bar(false, w, cx),
-                                cx,
-                            ))
-                            .child(Self::ribbon_tall_btn(
-                                "rb-symbol",
-                                LucideIcon::Omega,
-                                "符号",
-                                theme,
-                                |this, w, cx| {
-                                    let cur = this.formula_input.read(cx).text().to_string();
-                                    this.commit_active_cell_input(format!("{cur}¥"), 0, 0, w, cx);
-                                },
                                 cx,
                             ))
                             .into_any_element(),

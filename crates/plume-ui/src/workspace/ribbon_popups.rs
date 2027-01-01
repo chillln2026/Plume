@@ -422,7 +422,7 @@ impl PlumeWorkspace {
                     .border_color(if is_open {
                         theme.accent
                     } else {
-                        rgb(0xE8ECF2)
+                        theme.border_subtle
                     })
                     .bg(if is_open {
                         theme.accent_tint
@@ -501,7 +501,7 @@ impl PlumeWorkspace {
                     .border_color(if is_open {
                         theme.accent
                     } else {
-                        rgb(0xE8ECF2)
+                        theme.border_subtle
                     })
                     .bg(if is_open {
                         theme.accent_tint
@@ -561,7 +561,7 @@ impl PlumeWorkspace {
                         .rounded(px(1.0))
                         .bg(bar_hsla)
                         .border_1()
-                        .border_color(rgb(0xCBD5E1)),
+                        .border_color(theme.border_subtle),
                 )
         } else {
             div()
@@ -671,7 +671,7 @@ impl PlumeWorkspace {
         let panel_w = match popup.kind {
             RibbonPopupKind::FontFamily => 248.0,
             RibbonPopupKind::FontSize => 118.0,
-            RibbonPopupKind::FillColor | RibbonPopupKind::TextColor => 232.0,
+            RibbonPopupKind::FillColor | RibbonPopupKind::TextColor => 240.0,
         };
         let left = popup.anchor_x.clamp(8.0, (vp_w - panel_w - 8.0).max(8.0));
         let top = popup.anchor_y;
@@ -744,14 +744,15 @@ impl PlumeWorkspace {
             None => "SimSun".to_string(),
         };
 
-        let section_hdr = |title: &'static str| {
+        let section_hdr = |title: &'static str, first: bool| {
             div()
                 .w_full()
                 .h(px(24.0))
                 .flex_shrink_0()
                 .px(px(10.0))
                 .bg(theme.subtle_panel_bg)
-                .border_y_1()
+                .border_b_1()
+                .when(!first, |d| d.border_t_1())
                 .border_color(theme.border_subtle)
                 .flex()
                 .items_center()
@@ -836,8 +837,10 @@ impl PlumeWorkspace {
         let mut list = div().flex().flex_col().w_full();
 
         // 1. 最近使用字体
+        let mut is_first_sec = true;
         if !self.recent_fonts.is_empty() {
-            list = list.child(section_hdr("最近使用字体"));
+            list = list.child(section_hdr("最近使用字体", is_first_sec));
+            is_first_sec = false;
             for (i, fam) in self.recent_fonts.iter().take(4).enumerate() {
                 let disp = display_font_name_cn(fam);
                 list = list.child(font_row(
@@ -853,7 +856,7 @@ impl PlumeWorkspace {
 
         // 2. 主题字体（对齐 WPS 截图）
         list = list
-            .child(section_hdr("主题字体"))
+            .child(section_hdr("主题字体", is_first_sec))
             .child(font_row(
                 ("fp-theme", 0),
                 "DengXian Light".to_string(),
@@ -872,7 +875,7 @@ impl PlumeWorkspace {
             ));
 
         // 3. 所有字体（置顶经典中文办公字体 + 动态枚举 Windows 本机全部已安装字体）
-        list = list.child(section_hdr("所有字体"));
+        list = list.child(section_hdr("所有字体", false));
         let mut seen_lower: Vec<String> = Vec::new();
         let mut all_idx = 0usize;
         for &(fam, disp, badge) in CURATED_CJK_FONTS {
@@ -1087,6 +1090,11 @@ impl PlumeWorkspace {
             None => None,
         };
 
+        let swatch_idle_border = if theme.appearance.is_dark() {
+            rgba(0xFFFFFF26)
+        } else {
+            rgba(0x0000001C)
+        };
         let make_swatch = |id: (&'static str, usize), hex: u32, cx: &mut Context<Self>| {
             let target = ColorRgb::from_u32_rgb(hex);
             let is_cur = active_color == Some(target);
@@ -1094,15 +1102,15 @@ impl PlumeWorkspace {
                 .id(id)
                 .w(px(16.0))
                 .h(px(16.0))
-                .rounded(px(2.0))
+                .rounded(px(2.5))
                 .bg(rgb(hex))
                 .border_1()
                 .border_color(if is_cur {
                     theme.accent
-                } else if hex == 0xFFFFFF {
+                } else if hex == 0xFFFFFF && !theme.appearance.is_dark() {
                     rgb(0xCBD5E1)
                 } else {
-                    rgb(0xE2E8F0)
+                    swatch_idle_border
                 })
                 .cursor_pointer()
                 .hover(move |s| s.border_color(theme.accent))
@@ -1303,12 +1311,14 @@ impl PlumeWorkspace {
                     .child(ext2)
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(10.5))
                                     .text_color(theme.text_secondary)
                                     .child("HEX"),
@@ -1316,25 +1326,32 @@ impl PlumeWorkspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(23.0))
+                                    .min_w_0()
+                                    .h(px(24.0))
                                     .px(px(6.0))
                                     .rounded(px(4.0))
                                     .bg(theme.surface_white)
                                     .border_1()
                                     .border_color(theme.border_subtle)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
                                     .child(self.custom_color_input.clone()),
                             )
                             .child(
                                 div()
                                     .id("cp-hex-apply")
-                                    .h(px(23.0))
-                                    .px(px(8.0))
+                                    .flex_shrink_0()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
                                     .rounded(px(4.0))
                                     .bg(theme.accent)
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
                                     .hover(move |s| s.bg(theme.accent_hover))
                                     .on_mouse_down(

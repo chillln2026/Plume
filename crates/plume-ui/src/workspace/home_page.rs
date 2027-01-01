@@ -1,6 +1,6 @@
 //! 经典 WPS 风格零广告「首页」工作台：快速新建空白表格/文档、打开本地文件、最近文档列表与按需示例入口。
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, Rgba, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, Rgba, div, prelude::*, px, rgb, rgba};
 
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::native_dialog::{format_relative_time_cn, save_recent_files};
@@ -35,6 +35,16 @@ impl PlumeWorkspace {
             })
             .collect();
 
+        let is_dark = theme.appearance.is_dark();
+        let sheet_fg = if is_dark { rgb(0x38B872) } else { rgb(0x1D6F42) };
+        let sheet_bg = if is_dark { rgba(0x38B87226) } else { rgb(0xE6F4EC) };
+        let doc_fg = if is_dark { rgb(0x5B9BF0) } else { rgb(0x2B579A) };
+        let doc_bg = if is_dark { rgba(0x5B9BF026) } else { rgb(0xE8F0FA) };
+        let open_fg = if is_dark { rgb(0xFBBF24) } else { rgb(0xB45309) };
+        let open_bg = if is_dark { rgba(0xF59E0B26) } else { rgb(0xFEF3C7) };
+        let miss_bg = if is_dark { rgba(0xEF444428) } else { rgb(0xFDECEA) };
+        let miss_fg = if is_dark { rgb(0xFCA5A5) } else { rgb(0xC62828) };
+
         let action_card = |id: &'static str,
                            icon: LucideIcon,
                            icon_fg: Rgba,
@@ -47,7 +57,7 @@ impl PlumeWorkspace {
             div()
                 .id(id)
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w_0()
                 .p(px(16.0))
                 .rounded(px(10.0))
                 .bg(theme.surface_white)
@@ -57,7 +67,7 @@ impl PlumeWorkspace {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(13.0))
                 .hover(move |s| s.border_color(hover_border).bg(theme.hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -68,8 +78,8 @@ impl PlumeWorkspace {
                 )
                 .child(
                     div()
-                        .w(px(42.0))
-                        .h(px(42.0))
+                        .w(px(44.0))
+                        .h(px(44.0))
                         .rounded(px(10.0))
                         .bg(icon_bg)
                         .flex()
@@ -80,21 +90,26 @@ impl PlumeWorkspace {
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
-                        .min_w_0()
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
                                 .child(subtitle),
                         ),
                 )
@@ -178,16 +193,8 @@ impl PlumeWorkspace {
                 } else {
                     LucideIcon::FileText
                 };
-                let badge_fg = if is_sheet {
-                    rgb(0x1D6F42)
-                } else {
-                    rgb(0x2B579A)
-                };
-                let badge_bg = if is_sheet {
-                    rgb(0xE6F4EC)
-                } else {
-                    rgb(0xE8F0FA)
-                };
+                let badge_fg = if is_sheet { sheet_fg } else { doc_fg };
+                let badge_bg = if is_sheet { sheet_bg } else { doc_bg };
                 let parent_dir = entry
                     .path
                     .parent()
@@ -265,11 +272,12 @@ impl PlumeWorkspace {
                                                 .when(!exists, |d| {
                                                     d.child(
                                                         div()
-                                                            .px(px(5.0))
-                                                            .rounded(px(3.0))
-                                                            .bg(rgb(0xFDECEA))
-                                                            .text_size(px(9.5))
-                                                            .text_color(rgb(0xC62828))
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(miss_bg)
+                                                            .text_size(px(10.0))
+                                                            .text_color(miss_fg)
                                                             .child("文件已移动或删除"),
                                                     )
                                                 }),
@@ -330,54 +338,63 @@ impl PlumeWorkspace {
             }
         }
 
-        // 内置演示模板按需体验小卡片（绝不强制在启动时打开）
-        let sample_card = div()
-            .flex_1()
-            .min_w(px(200.0))
-            .p(px(14.0))
+        // 内置演示模板按需体验条（独立紧凑横条，不挤压主新建卡片宽度，完整适配浅色/护眼/夜间）
+        let sample_strip = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
             .rounded(px(10.0))
             .bg(theme.surface_white)
             .border_1()
             .border_color(theme.border_subtle)
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_secondary)
-                    .child(lucide_icon(LucideIcon::Sparkles, 14.0, theme.accent))
-                    .child("按需体验示例模板"),
+                    .gap(px(8.0))
+                    .child(lucide_icon(LucideIcon::Sparkles, 15.0, theme.accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child("内置示例模板"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("按需一键打开，零广告纯净体验"),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .id("home-sample-sheet")
-                            .flex_1()
-                            .h(px(26.0))
-                            .px(px(8.0))
+                            .h(px(28.0))
+                            .px(px(12.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0xE6F4EC))
+                            .bg(sheet_bg)
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.0))
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x1D6F42))
-                            .hover(|s| s.bg(rgb(0xD3EBDD)))
+                            .text_color(sheet_fg)
+                            .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -385,26 +402,25 @@ impl PlumeWorkspace {
                                     this.create_new_sheet(true, w, cx);
                                 }),
                             )
-                            .child(lucide_icon(LucideIcon::FileSpreadsheet, 12.0, rgb(0x1D6F42)))
-                            .child("销售示例表"),
+                            .child(lucide_icon(LucideIcon::FileSpreadsheet, 13.0, sheet_fg))
+                            .child("季度销售示例表 (.xlsx)"),
                     )
                     .child(
                         div()
                             .id("home-sample-doc")
-                            .flex_1()
-                            .h(px(26.0))
-                            .px(px(8.0))
+                            .h(px(28.0))
+                            .px(px(12.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0xE8F0FA))
+                            .bg(doc_bg)
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.0))
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x2B579A))
-                            .hover(|s| s.bg(rgb(0xD4E3F7)))
+                            .text_color(doc_fg)
+                            .hover(move |s| s.bg(theme.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -412,8 +428,8 @@ impl PlumeWorkspace {
                                     this.create_new_doc(true, w, cx);
                                 }),
                             )
-                            .child(lucide_icon(LucideIcon::FileText, 12.0, rgb(0x2B579A)))
-                            .child("架构白皮书"),
+                            .child(lucide_icon(LucideIcon::FileText, 13.0, doc_fg))
+                            .child("技术架构白皮书 (.docx)"),
                     ),
             );
 
@@ -454,7 +470,11 @@ impl PlumeWorkspace {
                                             .w(px(44.0))
                                             .h(px(44.0))
                                             .rounded(px(12.0))
-                                            .bg(theme.accent)
+                                            .bg(if is_dark {
+                                                rgb(0x1E6B7D)
+                                            } else {
+                                                theme.accent
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -490,7 +510,11 @@ impl PlumeWorkspace {
                                     .h(px(34.0))
                                     .px(px(14.0))
                                     .rounded(px(7.0))
-                                    .bg(theme.accent)
+                                    .bg(if is_dark {
+                                        rgb(0x1E6B7D)
+                                    } else {
+                                        theme.accent
+                                    })
                                     .cursor_pointer()
                                     .flex()
                                     .flex_row()
@@ -499,7 +523,13 @@ impl PlumeWorkspace {
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
-                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .hover(move |s| {
+                                        s.bg(if is_dark {
+                                            rgb(0x278399)
+                                        } else {
+                                            theme.accent_hover
+                                        })
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
@@ -511,49 +541,50 @@ impl PlumeWorkspace {
                                     .child("打开本地文件"),
                             ),
                     )
-                    // 2. 快捷新建与打开卡片行
+                    // 2. 宽敞三列核心操作卡片行（单行清晰副标题，零换行断裂）
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_row()
                             .items_stretch()
-                            .gap(px(12.0))
+                            .gap(px(14.0))
                             .child(action_card(
                                 "home-new-sheet",
                                 LucideIcon::FileSpreadsheet,
-                                rgb(0x1D6F42),
-                                rgb(0xE6F4EC),
+                                sheet_fg,
+                                sheet_bg,
                                 "新建空白表格",
                                 "电子表格 (.xlsx) · IronCalc 引擎",
-                                rgb(0x1D6F42),
+                                sheet_fg,
                                 |this, w, cx| this.create_new_sheet(false, w, cx),
                                 cx,
                             ))
                             .child(action_card(
                                 "home-new-doc",
                                 LucideIcon::FileText,
-                                rgb(0x2B579A),
-                                rgb(0xE8F0FA),
+                                doc_fg,
+                                doc_bg,
                                 "新建空白文档",
                                 "文字处理 (.docx) · rdocx 无损引擎",
-                                rgb(0x2B579A),
+                                doc_fg,
                                 |this, w, cx| this.create_new_doc(false, w, cx),
                                 cx,
                             ))
                             .child(action_card(
                                 "home-open-file",
                                 LucideIcon::FolderOpen,
-                                rgb(0xB45309),
-                                rgb(0xFEF3C7),
+                                open_fg,
+                                open_bg,
                                 "打开本地文件",
                                 "支持 .xlsx / .xls / .ods / .docx",
-                                rgb(0xD97706),
+                                open_fg,
                                 |this, w, cx| this.open_file_action(w, cx),
                                 cx,
-                            ))
-                            .child(sample_card),
+                            )),
                     )
+                    // 2b. 按需示例模板紧凑横条
+                    .child(sample_strip)
                     // 3. 最近使用文档卡片
                     .child(
                         div()
@@ -570,7 +601,7 @@ impl PlumeWorkspace {
                                     .h(px(42.0))
                                     .px(px(14.0))
                                     .border_b_1()
-                                    .border_color(rgb(0xEEF2F6))
+                                    .border_color(theme.border_subtle)
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -635,9 +666,14 @@ impl PlumeWorkspace {
                                                 .cursor_pointer()
                                                 .text_size(px(11.0))
                                                 .text_color(theme.text_muted)
-                                                .hover(|s| {
-                                                    s.bg(rgb(0xFDECEA))
-                                                        .text_color(rgb(0xC62828))
+                                                .hover(move |s| {
+                                                    if is_dark {
+                                                        s.bg(rgba(0xEF444428))
+                                                            .text_color(rgb(0xFCA5A5))
+                                                    } else {
+                                                        s.bg(rgb(0xFDECEA))
+                                                            .text_color(rgb(0xC62828))
+                                                    }
                                                 })
                                                 .on_mouse_down(
                                                     MouseButton::Left,

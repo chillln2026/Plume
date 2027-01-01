@@ -46,7 +46,8 @@ impl PlumeWorkspace {
             || self.sheet_rename_input.focus_handle(cx).is_focused(window)
             || self.doc_find_input.focus_handle(cx).is_focused(window)
             || self.doc_replace_input.focus_handle(cx).is_focused(window)
-            || self.sheet_comment_input.focus_handle(cx).is_focused(window);
+            || self.sheet_comment_input.focus_handle(cx).is_focused(window)
+            || self.custom_color_input.focus_handle(cx).is_focused(window);
 
         if ctrl && key_lower == "enter" {
             if self.doc_editing_table_cell.is_some() {
@@ -67,6 +68,7 @@ impl PlumeWorkspace {
 
         if key_lower == "escape" {
             self.file_menu_open = false;
+            self.ribbon_popup = None;
             self.context_menu = None;
             self.close_prompt = None;
             self.filter_popup_col = None;
@@ -211,6 +213,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         self.context_menu = None;
         self.renaming_sheet_idx = None;
 
@@ -579,6 +582,7 @@ impl PlumeWorkspace {
         cx.stop_propagation();
         window.prevent_default();
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         self.filter_popup_col = None;
         self.renaming_sheet_idx = None;
 
@@ -639,6 +643,7 @@ impl PlumeWorkspace {
     /// 表格滚轮滚动与 `Ctrl+滚轮` 缩放。
     pub(super) fn on_grid_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.ribbon_popup = None;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
             ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),

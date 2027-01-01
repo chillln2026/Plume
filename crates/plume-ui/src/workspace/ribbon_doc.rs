@@ -1,13 +1,13 @@
 //! 区域 2（文字模式）：文字处理多页签功能区（中文字号、字体颜色、段落缩进行距、样式缩略卡、表格插入与查找替换）。
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
-use plume_core::{ColorRgb, format_font_size_label};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px};
+use plume_core::format_font_size_label;
 use plume_doc::{PageMargins, ParagraphStyleKind, TextAlignKind};
 
 use crate::icons::LucideIcon;
 use crate::theme::OfficeTheme;
 
-use super::{DocumentTab, PlumeWorkspace, RibbonTab};
+use super::{DocumentTab, PlumeWorkspace, RibbonTab, display_font_name_cn};
 
 impl PlumeWorkspace {
     /// 文字处理模式 Ribbon 工具栏（覆盖开始 / 插入 / 页面布局 / 视图多页签、中文字号、缩进行距、表格插入与查找替换）。
@@ -41,7 +41,6 @@ impl PlumeWorkspace {
         let cur_bold = active_para_view.as_ref().is_some_and(|p| p.bold);
         let cur_italic = active_para_view.as_ref().is_some_and(|p| p.italic);
         let cur_underline = active_para_view.as_ref().is_some_and(|p| p.underline);
-        let cur_color = active_para_view.as_ref().and_then(|p| p.text_color);
         let cur_line_sp = active_para_view
             .as_ref()
             .map(|p| p.line_spacing_multiple)
@@ -492,34 +491,10 @@ impl PlumeWorkspace {
                         )
                 };
 
-                let color_dot = |id: &'static str,
-                                 swatch: u32,
-                                 target: Option<ColorRgb>,
-                                 cx: &mut Context<Self>| {
-                    let selected = cur_color == target;
-                    div()
-                        .id(id)
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(swatch))
-                        .border_1()
-                        .border_color(if selected {
-                            theme.accent
-                        } else {
-                            rgb(0xCBD5E1)
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, w, cx| {
-                                this.apply_doc_format_to_selection(
-                                    |st, p| st.set_paragraph_text_color(p, target),
-                                    w,
-                                    cx,
-                                );
-                            }),
-                        )
+                let pt_hint = if cur_size % 10 == 0 {
+                    format!("{}pt", cur_size / 10)
+                } else {
+                    format!("{:.1}pt", cur_size as f32 / 10.0)
                 };
 
                 div()
@@ -592,9 +567,9 @@ impl PlumeWorkspace {
                             )
                             .into_any_element(),
                     ))
-                    // 2. 字体、中文字号与文字颜色
+                    // 2. 字体（经典 WPS 下拉字体、中文字号组合框、A+ / A-、B/I/U 与分体式文字颜色选择器）
                     .child(Self::ribbon_group(
-                        "字体与中文字号",
+                        "字体",
                         theme,
                         div()
                             .flex()
@@ -604,137 +579,34 @@ impl PlumeWorkspace {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(2.0))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-fn-song",
-                                        "宋体",
-                                        cur_font.eq_ignore_ascii_case("SimSun")
-                                            || cur_font == "宋体",
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(self.wps_font_combo(
+                                        "doc-font-combo",
+                                        display_font_name_cn(cur_font),
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_family(p, "SimSun"),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        cx,
+                                    ))
+                                    .child(self.wps_size_combo(
+                                        "doc-size-combo",
+                                        format_font_size_label(cur_size, true),
+                                        theme,
                                         cx,
                                     ))
                                     .child(Self::ribbon_small_btn(
-                                        "doc-fn-yahei",
-                                        "雅黑",
-                                        cur_font.contains("YaHei"),
+                                        "doc-font-inc",
+                                        "A+",
+                                        false,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| {
-                                                    st.set_paragraph_font_family(
-                                                        p,
-                                                        "Microsoft YaHei",
-                                                    );
-                                                },
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.step_active_font_size(10, w, cx),
                                         cx,
                                     ))
                                     .child(Self::ribbon_small_btn(
-                                        "doc-fn-hei",
-                                        "黑体",
-                                        cur_font.eq_ignore_ascii_case("SimHei"),
+                                        "doc-font-dec",
+                                        "A-",
+                                        false,
                                         theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_family(p, "SimHei"),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-fn-kai",
-                                        "楷体",
-                                        cur_font.eq_ignore_ascii_case("KaiTi"),
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_family(p, "KaiTi"),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-sz-wuhao",
-                                        "五号",
-                                        cur_size == 105,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_size(p, 105),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-sz-xiaosi",
-                                        "小四",
-                                        cur_size == 120,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_size(p, 120),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-sz-sihao",
-                                        "四号",
-                                        cur_size == 140,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_size(p, 140),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-sz-sanhao",
-                                        "三号",
-                                        cur_size == 160,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_size(p, 160),
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(Self::ribbon_small_btn(
-                                        "doc-sz-erhao",
-                                        "二号",
-                                        cur_size == 220,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.set_paragraph_font_size(p, 220),
-                                                w,
-                                                cx,
-                                            );
-                                        },
+                                        |this, w, cx| this.step_active_font_size(-10, w, cx),
                                         cx,
                                     )),
                             )
@@ -743,7 +615,7 @@ impl PlumeWorkspace {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(3.0))
+                                    .gap(px(2.0))
                                     .child(Self::ribbon_icon_btn(
                                         "doc-bold",
                                         LucideIcon::Bold,
@@ -789,32 +661,26 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(div().w(px(4.0)))
-                                    .child(color_dot("doc-col-black", 0x1F2329, None, cx))
-                                    .child(color_dot(
-                                        "doc-col-blue",
-                                        0x2B579A,
-                                        Some(ColorRgb::from_u32_rgb(0x2B579A)),
-                                        cx,
-                                    ))
-                                    .child(color_dot(
-                                        "doc-col-red",
-                                        0xC62828,
-                                        Some(ColorRgb::from_u32_rgb(0xC62828)),
-                                        cx,
-                                    ))
-                                    .child(color_dot(
-                                        "doc-col-green",
-                                        0x1D6F42,
-                                        Some(ColorRgb::from_u32_rgb(0x1D6F42)),
+                                    .child(
+                                        div()
+                                            .w(px(1.0))
+                                            .h(px(15.0))
+                                            .mx(px(3.0))
+                                            .bg(theme.border_subtle),
+                                    )
+                                    .child(self.wps_color_split_btn(
+                                        "doc-tc-apply",
+                                        "doc-tc-drop",
+                                        false,
+                                        theme,
                                         cx,
                                     ))
                                     .child(
                                         div()
-                                            .pl_1()
+                                            .pl(px(4.0))
                                             .text_size(px(10.5))
                                             .text_color(theme.text_muted)
-                                            .child(format_font_size_label(cur_size, true)),
+                                            .child(pt_hint),
                                     ),
                             )
                             .into_any_element(),

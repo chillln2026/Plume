@@ -10,7 +10,7 @@
 //! - `视图`：普通视图/分页预览/阅读模式（聚光灯）、编辑栏/任务窗格/网格线/行号列标开关、显示比例、护眼模式/夜间模式、冻结窗格
 
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
 };
 use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign, format_font_size_label};
 use plume_sheet::{
@@ -21,7 +21,7 @@ use plume_sheet::{
 use crate::icons::{LucideIcon, lucide_icon};
 use crate::theme::{OfficeMode, OfficeTheme};
 
-use super::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind};
+use super::{DocumentTab, PlumeWorkspace, RibbonTab, TaskPaneKind, display_font_name_cn};
 
 impl PlumeWorkspace {
     pub(super) fn render_ribbon(
@@ -1816,14 +1816,6 @@ impl PlumeWorkspace {
                     ))
                     .child(if painter_locked { "格式刷(锁)" } else { "格式刷" });
 
-                let font_display = match style.font_family.as_str() {
-                    "SimSun" => "宋体",
-                    "Microsoft YaHei" => "微软雅黑",
-                    "SimHei" => "黑体",
-                    "KaiTi" => "楷体",
-                    other => other,
-                };
-
                 div()
                     .flex()
                     .flex_row()
@@ -1878,82 +1870,38 @@ impl PlumeWorkspace {
                             )
                             .into_any_element(),
                     ))
-                    // 2. 字体（点击循环切换字体、A+ / A- 增减字号、B/I/U、填充色与字体色）
+                    // 2. 字体（经典 WPS 字体/字号下拉组合框、A+ / A-、B/I/U 与分体式填充色/字体色调色板）
                     .child(Self::ribbon_group(
                         "字体",
                         theme,
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .id("rb-font-cycle")
-                                            .h(px(22.0))
-                                            .w(px(64.0))
-                                            .px(px(5.0))
-                                            .rounded(px(3.0))
-                                            .bg(theme.surface_white)
-                                            .border_1()
-                                            .border_color(theme.border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_primary)
-                                            .hover(move |s| s.border_color(theme.accent))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                                        let next = match s.active_cell_style().font_family.as_str() {
-                                                            "SimSun" => "Microsoft YaHei",
-                                                            "Microsoft YaHei" => "SimHei",
-                                                            "SimHei" => "KaiTi",
-                                                            _ => "SimSun",
-                                                        };
-                                                        let _ = s.set_font_family(next);
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(font_display.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(22.0))
-                                            .w(px(30.0))
-                                            .rounded(px(3.0))
-                                            .bg(theme.surface_white)
-                                            .border_1()
-                                            .border_color(theme.border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_primary)
-                                            .child(format_font_size_label(
-                                                style.font_size_tenth_pt,
-                                                false,
-                                            )),
-                                    )
+                                    .gap(px(3.0))
+                                    .child(self.wps_font_combo(
+                                        "rb-font-combo",
+                                        display_font_name_cn(&style.font_family),
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(self.wps_size_combo(
+                                        "rb-size-combo",
+                                        format_font_size_label(style.font_size_tenth_pt, false),
+                                        theme,
+                                        cx,
+                                    ))
                                     .child(Self::ribbon_small_btn(
                                         "rb-font-inc",
                                         "A+",
                                         false,
                                         theme,
-                                        |this, _, cx| {
-                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                                let _ = s.step_font_size(10);
-                                            }
-                                            cx.notify();
-                                        },
+                                        |this, w, cx| this.step_active_font_size(10, w, cx),
                                         cx,
                                     ))
                                     .child(Self::ribbon_small_btn(
@@ -1961,12 +1909,7 @@ impl PlumeWorkspace {
                                         "A-",
                                         false,
                                         theme,
-                                        |this, _, cx| {
-                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                                let _ = s.step_font_size(-10);
-                                            }
-                                            cx.notify();
-                                        },
+                                        |this, w, cx| this.step_active_font_size(-10, w, cx),
                                         cx,
                                     )),
                             )
@@ -2018,64 +1961,27 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
-                                    .child(Self::ribbon_icon_btn(
-                                        "rb-fill-yellow",
-                                        LucideIcon::PaintBucket,
-                                        "",
-                                        style.fill_color.is_some(),
-                                        theme,
-                                        |this, _, cx| {
-                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                                let cur = s.active_cell_style().fill_color;
-                                                let next = match cur {
-                                                    None => Some(ColorRgb::from_u32_rgb(0xFFF7D6)),
-                                                    Some(c) if c == ColorRgb::from_u32_rgb(0xFFF7D6) => {
-                                                        Some(ColorRgb::from_u32_rgb(0xE8F3EC))
-                                                    }
-                                                    _ => None,
-                                                };
-                                                let _ = s.set_fill_color(next);
-                                            }
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
                                     .child(
                                         div()
-                                            .id("rb-text-color")
-                                            .h(px(23.0))
-                                            .px(px(6.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xC62828))
-                                            .hover(move |s| s.bg(theme.hover_bg))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                                        let cur = s.active_cell_style().text_color;
-                                                        let next = match cur {
-                                                            None => Some(ColorRgb::from_u32_rgb(0xC62828)),
-                                                            Some(c) if c == ColorRgb::from_u32_rgb(0xC62828) => {
-                                                                Some(ColorRgb::from_u32_rgb(0x1D6F42))
-                                                            }
-                                                            Some(c) if c == ColorRgb::from_u32_rgb(0x1D6F42) => {
-                                                                Some(ColorRgb::from_u32_rgb(0x2B579A))
-                                                            }
-                                                            _ => None,
-                                                        };
-                                                        let _ = s.set_text_color(next);
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("A"),
-                                    ),
+                                            .w(px(1.0))
+                                            .h(px(15.0))
+                                            .mx(px(3.0))
+                                            .bg(theme.border_subtle),
+                                    )
+                                    .child(self.wps_color_split_btn(
+                                        "rb-fill-apply",
+                                        "rb-fill-drop",
+                                        true,
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(self.wps_color_split_btn(
+                                        "rb-tc-apply",
+                                        "rb-tc-drop",
+                                        false,
+                                        theme,
+                                        cx,
+                                    )),
                             )
                             .into_any_element(),
                     ))

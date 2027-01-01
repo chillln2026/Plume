@@ -367,6 +367,7 @@ impl PlumeWorkspace {
             DocEditorEvent::Escape => {
                 self.context_menu = None;
                 self.file_menu_open = false;
+                self.ribbon_popup = None;
                 self.doc_find_open = false;
                 self.close_prompt = None;
                 cx.notify();
@@ -513,6 +514,7 @@ impl PlumeWorkspace {
             } => {
                 self.context_menu = None;
                 self.file_menu_open = false;
+                self.ribbon_popup = None;
                 if self.doc_editing_table_cell.is_some() {
                     let cur_val = self.doc_input.read(cx).text().to_string();
                     self.commit_active_doc_editor(cur_val, window, cx);
@@ -530,6 +532,7 @@ impl PlumeWorkspace {
                 self.doc_editor.update(cx, |ed, _| ed.handle_mouse_up());
             }
             DocCanvasAction::BodyContextMenu(position) => {
+                self.ribbon_popup = None;
                 if self.doc_editing_table_cell.is_some() {
                     let cur_val = self.doc_input.read(cx).text().to_string();
                     self.commit_active_doc_editor(cur_val, window, cx);
@@ -626,6 +629,7 @@ impl PlumeWorkspace {
         self.sheet_comment_open = false;
         self.context_menu = None;
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         self.filter_popup_col = None;
         self.format_painter = None;
         self.format_painter_locked = false;
@@ -653,6 +657,7 @@ impl PlumeWorkspace {
         self.sheet_comment_open = false;
         self.context_menu = None;
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         self.filter_popup_col = None;
         self.format_painter = None;
         self.format_painter_locked = false;
@@ -728,6 +733,7 @@ impl PlumeWorkspace {
         if self.tabs[idx].is_dirty() {
             self.context_menu = None;
             self.file_menu_open = false;
+            self.ribbon_popup = None;
             self.close_prompt = Some(ClosePrompt::CloseTab(idx));
             cx.notify();
         } else {
@@ -738,6 +744,7 @@ impl PlumeWorkspace {
     /// 请求退出整个应用（由标题栏关闭按钮 / 文件菜单退出触发）。
     pub(super) fn request_app_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         self.context_menu = None;
         if self.handle_window_should_close(window, cx) {
             self.force_close_confirmed = true;
@@ -900,6 +907,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.file_menu_open = false;
+        self.ribbon_popup = None;
         let norm = path.display().to_string();
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
             t.file_path()

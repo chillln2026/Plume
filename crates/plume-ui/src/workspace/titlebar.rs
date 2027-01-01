@@ -59,6 +59,7 @@ impl PlumeWorkspace {
                             this.ribbon_collapsed = false;
                         }
                         this.file_menu_open = false;
+                        this.ribbon_popup = None;
                         this.restore_primary_focus(w, cx);
                         cx.notify();
                     }),
@@ -100,6 +101,7 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.ribbon_popup = None;
                                     this.file_menu_open = !this.file_menu_open;
                                     cx.notify();
                                 }),
@@ -182,6 +184,7 @@ impl PlumeWorkspace {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        this.ribbon_popup = None;
                                         this.ribbon_collapsed = !this.ribbon_collapsed;
                                         cx.notify();
                                     }),

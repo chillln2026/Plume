@@ -17,6 +17,7 @@ mod events;
 mod home_page;
 mod overlays;
 mod ribbon_doc;
+mod ribbon_popups;
 mod ribbon_sheet;
 mod task_pane;
 mod titlebar;
@@ -29,7 +30,7 @@ use gpui::{
     App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
     Subscription, Window, actions, div, prelude::*, px, rgb,
 };
-use plume_core::{CellStyle, WalJournal, WalRecord};
+use plume_core::{CellStyle, ColorRgb, WalJournal, WalRecord};
 use plume_doc::WordDocument;
 use plume_io::{DocumentFormat, parse_cell_ref};
 use plume_sheet::{CellCoord, CellRange, SheetDocument};
@@ -45,6 +46,7 @@ use crate::theme::{OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
 use self::home_page::RecentFilter;
+use self::ribbon_popups::{RibbonPopupState, display_font_name_cn};
 
 actions!(
     plume_workspace,
@@ -250,6 +252,18 @@ pub struct PlumeWorkspace {
     ribbon_collapsed: bool,
     /// 左上角品牌下拉菜单是否展开。
     file_menu_open: bool,
+    /// 当前展开的功能区下拉弹窗（字体 / 字号 / 填充色 / 字体色）。
+    ribbon_popup: Option<RibbonPopupState>,
+    /// 最近使用字体列表（置顶于 WPS 字体下拉面板）。
+    recent_fonts: Vec<String>,
+    /// 本机 Windows DirectWrite 已安装系统字体缓存（首次展开字体下拉时惰性加载）。
+    system_fonts: Vec<String>,
+    /// 填充颜色分体按钮的最近一次实色（显示在桶图标下方色条中，单击直接套用）。
+    last_fill_color: ColorRgb,
+    /// 字体颜色分体按钮的最近一次实色（显示在 `A` 图标下方色条中，单击直接套用）。
+    last_text_color: ColorRgb,
+    /// 调色板「其他颜色(M)...」内的自定义 HEX 输入框实体。
+    custom_color_input: Entity<PlumeTextInput>,
     /// 右侧任务窗格当前展开的面板（默认 `None` 收起，仅露 32px 垂直图标轨）。
     task_pane: Option<TaskPaneKind>,
     /// 表格公式栏与单元格原位编辑共用的单行输入框实体。
@@ -377,6 +391,11 @@ impl PlumeWorkspace {
             input.font_size_px = 12.0;
             input.multiline = true;
             input.accent_color = rgb(0x1D6F42);
+            input
+        });
+        let custom_color_input = cx.new(|cx| {
+            let mut input = PlumeTextInput::new("#1D6F42", cx);
+            input.font_size_px = 11.5;
             input
         });
 
@@ -635,6 +654,30 @@ impl PlumeWorkspace {
                 | TextInputEvent::Redo => {}
             },
         );
+        // 订阅调色板自定义 HEX 色值输入框事件
+        let sub_custom_color = cx.subscribe_in(
+            &custom_color_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.apply_custom_hex_color(val, window, cx);
+                }
+                TextInputEvent::Cancelled => {
+                    this.ribbon_popup = None;
+                    this.restore_primary_focus(window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::TabSubmitted { .. }
+                | TextInputEvent::BackspaceAtStart
+                | TextInputEvent::MoveOutUp
+                | TextInputEvent::MoveOutDown
+                | TextInputEvent::Undo
+                | TextInputEvent::Redo => {}
+            },
+        );
 
         let wal_path = default_wal_journal_path();
         let wal = WalJournal::open(&wal_path).ok();
@@ -681,6 +724,12 @@ impl PlumeWorkspace {
             ribbon_tab: RibbonTab::Home,
             ribbon_collapsed: false,
             file_menu_open: false,
+            ribbon_popup: None,
+            recent_fonts: vec!["SimSun".to_string(), "Microsoft YaHei".to_string()],
+            system_fonts: Vec::new(),
+            last_fill_color: ColorRgb::from_u32_rgb(0xFFFF00),
+            last_text_color: ColorRgb::from_u32_rgb(0xC00000),
+            custom_color_input,
             task_pane: None,
             formula_input,
             doc_editor,
@@ -726,6 +775,7 @@ impl PlumeWorkspace {
                 sub_doc_find,
                 sub_doc_replace,
                 sub_sheet_comment,
+                sub_custom_color,
             ],
         }
     }
@@ -1021,6 +1071,10 @@ impl Render for PlumeWorkspace {
 
         if let Some(ac_popup) = self.render_formula_autocomplete_overlay(theme, window, cx) {
             root = root.child(ac_popup);
+        }
+
+        if let Some(popup) = self.ribbon_popup {
+            root = root.child(self.render_ribbon_popup_overlay(popup, theme, window, cx));
         }
 
         if let Some(menu) = self.context_menu {

@@ -614,6 +614,50 @@ impl WordDocument {
         });
     }
 
+    /// 切换指定段落区间的项目符号（`• `）或编号（`1. `）列表前缀（支持原子 Ctrl+Z 撤销）。
+    pub fn toggle_list_prefix_for_span(&mut self, span: (usize, usize), numbered: bool) -> Result<bool> {
+        let count = self.state.paragraph_count();
+        if count == 0 {
+            return Ok(false);
+        }
+        let lo = span.0.min(span.1).min(count - 1);
+        let hi = span.0.max(span.1).min(count - 1);
+
+        let all_already = (lo..=hi).all(|p| {
+            let t = self.state.paragraph_text(p);
+            if numbered {
+                strip_numbered_prefix(&t).is_some()
+            } else {
+                t.starts_with("• ")
+            }
+        });
+
+        let mut changes = Vec::new();
+        for (offset, p) in (lo..=hi).enumerate() {
+            let old = self.state.paragraph_text(p);
+            let stripped = old
+                .strip_prefix("• ")
+                .or_else(|| strip_numbered_prefix(&old))
+                .unwrap_or(&old);
+            let next = if all_already {
+                stripped.to_string()
+            } else if numbered {
+                format!("{}. {}", offset + 1, stripped)
+            } else {
+                format!("• {stripped}")
+            };
+            if next != old {
+                changes.push((p, old, next));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let cmd = BatchReplaceTextCmd { changes };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        Ok(!all_already)
+    }
+
     // ==================== 嵌入式表格控制 ====================
 
     /// 在当前段落后插入新表格，并设为激活表格。
@@ -803,6 +847,20 @@ impl WordDocument {
     /// 获取实时文档统计。
     pub fn stats(&self) -> DocStats {
         self.state.stats()
+    }
+}
+
+/// 剥离行首有序编号前缀（如 `"1. "`、`"12. "`），返回正文切片。
+fn strip_numbered_prefix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        Some(&s[i + 2..])
+    } else {
+        None
     }
 }
 

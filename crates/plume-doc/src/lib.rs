@@ -11,8 +11,10 @@ pub use layout::{
     paragraph_metrics_px, wrap_cjk_mixed_lines,
 };
 pub use model::{
-    BodyBlockView, DocCursor, DocRange, DocStats, FindMatch, PageMargins, ParagraphStyleKind,
-    ParagraphView, TableView, TextAlignKind, WordState,
+    BodyBlockView, DocCursor, DocFontSettings, DocHighlightColor, DocLineSpacingKind,
+    DocParagraphSettings, DocRange, DocSpecialIndent, DocStats, DocUnderlineKind, FindMatch,
+    PageMargins, ParagraphFormatSnapshot, ParagraphStyleKind, ParagraphView, TableView,
+    TextAlignKind, WordState,
 };
 
 #[cfg(test)]
@@ -225,5 +227,80 @@ mod tests {
         doc.undo().unwrap();
         assert_eq!(doc.state.paragraph_count(), 3);
         assert_eq!(doc.state.paragraph_text(1), "第二段内容");
+    }
+
+    #[test]
+    fn wps_font_and_paragraph_dialog_settings_roundtrip_and_undo() {
+        let mut doc = WordDocument::new_blank("字体段落对话框.docx");
+        doc.commit_paragraph_text(0, "测试字体与段落设置 Hello 123").unwrap();
+
+        let mut font = doc.paragraphs_view()[0].to_font_settings();
+        font.east_asia_font = "KaiTi".to_string();
+        font.ascii_font = "Times New Roman".to_string();
+        font.bold = true;
+        font.italic = true;
+        font.font_size_tenth_pt = 135; // 13.5pt
+        font.text_color = Some(ColorRgb::from_u32_rgb(0x1D4ED8));
+        font.underline_kind = DocUnderlineKind::Wave;
+        font.highlight_color = DocHighlightColor::Yellow;
+        font.strikethrough = true;
+        font.char_spacing_pt = 1.5;
+
+        let mut para = doc.paragraphs_view()[0].to_paragraph_settings();
+        para.alignment = TextAlignKind::Justify;
+        para.indent_left_pt = 21.0;
+        para.indent_right_pt = 10.5;
+        para.special_indent = DocSpecialIndent::Hanging;
+        para.special_indent_pt = 21.0;
+        para.space_before_pt = 12.0;
+        para.space_after_pt = 6.0;
+        para.line_spacing_kind = DocLineSpacingKind::ExactPt;
+        para.line_spacing_value = 24.0;
+        para.widow_control = true;
+        para.keep_with_next = true;
+        para.keep_together = true;
+        para.page_break_before = true;
+
+        doc.apply_to_para_span_labeled("字体设置", (0, 0), |st, p| st.apply_font_settings(p, &font));
+        doc.apply_to_para_span_labeled("段落设置", (0, 0), |st, p| {
+            st.apply_paragraph_settings(p, &para)
+        });
+
+        let v = &doc.paragraphs_view()[0];
+        assert_eq!(v.font_family, "KaiTi");
+        assert_eq!(v.ascii_font_family, "Times New Roman");
+        assert_eq!(v.font_size_tenth_pt, 135);
+        assert_eq!(v.underline_kind, DocUnderlineKind::Wave);
+        assert_eq!(v.highlight_color, DocHighlightColor::Yellow);
+        assert!(v.strikethrough);
+        assert!((v.char_spacing_pt - 1.5).abs() < 0.2);
+        assert_eq!(v.alignment, TextAlignKind::Justify);
+        assert!((v.indent_right_pt - 10.5).abs() < 0.5);
+        assert!((v.hanging_indent_pt - 21.0).abs() < 0.5);
+        assert!((v.space_before_pt - 12.0).abs() < 0.5);
+        assert_eq!(v.line_spacing_exact_pt.map(|x| x.round() as i32), Some(24));
+        assert!(v.widow_control && v.keep_with_next && v.keep_together && v.page_break_before);
+
+        // 项目符号与编号切换 + 撤销
+        assert!(doc.toggle_list_prefix_for_span((0, 0), false).unwrap());
+        assert!(doc.state.paragraph_text(0).starts_with("• "));
+        assert!(doc.toggle_list_prefix_for_span((0, 0), true).unwrap());
+        assert!(doc.state.paragraph_text(0).starts_with("1. "));
+        doc.undo().unwrap();
+        assert!(doc.state.paragraph_text(0).starts_with("• "));
+        doc.undo().unwrap();
+        assert!(!doc.state.paragraph_text(0).starts_with("• "));
+
+        // 保存并重新读取验证 OOXML 完整无损往返
+        let tmp = std::env::temp_dir().join(format!("plume_wps_dlg_{}.docx", std::process::id()));
+        doc.save_as(&tmp).unwrap();
+        let loaded = WordDocument::open(&tmp).unwrap();
+        let lv = &loaded.paragraphs_view()[0];
+        assert_eq!(lv.font_size_tenth_pt, 135);
+        assert_eq!(lv.highlight_color, DocHighlightColor::Yellow);
+        assert!(lv.strikethrough);
+        assert_eq!(lv.alignment, TextAlignKind::Justify);
+        assert!(lv.keep_with_next && lv.keep_together && lv.page_break_before);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

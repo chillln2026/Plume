@@ -7,7 +7,8 @@ use plume_core::{ColorRgb, PlumeError, PlumeResult};
 use plume_io::{RdocxCodec, WordCodec};
 use rdocx::{
     Alignment as RdocxAlign, BodyItemRef, BorderStyle as RdocxBorderStyle, Document as RdocxDoc,
-    Length as RdocxLength, ParagraphRef, TableRef,
+    Length as RdocxLength, ParagraphRef, RunFontSlot as RdocxFontSlot, TableRef,
+    UnderlineStyle as RdocxUnderlineStyle,
 };
 
 /// Word 段落内置样式类型。
@@ -68,6 +69,371 @@ pub enum TextAlignKind {
     Right,
     /// 两端对齐。
     Justify,
+}
+
+impl TextAlignKind {
+    /// 返回对齐方式中文名称。
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Left => "左对齐",
+            Self::Center => "居中",
+            Self::Right => "右对齐",
+            Self::Justify => "两端对齐",
+        }
+    }
+}
+
+/// 文字下划线线型（对应 WPS「字体」对话框「下划线线型」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocUnderlineKind {
+    #[default]
+    None,
+    Single,
+    Double,
+    Thick,
+    Dotted,
+    Dash,
+    Wave,
+}
+
+impl DocUnderlineKind {
+    /// 全部可选线型（用于 WPS 字体对话框下拉）。
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Single,
+        Self::Double,
+        Self::Thick,
+        Self::Dotted,
+        Self::Dash,
+        Self::Wave,
+    ];
+
+    /// 中文显示名称。
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "(无)",
+            Self::Single => "单下划线",
+            Self::Double => "双下划线",
+            Self::Thick => "粗下划线",
+            Self::Dotted => "点式下划线",
+            Self::Dash => "虚下划线",
+            Self::Wave => "波浪线",
+        }
+    }
+
+    fn to_rdocx(self) -> RdocxUnderlineStyle {
+        match self {
+            Self::None => RdocxUnderlineStyle::None,
+            Self::Single => RdocxUnderlineStyle::Single,
+            Self::Double => RdocxUnderlineStyle::Double,
+            Self::Thick => RdocxUnderlineStyle::Thick,
+            Self::Dotted => RdocxUnderlineStyle::Dotted,
+            Self::Dash => RdocxUnderlineStyle::Dash,
+            Self::Wave => RdocxUnderlineStyle::Wave,
+        }
+    }
+
+    fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::None,
+            3 => Self::Double,
+            4 | 20 => Self::Dotted,
+            6 => Self::Thick,
+            7 | 9 | 10 | 23 | 25 | 26 | 39 | 55 => Self::Dash,
+            11 | 27 | 43 => Self::Wave,
+            _ => Self::Single,
+        }
+    }
+}
+
+/// 文字荧光笔突出显示颜色（对应 OOXML `w:highlight` 与 WPS 浮动工具栏 `ab ▾`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocHighlightColor {
+    #[default]
+    None,
+    Yellow,
+    Green,
+    Cyan,
+    Magenta,
+    Red,
+    Blue,
+    LightGray,
+}
+
+impl DocHighlightColor {
+    /// 全部常用突出显示色（用于浮动工具栏与字体对话框）。
+    pub const ALL: &'static [Self] = &[
+        Self::Yellow,
+        Self::Green,
+        Self::Cyan,
+        Self::Magenta,
+        Self::Red,
+        Self::Blue,
+        Self::LightGray,
+        Self::None,
+    ];
+
+    /// 中文显示名称。
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "无颜色",
+            Self::Yellow => "黄色",
+            Self::Green => "鲜绿",
+            Self::Cyan => "青色",
+            Self::Magenta => "粉红",
+            Self::Red => "红色",
+            Self::Blue => "蓝色",
+            Self::LightGray => "浅灰",
+        }
+    }
+
+    /// 转换为 OOXML `w:highlight` 关键字。
+    pub const fn oxml_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Yellow => Some("yellow"),
+            Self::Green => Some("green"),
+            Self::Cyan => Some("cyan"),
+            Self::Magenta => Some("magenta"),
+            Self::Red => Some("red"),
+            Self::Blue => Some("blue"),
+            Self::LightGray => Some("lightGray"),
+        }
+    }
+
+    /// 从 OOXML `w:highlight` 名称解析。
+    pub fn from_oxml(name: Option<&str>) -> Self {
+        match name.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("yellow") => Self::Yellow,
+            Some("green" | "darkgreen") => Self::Green,
+            Some("cyan" | "darkcyan") => Self::Cyan,
+            Some("magenta" | "darkmagenta") => Self::Magenta,
+            Some("red" | "darkred") => Self::Red,
+            Some("blue" | "darkblue") => Self::Blue,
+            Some("lightgray" | "darkgray") => Self::LightGray,
+            _ => Self::None,
+        }
+    }
+
+    /// 返回适合纸面渲染的荧光笔 RGB 色值。
+    pub const fn to_rgb(self) -> Option<ColorRgb> {
+        match self {
+            Self::None => None,
+            Self::Yellow => Some(ColorRgb::from_u32_rgb(0xFEF08A)),
+            Self::Green => Some(ColorRgb::from_u32_rgb(0xBBF7D0)),
+            Self::Cyan => Some(ColorRgb::from_u32_rgb(0xA5F3FC)),
+            Self::Magenta => Some(ColorRgb::from_u32_rgb(0xFBCFE8)),
+            Self::Red => Some(ColorRgb::from_u32_rgb(0xFECACA)),
+            Self::Blue => Some(ColorRgb::from_u32_rgb(0xBFDBFE)),
+            Self::LightGray => Some(ColorRgb::from_u32_rgb(0xE2E8F0)),
+        }
+    }
+}
+
+/// 段落特殊缩进格式（对应 WPS「段落」对话框「特殊格式(S)」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocSpecialIndent {
+    #[default]
+    None,
+    FirstLine,
+    Hanging,
+}
+
+impl DocSpecialIndent {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "(无)",
+            Self::FirstLine => "首行缩进",
+            Self::Hanging => "悬挂缩进",
+        }
+    }
+}
+
+/// 段落行距类型（对应 WPS「段落」对话框「行距(N)」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocLineSpacingKind {
+    Single,
+    #[default]
+    OneAndHalf,
+    Double,
+    Multiple,
+    ExactPt,
+}
+
+impl DocLineSpacingKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Single,
+        Self::OneAndHalf,
+        Self::Double,
+        Self::Multiple,
+        Self::ExactPt,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Single => "单倍行距",
+            Self::OneAndHalf => "1.5 倍行距",
+            Self::Double => "2 倍行距",
+            Self::Multiple => "多倍行距",
+            Self::ExactPt => "固定值",
+        }
+    }
+}
+
+/// WPS「字体」设置对话框完整数据载荷（覆盖「字体」与「字符间距」双页签，全部写入 OOXML）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocFontSettings {
+    /// 中文字体（`w:eastAsia`）。
+    pub east_asia_font: String,
+    /// 西文字体（`w:ascii` / `w:hAnsi`）。
+    pub ascii_font: String,
+    /// 加粗。
+    pub bold: bool,
+    /// 倾斜。
+    pub italic: bool,
+    /// 字号（0.1 磅为单位，如 `105` = 五号、`135` = 13.5 磅）。
+    pub font_size_tenth_pt: u16,
+    /// 字体颜色（`None` 为自动颜色）。
+    pub text_color: Option<ColorRgb>,
+    /// 下划线线型。
+    pub underline_kind: DocUnderlineKind,
+    /// 荧光笔突出显示颜色。
+    pub highlight_color: DocHighlightColor,
+    /// 删除线。
+    pub strikethrough: bool,
+    /// 双删除线。
+    pub double_strikethrough: bool,
+    /// 上标。
+    pub superscript: bool,
+    /// 下标。
+    pub subscript: bool,
+    /// 小型大写字母。
+    pub small_caps: bool,
+    /// 全部大写字母。
+    pub all_caps: bool,
+    /// 隐藏文字。
+    pub hidden: bool,
+    /// 字符水平缩放百分比（默认 `100`）。
+    pub width_scale_pct: u16,
+    /// 字符间距（磅，正值加宽、负值紧缩，默认 `0.0`）。
+    pub char_spacing_pt: f32,
+    /// 字符垂直位置偏移（磅，正值提升、负值降低，默认 `0.0`）。
+    pub char_position_pt: f32,
+    /// 是否启用字间距自动调整（`w:kern`）。
+    pub kerning_enabled: bool,
+    /// 启用字间距调整的最小字号（磅，默认 `1.0`）。
+    pub kerning_min_pt: f32,
+    /// 如果定义了文档网格则对齐网格。
+    pub snap_to_grid: bool,
+}
+
+impl Default for DocFontSettings {
+    fn default() -> Self {
+        Self {
+            east_asia_font: "SimSun".to_string(),
+            ascii_font: "Calibri".to_string(),
+            bold: false,
+            italic: false,
+            font_size_tenth_pt: 105,
+            text_color: None,
+            underline_kind: DocUnderlineKind::None,
+            highlight_color: DocHighlightColor::None,
+            strikethrough: false,
+            double_strikethrough: false,
+            superscript: false,
+            subscript: false,
+            small_caps: false,
+            all_caps: false,
+            hidden: false,
+            width_scale_pct: 100,
+            char_spacing_pt: 0.0,
+            char_position_pt: 0.0,
+            kerning_enabled: true,
+            kerning_min_pt: 1.0,
+            snap_to_grid: true,
+        }
+    }
+}
+
+/// WPS「段落」设置对话框完整数据载荷（覆盖「缩进和间距」与「换行和分页」双页签，全部写入 OOXML）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocParagraphSettings {
+    /// 对齐方式。
+    pub alignment: TextAlignKind,
+    /// 大纲级别（`None` = 正文文本，`Some(0)` = 1 级，`Some(1)` = 2 级，`Some(2)` = 3 级）。
+    pub outline_level: Option<u8>,
+    /// 文本方向是否为从右向左（默认 `false` 即从左向右）。
+    pub right_to_left: bool,
+    /// 文本之前缩进（磅，1 中文字符按 `10.5pt` 换算显示）。
+    pub indent_left_pt: f32,
+    /// 文本之后缩进（磅）。
+    pub indent_right_pt: f32,
+    /// 特殊缩进格式（无 / 首行缩进 / 悬挂缩进）。
+    pub special_indent: DocSpecialIndent,
+    /// 特殊缩进度量值（磅，默认两字符 `21.0pt`）。
+    pub special_indent_pt: f32,
+    /// 如果定义了文档网格则自动调整右缩进。
+    pub adjust_right_indent: bool,
+    /// 段前间距（磅）。
+    pub space_before_pt: f32,
+    /// 段后间距（磅）。
+    pub space_after_pt: f32,
+    /// 行距模式。
+    pub line_spacing_kind: DocLineSpacingKind,
+    /// 行距设置值（倍距模式为倍数如 `1.5`，固定值模式为磅数如 `20.0`）。
+    pub line_spacing_value: f32,
+    /// 如果定义了文档网格则与网格对齐。
+    pub snap_to_grid: bool,
+    /// 孤行控制。
+    pub widow_control: bool,
+    /// 与下段同页。
+    pub keep_with_next: bool,
+    /// 段中不分页。
+    pub keep_together: bool,
+    /// 段前分页。
+    pub page_break_before: bool,
+    /// 按中文习惯控制首尾字符（避头尾禁则）。
+    pub kinsoku: bool,
+    /// 允许西文在单词中间换行。
+    pub allow_latin_mid_word_wrap: bool,
+    /// 允许标点溢出边界。
+    pub overflow_punct: bool,
+    /// 允许行首标点压缩。
+    pub top_line_punct: bool,
+    /// 自动调整中文与西文的间距。
+    pub auto_space_de: bool,
+    /// 自动调整中文与数字的间距。
+    pub auto_space_dn: bool,
+}
+
+impl Default for DocParagraphSettings {
+    fn default() -> Self {
+        Self {
+            alignment: TextAlignKind::Left,
+            outline_level: None,
+            right_to_left: false,
+            indent_left_pt: 0.0,
+            indent_right_pt: 0.0,
+            special_indent: DocSpecialIndent::None,
+            special_indent_pt: 0.0,
+            adjust_right_indent: true,
+            space_before_pt: 0.0,
+            space_after_pt: 4.0,
+            line_spacing_kind: DocLineSpacingKind::OneAndHalf,
+            line_spacing_value: 1.5,
+            snap_to_grid: true,
+            widow_control: false,
+            keep_with_next: false,
+            keep_together: false,
+            page_break_before: false,
+            kinsoku: true,
+            allow_latin_mid_word_wrap: false,
+            overflow_punct: true,
+            top_line_punct: false,
+            auto_space_de: true,
+            auto_space_dn: true,
+        }
+    }
 }
 
 /// 页面页边距预设配置（96 DPI 逻辑像素）。
@@ -131,11 +497,17 @@ pub struct ParagraphView {
     pub text: String,
     /// 段落样式级别。
     pub style: ParagraphStyleKind,
+    /// 大纲级别（`None` 表示正文文本，`Some(0/1/2)` 对应 1~3 级标题）。
+    pub outline_level: Option<u8>,
     /// 水平对齐方式。
     pub alignment: TextAlignKind,
-    /// 字体族名称。
+    /// 是否从右向左书写方向。
+    pub right_to_left: bool,
+    /// 中文字体 / 主字体族名称。
     pub font_family: String,
-    /// 字号（以 0.1 磅为单位，如 `105` = 五号，`120` = 小四）。
+    /// 西文字体族名称。
+    pub ascii_font_family: String,
+    /// 字号（以 0.1 磅为单位，如 `105` = 五号，`120` = 小四，`135` = 13.5pt）。
     pub font_size_tenth_pt: u16,
     /// 是否加粗。
     pub bold: bool,
@@ -143,20 +515,160 @@ pub struct ParagraphView {
     pub italic: bool,
     /// 是否下划线。
     pub underline: bool,
+    /// 下划线具体线型。
+    pub underline_kind: DocUnderlineKind,
     /// 文本颜色。
     pub text_color: Option<ColorRgb>,
+    /// 荧光笔突出显示颜色。
+    pub highlight_color: DocHighlightColor,
+    /// 是否删除线。
+    pub strikethrough: bool,
+    /// 是否双删除线。
+    pub double_strikethrough: bool,
+    /// 是否上标。
+    pub superscript: bool,
+    /// 是否下标。
+    pub subscript: bool,
+    /// 是否小型大写字母。
+    pub small_caps: bool,
+    /// 是否全部大写字母。
+    pub all_caps: bool,
+    /// 是否隐藏文字。
+    pub hidden: bool,
+    /// 字符缩放百分比（默认 100）。
+    pub char_scale_pct: u16,
+    /// 字符间距（磅）。
+    pub char_spacing_pt: f32,
+    /// 字符位置偏移（磅）。
+    pub char_position_pt: f32,
+    /// 字间距调整最小磅值（`None` 表示关闭）。
+    pub char_kerning_pt: Option<f32>,
     /// 行距倍数（如 `1.0` / `1.5` / `2.0`）。
     pub line_spacing_multiple: f32,
+    /// 固定行距（磅，`Some` 时优先于倍距）。
+    pub line_spacing_exact_pt: Option<f32>,
     /// 左缩进（磅）。
     pub indent_left_pt: f32,
+    /// 右缩进（磅）。
+    pub indent_right_pt: f32,
     /// 首行缩进（磅，中文两字符约 `21.0pt`）。
     pub first_line_indent_pt: f32,
+    /// 悬挂缩进（磅）。
+    pub hanging_indent_pt: f32,
+    /// 如果定义了文档网格则自动调整右缩进。
+    pub adjust_right_indent: bool,
     /// 段前间距（磅）。
     pub space_before_pt: f32,
     /// 段后间距（磅）。
     pub space_after_pt: f32,
+    /// 与网格对齐。
+    pub snap_to_grid: bool,
+    /// 孤行控制。
+    pub widow_control: bool,
+    /// 与下段同页。
+    pub keep_with_next: bool,
+    /// 段中不分页。
+    pub keep_together: bool,
     /// 是否段前强制分页。
     pub page_break_before: bool,
+    /// 中文避头尾控制。
+    pub kinsoku: bool,
+    /// 允许西文在单词中间换行。
+    pub allow_latin_mid_word_wrap: bool,
+    /// 允许标点溢出边界。
+    pub overflow_punct: bool,
+    /// 允许行首标点压缩。
+    pub top_line_punct: bool,
+    /// 自动调整中文与西文间距。
+    pub auto_space_de: bool,
+    /// 自动调整中文与数字间距。
+    pub auto_space_dn: bool,
+}
+
+impl ParagraphView {
+    /// 导出为 WPS「字体」对话框初始编辑配置。
+    pub fn to_font_settings(&self) -> DocFontSettings {
+        DocFontSettings {
+            east_asia_font: self.font_family.clone(),
+            ascii_font: self.ascii_font_family.clone(),
+            bold: self.bold,
+            italic: self.italic,
+            font_size_tenth_pt: self.font_size_tenth_pt,
+            text_color: self.text_color,
+            underline_kind: if self.underline && self.underline_kind == DocUnderlineKind::None {
+                DocUnderlineKind::Single
+            } else {
+                self.underline_kind
+            },
+            highlight_color: self.highlight_color,
+            strikethrough: self.strikethrough,
+            double_strikethrough: self.double_strikethrough,
+            superscript: self.superscript,
+            subscript: self.subscript,
+            small_caps: self.small_caps,
+            all_caps: self.all_caps,
+            hidden: self.hidden,
+            width_scale_pct: self.char_scale_pct,
+            char_spacing_pt: self.char_spacing_pt,
+            char_position_pt: self.char_position_pt,
+            kerning_enabled: self.char_kerning_pt.is_some(),
+            kerning_min_pt: self.char_kerning_pt.unwrap_or(1.0),
+            snap_to_grid: self.snap_to_grid,
+        }
+    }
+
+    /// 导出为 WPS「段落」对话框初始编辑配置。
+    pub fn to_paragraph_settings(&self) -> DocParagraphSettings {
+        let (special_indent, special_indent_pt) = if self.hanging_indent_pt > 0.1 {
+            (DocSpecialIndent::Hanging, self.hanging_indent_pt)
+        } else if self.first_line_indent_pt > 0.1 {
+            (DocSpecialIndent::FirstLine, self.first_line_indent_pt)
+        } else {
+            (DocSpecialIndent::None, 0.0)
+        };
+        let (line_spacing_kind, line_spacing_value) = if let Some(exact) = self.line_spacing_exact_pt
+        {
+            (DocLineSpacingKind::ExactPt, exact)
+        } else if (self.line_spacing_multiple - 1.0).abs() < 0.05 {
+            (DocLineSpacingKind::Single, 1.0)
+        } else if (self.line_spacing_multiple - 1.5).abs() < 0.05 {
+            (DocLineSpacingKind::OneAndHalf, 1.5)
+        } else if (self.line_spacing_multiple - 2.0).abs() < 0.05 {
+            (DocLineSpacingKind::Double, 2.0)
+        } else {
+            (DocLineSpacingKind::Multiple, self.line_spacing_multiple)
+        };
+        DocParagraphSettings {
+            alignment: self.alignment,
+            outline_level: self.outline_level.or(match self.style {
+                ParagraphStyleKind::Heading1 => Some(0),
+                ParagraphStyleKind::Heading2 => Some(1),
+                ParagraphStyleKind::Heading3 => Some(2),
+                ParagraphStyleKind::Normal => None,
+            }),
+            right_to_left: self.right_to_left,
+            indent_left_pt: self.indent_left_pt,
+            indent_right_pt: self.indent_right_pt,
+            special_indent,
+            special_indent_pt,
+            adjust_right_indent: self.adjust_right_indent,
+            space_before_pt: self.space_before_pt,
+            space_after_pt: self.space_after_pt,
+            line_spacing_kind,
+            line_spacing_value,
+            snap_to_grid: self.snap_to_grid,
+            widow_control: self.widow_control,
+            keep_with_next: self.keep_with_next,
+            keep_together: self.keep_together,
+            page_break_before: self.page_break_before,
+            kinsoku: self.kinsoku,
+            allow_latin_mid_word_wrap: self.allow_latin_mid_word_wrap,
+            overflow_punct: self.overflow_punct,
+            top_line_punct: self.top_line_punct,
+            auto_space_de: self.auto_space_de,
+            auto_space_dn: self.auto_space_dn,
+        }
+    }
 }
 
 /// 面向 GPU 纸张画布的嵌入式 Word 表格只读渲染快照。
@@ -284,21 +796,12 @@ impl DocRange {
     }
 }
 
-/// 段落格式快照（用于将加粗、字体、字号、颜色、对齐、缩进、行距与样式切换纳入原子撤销栈）。
+/// 段落完整格式快照（覆盖全部字体与段落对话框属性，用于原子撤销栈与 Word 格式刷）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParagraphFormatSnapshot {
     pub style: ParagraphStyleKind,
-    pub alignment: TextAlignKind,
-    pub font_family: String,
-    pub font_size_tenth_pt: u16,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub text_color: Option<ColorRgb>,
-    pub line_spacing_multiple: f32,
-    pub indent_left_pt: f32,
-    pub first_line_indent_pt: f32,
-    pub page_break_before: bool,
+    pub font: DocFontSettings,
+    pub paragraph: DocParagraphSettings,
 }
 
 /// 文档实时统计指标（供状态栏显示页码、节、段落、表格与实时中英文字数）。
@@ -518,13 +1021,17 @@ impl WordState {
             .unwrap_or_default()
     }
 
-    /// 更新指定段落文本内容（自动同步沿用段落原有字体/字号/加粗等样式标记）。
+    /// 更新指定段落文本内容（自动保留段落原有完整字体、字号、高亮、删除线、下划线线型与字符间距等全部属性）。
     pub fn set_paragraph_text(&mut self, index: usize, text: &str) -> PlumeResult<()> {
+        let preserved_font = self.paragraph_view(index).map(|v| v.to_font_settings());
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             para.set_text(text)
                 .map_err(|e| PlumeError::Document(format!("更新段落文本失败: {e}")))?;
         } else {
             self.inner.add_paragraph(text);
+        }
+        if let Some(font) = preserved_font {
+            self.apply_font_settings(index, &font);
         }
         Ok(())
     }
@@ -708,22 +1215,203 @@ impl WordState {
         next
     }
 
-    /// 采集指定段落完整排版格式快照（供原子撤销/重做使用）。
+    /// 设置段落荧光笔突出显示颜色（写入 OOXML `w:highlight`）。
+    pub fn set_paragraph_highlight(&mut self, index: usize, color: DocHighlightColor) {
+        let name = color.oxml_name();
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            apply_run_props(&mut para, |r| {
+                r.set_highlight_value(name);
+            });
+        }
+    }
+
+    /// 切换段落删除线属性（写入 OOXML `w:strike`）。
+    pub fn toggle_paragraph_strikethrough(&mut self, index: usize) {
+        let cur = self
+            .paragraph_view(index)
+            .map(|p| p.strikethrough)
+            .unwrap_or(false);
+        let next = !cur;
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            para.mark().set_strike(next);
+            apply_run_props(&mut para, |r| r.set_strike(next));
+        }
+    }
+
+    /// 应用 WPS「字体」对话框完整配置（字体、西文字体、字形、字号、颜色、下划线线型、高亮、删除线、上下标、大小写与字符间距）。
+    pub fn apply_font_settings(&mut self, index: usize, s: &DocFontSettings) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            let pt = (s.font_size_tenth_pt as f64 / 10.0).clamp(5.0, 144.0);
+            let hex = s
+                .text_color
+                .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+            let has_ul = s.underline_kind != DocUnderlineKind::None;
+            let rdocx_ul = s.underline_kind.to_rdocx();
+            let hl_name = s.highlight_color.oxml_name();
+            let spacing_len = if s.char_spacing_pt.abs() > 0.05 {
+                Some(RdocxLength::pt(s.char_spacing_pt as f64))
+            } else {
+                None
+            };
+            let pos_half_pt = if s.char_position_pt.abs() > 0.05 {
+                Some((s.char_position_pt * 2.0).round() as i32)
+            } else {
+                None
+            };
+            let scale_val = if s.width_scale_pct == 100 || s.width_scale_pct == 0 {
+                None
+            } else {
+                Some(s.width_scale_pct as u32)
+            };
+            let kern_val = if s.kerning_enabled {
+                Some(s.kerning_min_pt.max(0.5) as f64)
+            } else {
+                None
+            };
+
+            para.mark().set_font(&s.east_asia_font);
+            para.mark().set_size(pt);
+            para.mark().set_bold(s.bold);
+            para.mark().set_italic(s.italic);
+            para.mark().set_underline(has_ul);
+            para.mark().set_strike(s.strikethrough);
+            para.mark().set_color_value(hex.as_deref());
+
+            apply_run_props(&mut para, |r| {
+                r.set_font(&s.east_asia_font);
+                r.set_slot_font(RdocxFontSlot::EastAsia, Some(&s.east_asia_font));
+                let ascii = if s.ascii_font.trim().is_empty() {
+                    s.east_asia_font.as_str()
+                } else {
+                    s.ascii_font.as_str()
+                };
+                r.set_slot_font(RdocxFontSlot::Ascii, Some(ascii));
+                r.set_slot_font(RdocxFontSlot::HighAnsi, Some(ascii));
+                r.set_size(pt);
+                r.set_bold(s.bold);
+                r.set_italic(s.italic);
+                if has_ul {
+                    r.set_underline_style(rdocx_ul);
+                } else {
+                    r.set_underline_style_value(None);
+                }
+                r.set_color_value(hex.as_deref());
+                r.set_highlight_value(hl_name);
+                r.set_strike(s.strikethrough);
+                r.set_double_strike(s.double_strikethrough);
+                if s.superscript {
+                    r.set_superscript_value(Some(true));
+                } else if s.subscript {
+                    r.set_subscript_value(Some(true));
+                } else {
+                    r.set_superscript_value(None);
+                    r.set_subscript_value(None);
+                }
+                r.set_small_caps(s.small_caps);
+                r.set_all_caps(s.all_caps);
+                r.set_hidden(s.hidden);
+                r.set_width_scale_value(scale_val);
+                let _ = r.try_set_character_spacing_value(spacing_len);
+                r.set_position_value(pos_half_pt);
+                r.set_kern_value(kern_val);
+                r.set_snap_to_grid_value(Some(s.snap_to_grid));
+            });
+        }
+    }
+
+    /// 应用 WPS「段落」对话框完整配置（缩进、段前段后、行距、对齐、大纲级别、分页与中文换行规则）。
+    pub fn apply_paragraph_settings(&mut self, index: usize, s: &DocParagraphSettings) {
+        if let Some(mut para) = self.inner.paragraph_mut(index) {
+            let r_align = match s.alignment {
+                TextAlignKind::Left => RdocxAlign::Left,
+                TextAlignKind::Center => RdocxAlign::Center,
+                TextAlignKind::Right => RdocxAlign::Right,
+                TextAlignKind::Justify => RdocxAlign::Justify,
+            };
+            para.set_alignment(r_align);
+            para.set_outline_level_value(s.outline_level.map(u32::from));
+            para.set_right_to_left_value(if s.right_to_left { Some(true) } else { None });
+
+            if s.indent_left_pt <= 0.1 {
+                para.set_indent_left_value(None);
+            } else {
+                para.set_indent_left(RdocxLength::pt(s.indent_left_pt.clamp(0.0, 240.0) as f64));
+            }
+            if s.indent_right_pt <= 0.1 {
+                para.set_indent_right_value(None);
+            } else {
+                para.set_indent_right(RdocxLength::pt(s.indent_right_pt.clamp(0.0, 240.0) as f64));
+            }
+            match s.special_indent {
+                DocSpecialIndent::None => {
+                    para.set_signed_first_line_indent_value(None);
+                    para.set_hanging_indent_value(None);
+                }
+                DocSpecialIndent::FirstLine => {
+                    para.set_hanging_indent_value(None);
+                    let pt = s.special_indent_pt.clamp(0.0, 180.0);
+                    if pt <= 0.1 {
+                        para.set_signed_first_line_indent_value(None);
+                    } else {
+                        para.set_first_line_indent(RdocxLength::pt(pt as f64));
+                    }
+                }
+                DocSpecialIndent::Hanging => {
+                    para.set_signed_first_line_indent_value(None);
+                    let pt = s.special_indent_pt.clamp(0.0, 180.0);
+                    if pt <= 0.1 {
+                        para.set_hanging_indent_value(None);
+                    } else {
+                        para.set_hanging_indent(RdocxLength::pt(pt as f64));
+                    }
+                }
+            }
+            para.set_adjust_right_indent_value(Some(s.adjust_right_indent));
+
+            if s.space_before_pt <= 0.05 {
+                para.set_space_before_value(None);
+            } else {
+                para.set_space_before(RdocxLength::pt(s.space_before_pt.clamp(0.0, 160.0) as f64));
+            }
+            if s.space_after_pt <= 0.05 {
+                para.set_space_after_value(None);
+            } else {
+                para.set_space_after(RdocxLength::pt(s.space_after_pt.clamp(0.0, 160.0) as f64));
+            }
+
+            match s.line_spacing_kind {
+                DocLineSpacingKind::Single => para.set_line_spacing_multiple(1.0),
+                DocLineSpacingKind::OneAndHalf => para.set_line_spacing_multiple(1.5),
+                DocLineSpacingKind::Double => para.set_line_spacing_multiple(2.0),
+                DocLineSpacingKind::Multiple => {
+                    para.set_line_spacing_multiple(s.line_spacing_value.clamp(0.6, 5.0) as f64);
+                }
+                DocLineSpacingKind::ExactPt => {
+                    para.set_line_spacing(s.line_spacing_value.clamp(8.0, 120.0) as f64);
+                }
+            }
+
+            para.set_snap_to_grid_value(Some(s.snap_to_grid));
+            para.set_widow_control_value(Some(s.widow_control));
+            para.set_keep_with_next_value(Some(s.keep_with_next));
+            para.set_keep_together_value(Some(s.keep_together));
+            para.set_page_break_before(s.page_break_before);
+            para.set_kinsoku_value(Some(s.kinsoku));
+            para.set_word_wrap_value(Some(!s.allow_latin_mid_word_wrap));
+            para.set_overflow_punct_value(Some(s.overflow_punct));
+            para.set_top_line_punct_value(Some(s.top_line_punct));
+            para.set_auto_space_de_value(Some(s.auto_space_de));
+            para.set_auto_space_dn_value(Some(s.auto_space_dn));
+        }
+    }
+
+    /// 采集指定段落完整排版格式快照（供原子撤销/重做与 Word 格式刷使用）。
     pub fn capture_paragraph_format(&self, index: usize) -> Option<ParagraphFormatSnapshot> {
         let v = self.paragraph_view(index)?;
         Some(ParagraphFormatSnapshot {
             style: v.style,
-            alignment: v.alignment,
-            font_family: v.font_family,
-            font_size_tenth_pt: v.font_size_tenth_pt,
-            bold: v.bold,
-            italic: v.italic,
-            underline: v.underline,
-            text_color: v.text_color,
-            line_spacing_multiple: v.line_spacing_multiple,
-            indent_left_pt: v.indent_left_pt,
-            first_line_indent_pt: v.first_line_indent_pt,
-            page_break_before: v.page_break_before,
+            font: v.to_font_settings(),
+            paragraph: v.to_paragraph_settings(),
         })
     }
 
@@ -731,61 +1419,17 @@ impl WordState {
     pub fn restore_paragraph_format(&mut self, index: usize, snap: &ParagraphFormatSnapshot) {
         if let Some(mut para) = self.inner.paragraph_mut(index) {
             para.set_style(snap.style.to_oxml_style_id());
-            let r_align = match snap.alignment {
-                TextAlignKind::Left => RdocxAlign::Left,
-                TextAlignKind::Center => RdocxAlign::Center,
-                TextAlignKind::Right => RdocxAlign::Right,
-                TextAlignKind::Justify => RdocxAlign::Justify,
-            };
-            para.set_alignment(r_align);
-            let pt = snap.font_size_tenth_pt as f64 / 10.0;
-            let hex = snap
-                .text_color
-                .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b));
-            para.mark().set_font(&snap.font_family);
-            para.mark().set_size(pt);
-            para.mark().set_bold(snap.bold);
-            para.mark().set_italic(snap.italic);
-            para.mark().set_underline(snap.underline);
-            para.mark().set_color_value(hex.as_deref());
-            apply_run_props(&mut para, |r| {
-                r.set_font(&snap.font_family);
-                r.set_size(pt);
-                r.set_bold(snap.bold);
-                r.set_italic(snap.italic);
-                r.set_underline(snap.underline);
-                r.set_color_value(hex.as_deref());
-            });
-            para.set_line_spacing_multiple(snap.line_spacing_multiple.clamp(1.0, 3.0) as f64);
-            if snap.indent_left_pt <= 0.1 {
-                para.set_indent_left_value(None);
-            } else {
-                para.set_indent_left(RdocxLength::pt(snap.indent_left_pt as f64));
-            }
-            if snap.first_line_indent_pt <= 0.1 {
-                para.set_signed_first_line_indent_value(None);
-            } else {
-                para.set_first_line_indent(RdocxLength::pt(snap.first_line_indent_pt as f64));
-            }
-            para.set_page_break_before(snap.page_break_before);
         }
+        self.apply_font_settings(index, &snap.font);
+        self.apply_paragraph_settings(index, &snap.paragraph);
     }
 
-    /// 清除段落自定义格式并恢复为标准中文正文（宋体五号、左对齐、无加粗斜体下划线）。
+    /// 清除段落自定义格式并恢复为标准中文正文（宋体五号、左对齐、无加粗斜体下划线与高亮）。
     pub fn clear_paragraph_format(&mut self, index: usize) {
         let default_snap = ParagraphFormatSnapshot {
             style: ParagraphStyleKind::Normal,
-            alignment: TextAlignKind::Left,
-            font_family: "SimSun".to_string(),
-            font_size_tenth_pt: 105,
-            bold: false,
-            italic: false,
-            underline: false,
-            text_color: None,
-            line_spacing_multiple: 1.5,
-            indent_left_pt: 0.0,
-            first_line_indent_pt: 0.0,
-            page_break_before: false,
+            font: DocFontSettings::default(),
+            paragraph: DocParagraphSettings::default(),
         };
         self.restore_paragraph_format(index, &default_snap);
     }
@@ -1183,10 +1827,15 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
 
     let font_family = first_run
         .as_ref()
-        .and_then(|r| r.font_name())
+        .and_then(|r| r.slot_font(RdocxFontSlot::EastAsia).or_else(|| r.font_name()))
         .or_else(|| mark.font_name())
         .map(str::to_string)
         .unwrap_or_else(|| "SimSun".to_string());
+    let ascii_font_family = first_run
+        .as_ref()
+        .and_then(|r| r.slot_font(RdocxFontSlot::Ascii).or_else(|| r.font_name()))
+        .map(str::to_string)
+        .unwrap_or_else(|| "Calibri".to_string());
     let font_size_tenth_pt = first_run
         .as_ref()
         .and_then(|r| r.size())
@@ -1203,49 +1852,148 @@ fn build_paragraph_view(index: usize, body_slot: usize, p: &ParagraphRef<'_>) ->
         .and_then(|r| r.italic_value())
         .or_else(|| mark.italic_value())
         .unwrap_or(false);
-    let underline = first_run
+    let underline_kind = first_run
         .as_ref()
         .and_then(|r| r.underline_code_value())
-        .map(|v| v != 0)
-        .or_else(|| mark.underline_value())
-        .unwrap_or(false);
+        .map(DocUnderlineKind::from_code)
+        .unwrap_or_else(|| {
+            if mark.underline_value().unwrap_or(false) {
+                DocUnderlineKind::Single
+            } else {
+                DocUnderlineKind::None
+            }
+        });
+    let underline = underline_kind != DocUnderlineKind::None;
     let text_color = first_run
         .as_ref()
         .and_then(|r| r.color())
         .or_else(|| mark.color())
         .and_then(ColorRgb::from_hex);
+    let highlight_color = first_run
+        .as_ref()
+        .and_then(|r| r.highlight_color())
+        .map(|s| DocHighlightColor::from_oxml(Some(s)))
+        .unwrap_or(DocHighlightColor::None);
+    let strikethrough = first_run
+        .as_ref()
+        .and_then(|r| r.strike_value())
+        .or_else(|| mark.strike_value())
+        .unwrap_or(false);
+    let double_strikethrough = first_run
+        .as_ref()
+        .and_then(|r| r.double_strike_value())
+        .unwrap_or(false);
+    let vert_align = first_run.as_ref().and_then(|r| r.vert_align());
+    let superscript = vert_align == Some("superscript");
+    let subscript = vert_align == Some("subscript");
+    let small_caps = first_run
+        .as_ref()
+        .and_then(|r| r.small_caps_value())
+        .unwrap_or(false);
+    let all_caps = first_run
+        .as_ref()
+        .and_then(|r| r.all_caps_value())
+        .unwrap_or(false);
+    let hidden = first_run
+        .as_ref()
+        .and_then(|r| r.hidden_value())
+        .unwrap_or(false);
+    let char_scale_pct = 100u16;
+    let char_spacing_pt = first_run
+        .as_ref()
+        .and_then(|r| r.character_spacing())
+        .map(|tw| tw.0 as f32 / 20.0)
+        .unwrap_or(0.0);
+    let char_position_pt = first_run
+        .as_ref()
+        .and_then(|r| r.position())
+        .map(|hp| hp as f32 / 2.0)
+        .unwrap_or(0.0);
+    let char_kerning_pt = first_run
+        .as_ref()
+        .and_then(|r| r.kern())
+        .map(|k| k as f32);
 
+    let line_spacing_exact_pt = p.line_spacing().map(|l| l.to_pt() as f32);
     let line_spacing_multiple = p
         .line_spacing_multiple()
         .map(|m| m as f32)
         .unwrap_or(1.5);
     let indent_left_pt = p.indent_left().map(|l| l.to_pt() as f32).unwrap_or(0.0);
+    let indent_right_pt = p.indent_right().map(|l| l.to_pt() as f32).unwrap_or(0.0);
     let first_line_indent_pt = p
         .first_line_indent()
         .map(|l| l.to_pt() as f32)
         .unwrap_or(0.0);
+    let hanging_indent_pt = p
+        .hanging_indent()
+        .map(|l| l.to_pt() as f32)
+        .unwrap_or(0.0);
+    let adjust_right_indent = p.adjust_right_indent_value().unwrap_or(true);
     let space_before_pt = p.space_before().map(|l| l.to_pt() as f32).unwrap_or(0.0);
     let space_after_pt = p.space_after().map(|l| l.to_pt() as f32).unwrap_or(4.0);
+    let snap_to_grid = p.snap_to_grid_value().unwrap_or(true);
+    let widow_control = p.widow_control_value().unwrap_or(false);
+    let keep_with_next = p.keep_with_next_value().unwrap_or(false);
+    let keep_together = p.keep_together_value().unwrap_or(false);
     let page_break_before = p.page_break_before_value().unwrap_or(false);
+    let kinsoku = p.kinsoku_value().unwrap_or(true);
+    let allow_latin_mid_word_wrap = !p.word_wrap_value().unwrap_or(true);
+    let overflow_punct = p.overflow_punct_value().unwrap_or(true);
+    let top_line_punct = p.top_line_punct_value().unwrap_or(false);
+    let auto_space_de = p.auto_space_de_value().unwrap_or(true);
+    let auto_space_dn = p.auto_space_dn_value().unwrap_or(true);
+    let outline_level = p.outline_level().map(|lvl| lvl as u8);
+    let right_to_left = p.right_to_left_value().unwrap_or(false);
 
     ParagraphView {
         index,
         body_slot,
         text: p.text(),
         style,
+        outline_level,
         alignment,
+        right_to_left,
         font_family,
+        ascii_font_family,
         font_size_tenth_pt,
         bold,
         italic,
         underline,
+        underline_kind,
         text_color,
+        highlight_color,
+        strikethrough,
+        double_strikethrough,
+        superscript,
+        subscript,
+        small_caps,
+        all_caps,
+        hidden,
+        char_scale_pct,
+        char_spacing_pt,
+        char_position_pt,
+        char_kerning_pt,
         line_spacing_multiple,
+        line_spacing_exact_pt,
         indent_left_pt,
+        indent_right_pt,
         first_line_indent_pt,
+        hanging_indent_pt,
+        adjust_right_indent,
         space_before_pt,
         space_after_pt,
+        snap_to_grid,
+        widow_control,
+        keep_with_next,
+        keep_together,
         page_break_before,
+        kinsoku,
+        allow_latin_mid_word_wrap,
+        overflow_punct,
+        top_line_punct,
+        auto_space_de,
+        auto_space_dn,
     }
 }
 

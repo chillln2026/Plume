@@ -1,11 +1,18 @@
 pub mod error;
 pub mod intern;
+pub mod metafile;
+pub mod ooxml_chart;
 pub mod style;
 pub mod undo;
 pub mod wal;
 
 pub use error::{PlumeError, PlumeResult};
 pub use intern::{InternedStr, StringInterner};
+pub use metafile::{is_metafile_bytes, rasterize_metafile_to_png};
+pub use ooxml_chart::{
+    ChartGrouping, ChartKind, ChartSeries, ChartSpec, parse_ods_chart_xml, parse_ooxml_chart_xml,
+    render_chart_to_svg,
+};
 pub use style::{
     BorderEdge, BorderLineStyle, Borders, CHINESE_FONT_SIZES, CellStyle, ColorRgb,
     HorizontalAlign, StyleId, StylePool, VerticalAlign, chinese_font_size_to_tenth_pt,

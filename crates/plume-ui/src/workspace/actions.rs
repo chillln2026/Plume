@@ -458,6 +458,7 @@ impl PlumeWorkspace {
                 range,
                 text,
             } => {
+                self.doc_mini_toolbar = None;
                 let mut next_cursor = None;
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     if let Some((base_p, base_txt)) = restore_ime_base {
@@ -506,6 +507,9 @@ impl PlumeWorkspace {
                 cx.notify();
             }
             DocEditorEvent::SelectionChanged(range) => {
+                if range.is_empty() {
+                    self.doc_mini_toolbar = None;
+                }
                 if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     let clamped = range
                         .head
@@ -533,10 +537,21 @@ impl PlumeWorkspace {
             }
             DocEditorEvent::Save { save_as } => self.save_action(save_as, cx),
             DocEditorEvent::OpenFind { focus_replace } => {
+                self.doc_mini_toolbar = None;
                 self.open_doc_find_bar(focus_replace, window, cx);
+            }
+            DocEditorEvent::OpenFontDialog => {
+                self.open_doc_font_dialog(window, cx);
+            }
+            DocEditorEvent::InsertHyperlink => {
+                self.insert_doc_hyperlink_action(window, cx);
             }
             DocEditorEvent::Escape => {
                 self.context_menu = None;
+                self.doc_mini_toolbar = None;
+                self.doc_font_dialog = None;
+                self.doc_paragraph_dialog = None;
+                self.doc_format_painter = None;
                 self.file_menu_open = false;
                 self.ribbon_popup = None;
                 self.doc_find_open = false;
@@ -684,6 +699,7 @@ impl PlumeWorkspace {
                 shift,
             } => {
                 self.context_menu = None;
+                self.doc_mini_toolbar = None;
                 self.file_menu_open = false;
                 self.ribbon_popup = None;
                 if self.doc_editing_table_cell.is_some() {
@@ -693,6 +709,19 @@ impl PlumeWorkspace {
                 self.doc_editor.update(cx, |ed, cx| {
                     ed.handle_mouse_down(position, click_count, shift, window, cx);
                 });
+                if let Some(snap) = self.doc_format_painter.take() {
+                    let span = self.doc_editor.read(cx).selected_para_span();
+                    if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
+                        doc.apply_to_para_span_labeled("文字格式刷", span, |st, p| {
+                            st.restore_paragraph_format(p, &snap);
+                        });
+                    }
+                    self.status_hint = "已套用文字格式刷（Ctrl+Z 可撤销）".to_string();
+                    cx.notify();
+                } else if click_count >= 2 {
+                    self.show_doc_mini_toolbar_for_selection(cx);
+                    cx.notify();
+                }
             }
             DocCanvasAction::BodyMouseMove { position, dragging } => {
                 self.doc_editor.update(cx, |ed, cx| {
@@ -701,9 +730,12 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::BodyMouseUp => {
                 self.doc_editor.update(cx, |ed, _| ed.handle_mouse_up());
+                self.show_doc_mini_toolbar_for_selection(cx);
+                cx.notify();
             }
             DocCanvasAction::BodyContextMenu(position) => {
                 self.ribbon_popup = None;
+                self.doc_mini_toolbar = None;
                 if self.doc_editing_table_cell.is_some() {
                     let cur_val = self.doc_input.read(cx).text().to_string();
                     self.commit_active_doc_editor(cur_val, window, cx);
@@ -799,6 +831,10 @@ impl PlumeWorkspace {
         self.doc_find_open = false;
         self.sheet_comment_open = false;
         self.context_menu = None;
+        self.doc_mini_toolbar = None;
+        self.doc_font_dialog = None;
+        self.doc_paragraph_dialog = None;
+        self.doc_format_painter = None;
         self.file_menu_open = false;
         self.ribbon_popup = None;
         self.formula_menu = None;
@@ -831,6 +867,10 @@ impl PlumeWorkspace {
         self.doc_find_open = false;
         self.sheet_comment_open = false;
         self.context_menu = None;
+        self.doc_mini_toolbar = None;
+        self.doc_font_dialog = None;
+        self.doc_paragraph_dialog = None;
+        self.doc_format_painter = None;
         self.file_menu_open = false;
         self.ribbon_popup = None;
         self.formula_menu = None;

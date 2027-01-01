@@ -334,6 +334,7 @@ impl PlumeWorkspace {
                     .overflow_hidden()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         this.context_menu = None;
+                        this.doc_mini_toolbar = None;
                         if event.modifiers.control {
                             let dy = match event.delta {
                                 ScrollDelta::Pixels(pt) => f32::from(pt.y),

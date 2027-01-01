@@ -13,6 +13,7 @@
 mod actions;
 mod chrome_bars;
 mod context_menu;
+mod doc_dialogs;
 mod events;
 mod formula_ui;
 mod home_page;
@@ -32,7 +33,7 @@ use gpui::{
     ScrollHandle, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use plume_core::{CellStyle, ColorRgb, WalJournal, WalRecord};
-use plume_doc::WordDocument;
+use plume_doc::{DocHighlightColor, ParagraphFormatSnapshot, WordDocument};
 use plume_io::{DocumentFormat, parse_cell_ref};
 use plume_sheet::{
     CellCoord, CellRange, FunctionCategory, SheetDocument, cycle_formula_ref_abs_at,
@@ -49,6 +50,7 @@ use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{AppearanceTheme, OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
+use self::doc_dialogs::{DocFontDialogState, DocMiniToolbarState, DocParagraphDialogState};
 use self::formula_ui::{FormulaMenuKind, FormulaMenuState};
 use self::home_page::RecentFilter;
 use self::ribbon_popups::{
@@ -73,6 +75,8 @@ actions!(
         WsUnderline,
         WsFind,
         WsReplace,
+        WsFontDialog,
+        WsHyperlink,
         WsNewSheet,
         WsNewDoc,
     ]
@@ -98,6 +102,8 @@ pub fn register_workspace_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-u", WsUnderline, ctx),
         KeyBinding::new("ctrl-f", WsFind, ctx),
         KeyBinding::new("ctrl-h", WsReplace, ctx),
+        KeyBinding::new("ctrl-d", WsFontDialog, ctx),
+        KeyBinding::new("ctrl-k", WsHyperlink, ctx),
         KeyBinding::new("ctrl-n", WsNewSheet, ctx),
         KeyBinding::new("ctrl-shift-n", WsNewDoc, ctx),
     ]);
@@ -347,6 +353,20 @@ pub struct PlumeWorkspace {
     doc_editing_table_cell: Option<(usize, usize, usize)>,
     /// Word / Excel 右键上下文菜单状态。
     context_menu: Option<ContextMenuState>,
+    /// Word 选中文本时弹出的 WPS 浮动迷你工具栏状态。
+    doc_mini_toolbar: Option<DocMiniToolbarState>,
+    /// Word「字体」设置对话框状态（`Ctrl+D` / 右键「字体(F)...」）。
+    doc_font_dialog: Option<DocFontDialogState>,
+    /// Word「段落」设置对话框状态（右键「段落(P)...」/ 功能区段落入口）。
+    doc_paragraph_dialog: Option<DocParagraphDialogState>,
+    /// 「字体」对话框中文字体列表滚动句柄。
+    font_dialog_cn_scroll: ScrollHandle,
+    /// 「字体」对话框字号列表滚动句柄。
+    font_dialog_sz_scroll: ScrollHandle,
+    /// Word 格式刷采集的完整段落与字体格式快照。
+    doc_format_painter: Option<ParagraphFormatSnapshot>,
+    /// Word 荧光笔最近使用的突出显示颜色（默认黄色）。
+    last_doc_highlight: DocHighlightColor,
     /// 未保存关闭标签页 / 退出程序确认模态框状态。
     close_prompt: Option<ClosePrompt>,
     /// 用户已确认放弃未保存变更或已完成全部保存，允许窗口直接关闭。
@@ -928,6 +948,13 @@ impl PlumeWorkspace {
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),
             doc_editing_table_cell: None,
             context_menu: None,
+            doc_mini_toolbar: None,
+            doc_font_dialog: None,
+            doc_paragraph_dialog: None,
+            font_dialog_cn_scroll: ScrollHandle::new(),
+            font_dialog_sz_scroll: ScrollHandle::new(),
+            doc_format_painter: None,
+            last_doc_highlight: DocHighlightColor::Yellow,
             close_prompt: None,
             force_close_confirmed: false,
             doc_find_open: false,
@@ -1165,6 +1192,16 @@ impl Render for PlumeWorkspace {
             .on_action(cx.listener(|this, _: &WsUnderline, w, cx| this.toggle_underline_shortcut(w, cx)))
             .on_action(cx.listener(|this, _: &WsFind, w, cx| this.open_doc_find_bar(false, w, cx)))
             .on_action(cx.listener(|this, _: &WsReplace, w, cx| this.open_doc_find_bar(true, w, cx)))
+            .on_action(cx.listener(|this, _: &WsFontDialog, w, cx| {
+                if matches!(this.current_tab(), Some(DocumentTab::Doc(_))) {
+                    this.open_doc_font_dialog(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &WsHyperlink, w, cx| {
+                if matches!(this.current_tab(), Some(DocumentTab::Doc(_))) {
+                    this.insert_doc_hyperlink_action(w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &WsNewSheet, w, cx| this.create_new_sheet(false, w, cx)))
             .on_action(cx.listener(|this, _: &WsNewDoc, w, cx| this.create_new_doc(false, w, cx)))
             .on_mouse_move(cx.listener(Self::on_root_scrollbar_mouse_move))
@@ -1278,6 +1315,10 @@ impl Render for PlumeWorkspace {
             root = root.child(param_tip);
         }
 
+        if let Some(mt) = self.doc_mini_toolbar {
+            root = root.child(self.render_doc_mini_toolbar_overlay(mt, theme, window, cx));
+        }
+
         if let Some(popup) = self.ribbon_popup {
             root = root.child(self.render_ribbon_popup_overlay(popup, theme, window, cx));
         }
@@ -1288,6 +1329,14 @@ impl Render for PlumeWorkspace {
 
         if let Some(menu) = self.context_menu {
             root = root.child(self.render_context_menu_overlay(menu, theme, window, cx));
+        }
+
+        if let Some(ref dlg) = self.doc_font_dialog {
+            root = root.child(self.render_doc_font_dialog(dlg, theme, cx));
+        }
+
+        if let Some(ref dlg) = self.doc_paragraph_dialog {
+            root = root.child(self.render_doc_paragraph_dialog(dlg, theme, cx));
         }
 
         if self.formula_dialog_open {

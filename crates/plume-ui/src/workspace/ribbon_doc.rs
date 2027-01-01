@@ -41,6 +41,10 @@ impl PlumeWorkspace {
         let cur_bold = active_para_view.as_ref().is_some_and(|p| p.bold);
         let cur_italic = active_para_view.as_ref().is_some_and(|p| p.italic);
         let cur_underline = active_para_view.as_ref().is_some_and(|p| p.underline);
+        let cur_strike = active_para_view.as_ref().is_some_and(|p| p.strikethrough);
+        let cur_highlight = active_para_view
+            .as_ref()
+            .is_some_and(|p| p.highlight_color != plume_doc::DocHighlightColor::None);
         let cur_line_sp = active_para_view
             .as_ref()
             .map(|p| p.line_spacing_multiple)
@@ -1143,12 +1147,6 @@ impl PlumeWorkspace {
                         )
                 };
 
-                let pt_hint = if cur_size % 10 == 0 {
-                    format!("{}pt", cur_size / 10)
-                } else {
-                    format!("{:.1}pt", cur_size as f32 / 10.0)
-                };
-
                 div()
                     .flex()
                     .flex_row()
@@ -1199,23 +1197,40 @@ impl PlumeWorkspace {
                                                 cx,
                                             )),
                                     )
-                                    .child(Self::ribbon_icon_btn(
-                                        "doc-clear-fmt",
-                                        LucideIcon::Eraser,
-                                        "清除格式",
-                                        false,
-                                        theme,
-                                        |this, w, cx| {
-                                            this.apply_doc_format_to_selection(
-                                                |st, p| st.clear_paragraph_format(p),
-                                                w,
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(Self::ribbon_icon_btn(
+                                                "doc-fmt-painter",
+                                                LucideIcon::Paintbrush,
+                                                "格式刷",
+                                                self.doc_format_painter.is_some(),
+                                                theme,
+                                                |this, w, cx| this.toggle_doc_format_painter(w, cx),
                                                 cx,
-                                            );
-                                            this.status_hint = "已恢复默认正文格式（Ctrl+Z 可撤销）".to_string();
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
+                                            ))
+                                            .child(Self::ribbon_icon_btn(
+                                                "doc-clear-fmt",
+                                                LucideIcon::Eraser,
+                                                "清格式",
+                                                false,
+                                                theme,
+                                                |this, w, cx| {
+                                                    this.apply_doc_format_to_selection(
+                                                        |st, p| st.clear_paragraph_format(p),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                    this.status_hint =
+                                                        "已恢复默认正文格式（Ctrl+Z 可撤销）"
+                                                            .to_string();
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    ),
                             )
                             .into_any_element(),
                     ))
@@ -1313,13 +1328,48 @@ impl PlumeWorkspace {
                                         },
                                         cx,
                                     ))
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-strike",
+                                        LucideIcon::Strikethrough,
+                                        "",
+                                        cur_strike,
+                                        theme,
+                                        |this, w, cx| {
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.toggle_paragraph_strikethrough(p),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
                                     .child(
                                         div()
                                             .w(px(1.0))
                                             .h(px(15.0))
-                                            .mx(px(3.0))
+                                            .mx(px(2.0))
                                             .bg(theme.border_subtle),
                                     )
+                                    .child(Self::ribbon_icon_btn(
+                                        "doc-highlight",
+                                        LucideIcon::Highlighter,
+                                        "",
+                                        cur_highlight,
+                                        theme,
+                                        move |this, w, cx| {
+                                            let next = if cur_highlight {
+                                                plume_doc::DocHighlightColor::None
+                                            } else {
+                                                this.last_doc_highlight
+                                            };
+                                            this.apply_doc_format_to_selection(
+                                                |st, p| st.set_paragraph_highlight(p, next),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
                                     .child(self.wps_color_split_btn(
                                         "doc-tc-apply",
                                         "doc-tc-drop",
@@ -1327,13 +1377,14 @@ impl PlumeWorkspace {
                                         theme,
                                         cx,
                                     ))
-                                    .child(
-                                        div()
-                                            .pl(px(4.0))
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child(pt_hint),
-                                    ),
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-font-dlg-launch",
+                                        "字体",
+                                        self.doc_font_dialog.is_some(),
+                                        theme,
+                                        |this, w, cx| this.open_doc_font_dialog(w, cx),
+                                        cx,
+                                    )),
                             )
                             .into_any_element(),
                     ))
@@ -1431,9 +1482,18 @@ impl PlumeWorkspace {
                                         cx,
                                     ))
                                     .child(Self::ribbon_icon_btn(
+                                        "doc-bullet-list",
+                                        LucideIcon::List,
+                                        "",
+                                        false,
+                                        theme,
+                                        |this, w, cx| this.toggle_doc_list_prefix(false, w, cx),
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_icon_btn(
                                         "doc-first-ind",
                                         LucideIcon::Pilcrow,
-                                        "首行缩进",
+                                        "首行",
                                         has_first_indent,
                                         theme,
                                         move |this, w, cx| {
@@ -1529,7 +1589,7 @@ impl PlumeWorkspace {
                                     .child(Self::ribbon_icon_btn(
                                         "doc-ruler-toggle",
                                         LucideIcon::Ruler,
-                                        "标尺",
+                                        "",
                                         show_ruler,
                                         theme,
                                         |this, _, cx| {
@@ -1538,6 +1598,14 @@ impl PlumeWorkspace {
                                             }
                                             cx.notify();
                                         },
+                                        cx,
+                                    ))
+                                    .child(Self::ribbon_small_btn(
+                                        "doc-para-dlg-launch",
+                                        "段落",
+                                        self.doc_paragraph_dialog.is_some(),
+                                        theme,
+                                        |this, w, cx| this.open_doc_paragraph_dialog(w, cx),
                                         cx,
                                     )),
                             )

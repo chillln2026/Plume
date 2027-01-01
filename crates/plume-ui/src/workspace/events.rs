@@ -66,6 +66,16 @@ impl PlumeWorkspace {
             }
         }
 
+        if key_lower == "escape"
+            && (self.doc_font_dialog.is_some() || self.doc_paragraph_dialog.is_some())
+        {
+            self.doc_font_dialog = None;
+            self.doc_paragraph_dialog = None;
+            self.focus_doc_editor(window, cx);
+            cx.notify();
+            return;
+        }
+
         if input_focused {
             return;
         }
@@ -78,6 +88,10 @@ impl PlumeWorkspace {
             self.formula_point_anchor = None;
             self.formula_point_span = None;
             self.context_menu = None;
+            self.doc_mini_toolbar = None;
+            self.doc_font_dialog = None;
+            self.doc_paragraph_dialog = None;
+            self.doc_format_painter = None;
             self.close_prompt = None;
             self.filter_popup_col = None;
             self.format_painter = None;

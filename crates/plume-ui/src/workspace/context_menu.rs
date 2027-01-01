@@ -4,7 +4,6 @@ use gpui::{
     AnyElement, Context, FontWeight, MouseButton, Pixels, Point, Rgba, Window, div, prelude::*, px,
     rgb, rgba,
 };
-use plume_doc::{ParagraphStyleKind, TextAlignKind};
 use plume_io::col_to_name;
 
 use crate::icons::{LucideIcon, lucide_icon};
@@ -85,7 +84,8 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entries = self.build_context_menu_entries(menu.kind);
-        let menu_w = 216.0f32;
+        let is_doc_body = matches!(menu.kind, ContextMenuKind::DocBody);
+        let menu_w = if is_doc_body { 232.0f32 } else { 216.0f32 };
         let est_h = entries
             .iter()
             .map(|e| match e {
@@ -101,13 +101,14 @@ impl PlumeWorkspace {
         let left = f32::from(menu.position.x)
             .min(vw - menu_w - 8.0)
             .max(6.0);
-        // 工作表标签右键需避开底部 26px 标签栏 + 24px 状态栏，常规菜单预留 32px 避开状态栏
+        // 工作表标签右键需避开底部 26px 标签栏 + 24px 状态栏；Word 正文右键需尽量为联动迷你工具栏留出空间
         let bottom_clearance = match menu.kind {
             ContextMenuKind::SheetTab { .. } => 56.0,
+            ContextMenuKind::DocBody => 104.0,
             _ => 32.0,
         };
         let top = f32::from(menu.position.y)
-            .min(vh - est_h - bottom_clearance)
+            .min((vh - est_h - bottom_clearance).max(36.0))
             .max(36.0);
 
         let mut list = div()
@@ -197,6 +198,8 @@ impl PlumeWorkspace {
                                     if matches!(this.current_tab(), Some(DocumentTab::Doc(_)))
                                         && this.doc_editing_table_cell.is_none()
                                         && !this.doc_find_open
+                                        && this.doc_font_dialog.is_none()
+                                        && this.doc_paragraph_dialog.is_none()
                                     {
                                         this.focus_doc_editor(w, cx);
                                     }
@@ -223,7 +226,7 @@ impl PlumeWorkspace {
         }
 
         // 全屏透明点击捕获层：阻断底层画布鼠标与滚轮穿透，点击菜单外部即刻关闭菜单
-        div()
+        let mut backdrop = div()
             .id("plume-context-menu-backdrop")
             .absolute()
             .inset_0()
@@ -245,8 +248,36 @@ impl PlumeWorkspace {
                     cx.notify();
                 }),
             )
-            .child(list)
-            .into_any_element()
+            .child(list);
+
+        // 复刻 WPS 截图 2：Word 正文右键菜单下方（或贴底时上方）联动呈现紧凑迷你格式工具栏
+        if is_doc_body {
+            let mt_w = 266.0f32;
+            let mt_h = 64.0f32;
+            let mt_left = left.min((vw - mt_w - 8.0).max(6.0)).max(6.0);
+            let below_y = top + est_h + 8.0;
+            let mt_top = if below_y + mt_h <= vh - 28.0 {
+                below_y
+            } else {
+                (top - mt_h - 8.0).max(36.0)
+            };
+            let mini_card = self.build_doc_mini_toolbar_card(false, None, mt_left, mt_top, theme, cx);
+            backdrop = backdrop.child(
+                div()
+                    .id("plume-context-mini-toolbar")
+                    .absolute()
+                    .left(px(mt_left))
+                    .top(px(mt_top))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                    })
+                    .child(mini_card),
+            );
+        }
+
+        backdrop.into_any_element()
     }
 
     /// 构造各类右键场景对应的 WPS 菜单项列表。
@@ -661,86 +692,41 @@ impl PlumeWorkspace {
                 v
             }
 
+            // 复刻 WPS 截图 2：经典 Word 右键上下文菜单（剪贴板/只粘贴文本 + 字体/段落/项目符号/超链接 + 快捷插入）
             ContextMenuKind::DocBody => vec![
-                item("cm-doc-cut", LucideIcon::Scissors, "剪切", "Ctrl+X", false, |this, w, cx| {
-                    this.cut_action(w, cx);
-                }),
-                item("cm-doc-copy", LucideIcon::Copy, "复制", "Ctrl+C", false, |this, _, cx| {
+                item("cm-doc-copy", LucideIcon::Copy, "复制(C)", "Ctrl+C", false, |this, _, cx| {
                     this.copy_action(cx);
+                }),
+                item("cm-doc-cut", LucideIcon::Scissors, "剪切(T)", "Ctrl+X", false, |this, w, cx| {
+                    this.cut_action(w, cx);
                 }),
                 item("cm-doc-paste", LucideIcon::ClipboardPaste, "粘贴", "Ctrl+V", false, |this, w, cx| {
                     this.paste_action(w, cx);
                 }),
+                item("cm-doc-paste-plain", LucideIcon::FileText, "只粘贴文本(T)", "", false, |this, w, cx| {
+                    this.paste_plain_text_doc(w, cx);
+                }),
+                MenuEntry::Separator,
+                item("cm-doc-font-dlg", LucideIcon::Type, "字体(F)...", "Ctrl+D", false, |this, w, cx| {
+                    this.open_doc_font_dialog(w, cx);
+                }),
+                item("cm-doc-para-dlg", LucideIcon::Pilcrow, "段落(P)...", "", false, |this, w, cx| {
+                    this.open_doc_paragraph_dialog(w, cx);
+                }),
+                item("cm-doc-bullets", LucideIcon::List, "项目符号和编号(N)...", "", false, |this, w, cx| {
+                    this.toggle_doc_list_prefix(false, w, cx);
+                }),
+                item("cm-doc-hyperlink", LucideIcon::Link2, "超链接(H)...", "Ctrl+K", false, |this, w, cx| {
+                    this.insert_doc_hyperlink_action(w, cx);
+                }),
+                MenuEntry::Separator,
+                item("cm-doc-clear-fmt", LucideIcon::Eraser, "清除格式", "", false, |this, w, cx| {
+                    this.apply_doc_format_to_selection(|st, p| st.clear_paragraph_format(p), w, cx);
+                    this.status_hint = "已清除当前段落自定义格式（Ctrl+Z 可撤销）".to_string();
+                }),
                 item("cm-doc-selall", LucideIcon::ListTree, "全选文档", "Ctrl+A", false, |this, w, cx| {
                     this.doc_editor.update(cx, |ed, cx| ed.select_all_document(w, cx));
                 }),
-                MenuEntry::Separator,
-                item("cm-doc-bold", LucideIcon::Bold, "加粗", "Ctrl+B", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), w, cx);
-                }),
-                item("cm-doc-italic", LucideIcon::Italic, "斜体", "Ctrl+I", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_italic(p), w, cx);
-                }),
-                item("cm-doc-underline", LucideIcon::Underline, "下划线", "Ctrl+U", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_underline(p), w, cx);
-                }),
-                MenuEntry::Separator,
-                item("cm-doc-style-normal", LucideIcon::Pilcrow, "设为正文", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_style(p, ParagraphStyleKind::Normal),
-                        w,
-                        cx,
-                    );
-                }),
-                item("cm-doc-style-h1", LucideIcon::Pilcrow, "设为标题 1", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_style(p, ParagraphStyleKind::Heading1),
-                        w,
-                        cx,
-                    );
-                }),
-                item("cm-doc-style-h2", LucideIcon::Pilcrow, "设为标题 2", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_style(p, ParagraphStyleKind::Heading2),
-                        w,
-                        cx,
-                    );
-                }),
-                MenuEntry::Separator,
-                item("cm-doc-align-l", LucideIcon::AlignLeft, "左对齐", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_alignment(p, TextAlignKind::Left),
-                        w,
-                        cx,
-                    );
-                }),
-                item("cm-doc-align-c", LucideIcon::AlignCenter, "居中对齐", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_alignment(p, TextAlignKind::Center),
-                        w,
-                        cx,
-                    );
-                }),
-                item("cm-doc-align-r", LucideIcon::AlignRight, "右对齐", "", false, |this, w, cx| {
-                    this.apply_doc_format_to_selection(
-                        |st, p| st.set_paragraph_alignment(p, TextAlignKind::Right),
-                        w,
-                        cx,
-                    );
-                }),
-                item("cm-doc-indent", LucideIcon::IndentIncrease, "切换首行缩进（2 字符）", "", false, |this, w, cx| {
-                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
-                        let on = d.toggle_active_first_line_indent();
-                        this.status_hint = if on {
-                            "已开启首行缩进 2 字符".to_string()
-                        } else {
-                            "已取消首行缩进".to_string()
-                        };
-                    }
-                    this.focus_doc_editor(w, cx);
-                    cx.notify();
-                }),
-                MenuEntry::Separator,
                 item("cm-doc-ins-tbl", LucideIcon::Table, "插入 3×3 表格", "", false, |this, w, cx| {
                     if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let idx = d.insert_table_after_active(3, 3);
@@ -760,9 +746,6 @@ impl PlumeWorkspace {
                     }
                     this.focus_doc_editor(w, cx);
                     cx.notify();
-                }),
-                item("cm-doc-find", LucideIcon::Search, "查找与替换", "Ctrl+F", false, |this, w, cx| {
-                    this.open_doc_find_bar(false, w, cx);
                 }),
             ],
 

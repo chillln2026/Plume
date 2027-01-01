@@ -1,12 +1,13 @@
 //! 文字处理多页 A4 懒分页纸张画布：基于统一 [`DocParagraphElement`] 实现 WPS/Word 整篇无边框直接编辑、跨段拖选、嵌入式表格与水平厘米标尺。
 
 use gpui::{
-    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, TextAlign, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Entity, FontStyle, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, StrikethroughStyle, TextAlign, UnderlineStyle, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 use plume_doc::{
-    A4_HEIGHT_PX, A4_WIDTH_PX, DocPage, FindMatch, PageBlock, PageMargins, ParagraphView,
-    TableView, TextAlignKind, WordDocument, paragraph_metrics_px,
+    A4_HEIGHT_PX, A4_WIDTH_PX, DocHighlightColor, DocPage, DocUnderlineKind, FindMatch, PageBlock,
+    PageMargins, ParagraphView, TableView, TextAlignKind, WordDocument, paragraph_metrics_px,
 };
 
 use crate::doc_editor::{DocParagraphElement, PlumeDocEditor};
@@ -366,13 +367,15 @@ fn render_single_a4_page(
                 };
                 let is_focused_match = focused_match_para == Some(p_idx) && match_count > 0;
 
-                let left_indent_px = para.indent_left_pt * 1.333 * zoom;
+                let left_indent_px = (para.indent_left_pt + para.hanging_indent_pt) * 1.333 * zoom;
+                let right_indent_px = para.indent_right_pt * 1.333 * zoom;
                 let space_before_px = para.space_before_pt * 1.333 * zoom;
                 let space_after_px = (para.space_after_pt * 1.333 * zoom).max(5.0 * zoom);
 
                 let mut block_wrap = div()
                     .w_full()
                     .pl(px(left_indent_px))
+                    .pr(px(right_indent_px))
                     .pt(px(space_before_px))
                     .pb(px(space_after_px));
 
@@ -467,13 +470,78 @@ fn render_live_paragraph(
     theme: OfficeTheme,
 ) -> gpui::Div {
     let (base_font_px, base_line_h) = paragraph_metrics_px(para);
-    let font_px = (base_font_px * zoom).clamp(10.0, 56.0);
+    let script_scale = if para.superscript || para.subscript {
+        0.76
+    } else {
+        1.0
+    };
+    let font_px = (base_font_px * zoom * script_scale).clamp(9.0, 56.0);
     let line_h = (base_line_h * zoom).max(font_px + 4.0);
     let first_indent_px = (para.first_line_indent_pt * 1.333 * zoom).max(0.0);
     let text_align = match para.alignment {
         TextAlignKind::Center => TextAlign::Center,
         TextAlignKind::Right => TextAlign::Right,
         _ => TextAlign::Left,
+    };
+
+    let ink_color = theme.adapt_ink_color(para.text_color, false);
+    let mut final_ink = ink_color;
+    if para.hidden {
+        final_ink.a = 0.35;
+    }
+
+    let highlight_bg: Option<Hsla> = para.highlight_color.to_rgb().map(|c| {
+        if theme.appearance.is_dark() {
+            // 夜间模式自动柔化荧光笔亮度，保证白字高可读性
+            gpui::Rgba {
+                r: c.r as f32 / 255.0 * 0.55,
+                g: c.g as f32 / 255.0 * 0.55,
+                b: c.b as f32 / 255.0 * 0.55,
+                a: 0.48,
+            }
+            .into()
+        } else {
+            gpui::Rgba {
+                r: c.r as f32 / 255.0,
+                g: c.g as f32 / 255.0,
+                b: c.b as f32 / 255.0,
+                a: 0.85,
+            }
+            .into()
+        }
+    });
+
+    let underline_style = match para.underline_kind {
+        DocUnderlineKind::None if !para.underline => None,
+        DocUnderlineKind::Wave => Some(UnderlineStyle {
+            color: Some(final_ink),
+            thickness: px(1.2),
+            wavy: true,
+        }),
+        DocUnderlineKind::Thick | DocUnderlineKind::Double => Some(UnderlineStyle {
+            color: Some(final_ink),
+            thickness: px(1.9),
+            wavy: false,
+        }),
+        _ => Some(UnderlineStyle {
+            color: Some(final_ink),
+            thickness: px(1.0),
+            wavy: false,
+        }),
+    };
+
+    let strikethrough_style = if para.double_strikethrough {
+        Some(StrikethroughStyle {
+            color: Some(final_ink),
+            thickness: px(2.0),
+        })
+    } else if para.strikethrough {
+        Some(StrikethroughStyle {
+            color: Some(final_ink),
+            thickness: px(1.1),
+        })
+    } else {
+        None
     };
 
     let mut container = div()
@@ -486,16 +554,13 @@ fn render_live_paragraph(
         .font_family(para.font_family.clone())
         .text_size(px(font_px))
         .line_height(px(line_h))
-        .text_color(theme.adapt_ink_color(para.text_color, false));
+        .text_color(final_ink);
 
     if para.bold {
         container = container.font_weight(FontWeight::BOLD);
     }
     if para.italic {
         container = container.italic();
-    }
-    if para.underline {
-        container = container.underline();
     }
 
     if is_focused_match {
@@ -515,6 +580,7 @@ fn render_live_paragraph(
         });
     }
 
+    let _ = DocHighlightColor::None;
     container = container.child(DocParagraphElement {
         editor: doc_editor.clone(),
         para_index: para.index,
@@ -523,6 +589,9 @@ fn render_live_paragraph(
         line_height: px(line_h),
         text_align,
         first_indent_px: px(first_indent_px),
+        highlight_bg,
+        underline_style,
+        strikethrough_style,
     });
 
     if match_count > 0 {

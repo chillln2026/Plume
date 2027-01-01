@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, PaintQuad, Pixels, Point, SharedString, Size, Style, TextAlign, TextRun, TextStyle,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, rgba, size,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
+    LayoutId, PaintQuad, Pixels, Point, SharedString, Size, StrikethroughStyle, Style, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
+    point, prelude::*, px, relative, rgba, size,
 };
 use plume_doc::{DocCursor, DocRange};
 use rustc_hash::FxHashMap;
@@ -49,6 +49,8 @@ actions!(
         DocSaveAs,
         DocFind,
         DocReplace,
+        DocFontDialog,
+        DocHyperlink,
         DocEscape,
     ]
 );
@@ -89,6 +91,8 @@ pub fn register_doc_editor_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", DocSaveAs, ctx),
         KeyBinding::new("ctrl-f", DocFind, ctx),
         KeyBinding::new("ctrl-h", DocReplace, ctx),
+        KeyBinding::new("ctrl-d", DocFontDialog, ctx),
+        KeyBinding::new("ctrl-k", DocHyperlink, ctx),
         KeyBinding::new("escape", DocEscape, ctx),
     ]);
 }
@@ -120,6 +124,10 @@ pub enum DocEditorEvent {
     Save { save_as: bool },
     /// 打开查找 / 替换栏。
     OpenFind { focus_replace: bool },
+    /// 打开 WPS「字体」对话框（`Ctrl+D`）。
+    OpenFontDialog,
+    /// 插入超链接（`Ctrl+K`）。
+    InsertHyperlink,
     /// 按下 Escape 收起浮层或折叠选区。
     Escape,
 }
@@ -338,6 +346,40 @@ impl PlumeDocEditor {
     /// 返回共享段落布局快照表（供 `DocParagraphElement` 写入与鼠标命中测试读取）。
     pub fn layouts_handle(&self) -> Rc<RefCell<FxHashMap<usize, ParaLayoutSnapshot>>> {
         self.layouts.clone()
+    }
+
+    /// 计算当前非空文本选区在窗口坐标系中的包围矩形（供 WPS 选中浮动迷你工具栏精准锚定于选区正上方）。
+    pub fn selection_screen_bounds(&self) -> Option<Bounds<Pixels>> {
+        if self.selection.is_empty() {
+            return None;
+        }
+        let layouts = self.layouts.borrow();
+        let (s, e) = self.selection.ordered();
+        let snap_s = layouts.get(&s.para)?;
+        let p0 = snap_s.local_position_for_offset(s.offset);
+        let top = snap_s.bounds.top() + p0.y;
+        let left_s = snap_s.bounds.left() + p0.x;
+
+        if s.para == e.para {
+            let p1 = snap_s.local_position_for_offset(e.offset);
+            let bottom = snap_s.bounds.top() + p1.y + snap_s.line_height;
+            let (left, right) = if (p0.y - p1.y).abs() < px(1.0) {
+                let l = left_s.min(snap_s.bounds.left() + p1.x);
+                let r = left_s.max(snap_s.bounds.left() + p1.x);
+                (l, (r - l).max(px(12.0)) + l)
+            } else {
+                (snap_s.bounds.left(), snap_s.bounds.right())
+            };
+            return Some(Bounds::from_corners(point(left, top), point(right, bottom)));
+        }
+
+        let snap_e = layouts.get(&e.para).unwrap_or(snap_s);
+        let p1 = snap_e.local_position_for_offset(e.offset);
+        let bottom = snap_e.bounds.top() + p1.y + snap_e.line_height;
+        Some(Bounds::from_corners(
+            point(left_s.min(snap_s.bounds.left()), top),
+            point(snap_s.bounds.right().max(snap_e.bounds.right()), bottom),
+        ))
     }
 
     /// 返回指定段落上的 IME 组合下划线范围（若有）。
@@ -930,6 +972,14 @@ impl PlumeDocEditor {
         });
     }
 
+    fn on_font_dialog(&mut self, _: &DocFontDialog, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DocEditorEvent::OpenFontDialog);
+    }
+
+    fn on_hyperlink(&mut self, _: &DocHyperlink, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DocEditorEvent::InsertHyperlink);
+    }
+
     fn on_escape(&mut self, _: &DocEscape, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {
             let head = self.selection.head;
@@ -1281,6 +1331,8 @@ impl gpui::Render for PlumeDocEditor {
             .on_action(cx.listener(Self::on_save_as))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_replace))
+            .on_action(cx.listener(Self::on_font_dialog))
+            .on_action(cx.listener(Self::on_hyperlink))
             .on_action(cx.listener(Self::on_escape))
             .child(DocInputHookElement {
                 editor: cx.entity(),
@@ -1348,7 +1400,7 @@ impl gpui::Element for DocInputHookElement {
     }
 }
 
-/// 统一 Word 段落 DirectWrite 渲染元素（消除静态态与编辑态分离，所有段落同源排版、零跳变、原生首行缩进、跨段选区高亮与实时光标）。
+/// 统一 Word 段落 DirectWrite 渲染元素（消除静态态与编辑态分离，所有段落同源排版、零跳变、原生首行缩进、荧光笔高亮、删除线、波浪下划线、跨段选区高亮与实时光标）。
 pub struct DocParagraphElement {
     pub editor: Entity<PlumeDocEditor>,
     pub para_index: usize,
@@ -1357,6 +1409,12 @@ pub struct DocParagraphElement {
     pub line_height: Pixels,
     pub text_align: TextAlign,
     pub first_indent_px: Pixels,
+    /// 可选荧光笔突出显示背景色（对应 OOXML `w:highlight`）。
+    pub highlight_bg: Option<Hsla>,
+    /// 可选自定义下划线线型（单线 / 双线 / 粗线 / 波浪线）。
+    pub underline_style: Option<UnderlineStyle>,
+    /// 可选删除线样式（单删除线 / 双删除线）。
+    pub strikethrough_style: Option<StrikethroughStyle>,
 }
 
 pub struct DocParaPrepaint {
@@ -1385,7 +1443,16 @@ impl gpui::Element for DocParagraphElement {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let inherited = window.text_style();
-        let style_for_measure = inherited.clone();
+        let mut style_for_measure = inherited.clone();
+        if let Some(ul) = self.underline_style {
+            style_for_measure.underline = Some(ul);
+        }
+        if let Some(st) = self.strikethrough_style {
+            style_for_measure.strikethrough = Some(st);
+        }
+        if let Some(bg) = self.highlight_bg {
+            style_for_measure.background_color = Some(bg);
+        }
         let text = self.text.clone();
         let font_size = self.font_size;
         let line_height = self.line_height;
@@ -1449,13 +1516,23 @@ impl gpui::Element for DocParagraphElement {
         let is_focused = editor_ref.focus_handle.is_focused(window);
 
         let width = bounds.size.width.max(px(32.0));
+        let mut paint_style = inherited.clone();
+        if let Some(ul) = self.underline_style {
+            paint_style.underline = Some(ul);
+        }
+        if let Some(st) = self.strikethrough_style {
+            paint_style.strikethrough = Some(st);
+        }
+        if let Some(bg) = self.highlight_bg {
+            paint_style.background_color = Some(bg);
+        }
         let (first_line, split_byte, rest_line) = if self.text.is_empty() {
             (None, 0, None)
         } else {
             let (fl, sb, rl) = shape_paragraph_with_indent_parts(
                 &self.text,
                 marked.as_ref(),
-                inherited,
+                &paint_style,
                 self.font_size,
                 width,
                 self.first_indent_px,
@@ -1584,11 +1661,27 @@ impl gpui::Element for DocParagraphElement {
                 point(bounds.left() + indent, bounds.top()),
                 size((bounds.size.width - indent).max(px(16.0)), lh),
             );
+            let _ = first.paint_background(
+                first_bounds.origin,
+                lh,
+                align,
+                Some(first_bounds),
+                window,
+                cx,
+            );
             let _ = first.paint(first_bounds.origin, lh, align, Some(first_bounds), window, cx);
             if let Some(ref rest) = prepaint.snapshot.rest_line {
                 let rest_bounds = Bounds::new(
                     point(bounds.left(), bounds.top() + lh),
                     size(bounds.size.width, (bounds.size.height - lh).max(lh)),
+                );
+                let _ = rest.paint_background(
+                    rest_bounds.origin,
+                    lh,
+                    align,
+                    Some(rest_bounds),
+                    window,
+                    cx,
                 );
                 let _ = rest.paint(rest_bounds.origin, lh, align, Some(rest_bounds), window, cx);
             }
@@ -1596,6 +1689,14 @@ impl gpui::Element for DocParagraphElement {
             let single_bounds = Bounds::new(
                 point(bounds.left() + indent, bounds.top()),
                 size((bounds.size.width - indent).max(px(16.0)), bounds.size.height),
+            );
+            let _ = wl.paint_background(
+                single_bounds.origin,
+                lh,
+                align,
+                Some(single_bounds),
+                window,
+                cx,
             );
             let _ = wl.paint(single_bounds.origin, lh, align, Some(single_bounds), window, cx);
         }
@@ -1618,7 +1719,7 @@ fn build_para_runs(
         len: text.len(),
         font: style.font(),
         color: style.color,
-        background_color: None,
+        background_color: style.background_color,
         underline: style.underline,
         strikethrough: style.strikethrough,
     };

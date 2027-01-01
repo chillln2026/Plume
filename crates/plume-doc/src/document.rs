@@ -212,6 +212,165 @@ impl Command<WordState> for EditTableCellCmd {
     }
 }
 
+/// 插入内嵌图片命令（支持原子 Ctrl+Z 撤销与 Ctrl+Y 重做，重做时复用已嵌入媒体关系零重复冗余）。
+#[derive(Debug)]
+struct InsertImageCmd {
+    after_para: usize,
+    create_new_para: bool,
+    target_para: usize,
+    bytes: Vec<u8>,
+    filename: String,
+    width_px: f32,
+    height_px: f32,
+    rel_id: Option<String>,
+    inserted_run_index: usize,
+    prev_align: Option<TextAlignKind>,
+}
+
+impl Command<WordState> for InsertImageCmd {
+    fn label(&self) -> &str {
+        "插入图片"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        let rel_id = match &self.rel_id {
+            Some(id) if target.has_image_rel(id) => id.clone(),
+            _ => {
+                let id = target.embed_image_bytes(&self.bytes, &self.filename)?;
+                self.rel_id = Some(id.clone());
+                id
+            }
+        };
+        if self.create_new_para {
+            self.target_para = target.insert_paragraph_after(self.after_para, "");
+            target.set_paragraph_alignment(self.target_para, TextAlignKind::Center);
+        } else {
+            self.target_para = self.after_para;
+            if self.prev_align.is_none() {
+                self.prev_align = target.paragraph_view(self.target_para).map(|p| p.alignment);
+            }
+            target.set_paragraph_alignment(self.target_para, TextAlignKind::Center);
+        }
+        self.inserted_run_index =
+            target.append_picture_run(self.target_para, &rel_id, self.width_px, self.height_px)?;
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        if self.create_new_para {
+            target.remove_paragraph(self.target_para);
+        } else {
+            let _ = target.remove_run_in_paragraph(self.target_para, self.inserted_run_index);
+            if let Some(align) = self.prev_align {
+                target.set_paragraph_alignment(self.target_para, align);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 调整图片显示尺寸命令（实时写回 OOXML EMU 尺寸，支持原子撤销/重做）。
+#[derive(Debug)]
+struct ResizeImageCmd {
+    rel_id: String,
+    old_width_px: f32,
+    old_height_px: f32,
+    new_width_px: f32,
+    new_height_px: f32,
+}
+
+impl Command<WordState> for ResizeImageCmd {
+    fn label(&self) -> &str {
+        "调整图片大小"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        target.resize_image_by_rel_id(&self.rel_id, self.new_width_px, self.new_height_px)?;
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        target.resize_image_by_rel_id(&self.rel_id, self.old_width_px, self.old_height_px)?;
+        Ok(())
+    }
+}
+
+/// 替换图片二进制内容与等比高度命令（支持原子撤销/重做）。
+#[derive(Debug)]
+struct ReplaceImageCmd {
+    rel_id: String,
+    old_bytes: Vec<u8>,
+    old_width_px: f32,
+    old_height_px: f32,
+    new_bytes: Vec<u8>,
+    new_width_px: f32,
+    new_height_px: f32,
+}
+
+impl Command<WordState> for ReplaceImageCmd {
+    fn label(&self) -> &str {
+        "替换图片"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        target.replace_image_by_rel_id(&self.rel_id, &self.new_bytes)?;
+        target.resize_image_by_rel_id(&self.rel_id, self.new_width_px, self.new_height_px)?;
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        target.replace_image_by_rel_id(&self.rel_id, &self.old_bytes)?;
+        target.resize_image_by_rel_id(&self.rel_id, self.old_width_px, self.old_height_px)?;
+        Ok(())
+    }
+}
+
+/// 删除段落内图片 Run 命令（撤销时优先复用仍存活的关系，若已被 `rdocx` 回收则自动重新嵌入原图字节与尺寸）。
+#[derive(Debug)]
+struct DeleteImageCmd {
+    para_index: usize,
+    run_index: usize,
+    rel_id: String,
+    bytes: Vec<u8>,
+    filename: String,
+    width_px: f32,
+    height_px: f32,
+    remove_empty_para: bool,
+    old_align: TextAlignKind,
+}
+
+impl Command<WordState> for DeleteImageCmd {
+    fn label(&self) -> &str {
+        "删除图片"
+    }
+
+    fn execute(&mut self, target: &mut WordState) -> Result<()> {
+        if self.remove_empty_para && target.paragraph_count() > 1 {
+            target.remove_paragraph(self.para_index);
+        } else {
+            target.remove_run_in_paragraph(self.para_index, self.run_index)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut WordState) -> Result<()> {
+        if self.remove_empty_para {
+            target.insert_paragraph_at(self.para_index, "");
+            target.set_paragraph_alignment(self.para_index, self.old_align);
+        }
+        if !target.has_image_rel(&self.rel_id) {
+            self.rel_id = target.embed_image_bytes(&self.bytes, &self.filename)?;
+        }
+        self.run_index = target.append_picture_run(
+            self.para_index,
+            &self.rel_id,
+            self.width_px,
+            self.height_px,
+        )?;
+        Ok(())
+    }
+}
+
 /// Word 文档控制器，封装 `rdocx` 状态、撤销重做栈、活动段落、页边距与按需懒分页窗口。
 pub struct WordDocument {
     /// 底层 Word 文档状态。
@@ -985,6 +1144,234 @@ impl WordDocument {
             }
         }
         ok
+    }
+
+    // ==================== 图片插入与交互式编辑 ====================
+
+    /// 计算当前页面的正文可用宽度（96 DPI 像素，供图片自适应排版与百分比预设使用）。
+    pub fn content_width_px(&self) -> f32 {
+        (self.page_width_px - self.page_margins.left_px - self.page_margins.right_px)
+            .clamp(220.0, 1200.0)
+    }
+
+    /// 在当前活动段落（空段直接放入；非空段在其下方自动新起居中图片段）插入图片并写入撤销栈，返回 `(para_idx, img_idx)`。
+    pub fn insert_image_at_active(
+        &mut self,
+        bytes: Vec<u8>,
+        filename: &str,
+    ) -> Result<(usize, usize)> {
+        let (nat_w, nat_h) = WordState::probe_image_dimensions_px(&bytes);
+        let max_w = (self.content_width_px() * 0.90).max(160.0);
+        let max_h = ((self.page_height_px
+            - self.page_margins.top_px
+            - self.page_margins.bottom_px)
+            * 0.65)
+            .max(180.0);
+        let scale = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
+        let width_px = (nat_w * scale).clamp(32.0, max_w).round();
+        let height_px = (nat_h * scale).clamp(32.0, max_h).round();
+
+        let p_count = self.state.paragraph_count();
+        let active = self.active_paragraph.min(p_count.saturating_sub(1));
+        let active_view = self.state.paragraph_view(active);
+        let create_new_para = active_view.as_ref().is_some_and(|v| {
+            !v.text.trim().is_empty() || !v.images.is_empty()
+        });
+        let target_para = if create_new_para { active + 1 } else { active };
+
+        let cmd = InsertImageCmd {
+            after_para: active,
+            create_new_para,
+            target_para,
+            bytes,
+            filename: filename.to_string(),
+            width_px,
+            height_px,
+            rel_id: None,
+            inserted_run_index: 0,
+            prev_align: None,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
+        let final_para = target_para.min(self.state.paragraph_count().saturating_sub(1));
+        self.active_paragraph = final_para;
+        let img_idx = self
+            .state
+            .paragraph_view(final_para)
+            .map(|p| p.images.len().saturating_sub(1))
+            .unwrap_or(0);
+        Ok((final_para, img_idx))
+    }
+
+    /// 精确修改指定段落中第 `img_index` 张图片的显示宽高（96 DPI 像素，支持 Ctrl+Z 撤销并持久化至 `.docx`）。
+    pub fn resize_image(
+        &mut self,
+        para_index: usize,
+        img_index: usize,
+        new_width_px: f32,
+        new_height_px: f32,
+    ) -> Result<()> {
+        let Some(para) = self.state.paragraph_view(para_index) else {
+            return Ok(());
+        };
+        let Some(im) = para.images.get(img_index) else {
+            return Ok(());
+        };
+        let max_w = self.content_width_px();
+        let nw = new_width_px.clamp(32.0, max_w).round();
+        let nh = new_height_px.clamp(24.0, 1100.0).round();
+        if (nw - im.width_px).abs() < 0.5 && (nh - im.height_px).abs() < 0.5 {
+            return Ok(());
+        }
+        let cmd = ResizeImageCmd {
+            rel_id: im.rel_id.clone(),
+            old_width_px: im.width_px,
+            old_height_px: im.height_px,
+            new_width_px: nw,
+            new_height_px: nh,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
+        Ok(())
+    }
+
+    /// 按比例因子缩放图片（锁定原始宽高比，例如 `1.15` 放大 / `0.85` 缩小）。
+    pub fn scale_image_by_factor(
+        &mut self,
+        para_index: usize,
+        img_index: usize,
+        factor: f32,
+    ) -> Result<()> {
+        let Some(im) = self
+            .state
+            .paragraph_view(para_index)
+            .and_then(|p| p.images.into_iter().nth(img_index))
+        else {
+            return Ok(());
+        };
+        let aspect = (im.height_px / im.width_px.max(1.0)).clamp(0.05, 20.0);
+        let max_w = self.content_width_px();
+        let nw = (im.width_px * factor).clamp(32.0, max_w);
+        let nh = (nw * aspect).clamp(24.0, 960.0);
+        let final_w = (nh / aspect).clamp(32.0, max_w);
+        self.resize_image(para_index, img_index, final_w, nh)
+    }
+
+    /// 将图片宽度设置为正文栏宽的指定比例（如 `0.25` / `0.5` / `0.75` / `1.0`，自动锁定纵横比）。
+    pub fn set_image_width_ratio(
+        &mut self,
+        para_index: usize,
+        img_index: usize,
+        ratio: f32,
+    ) -> Result<()> {
+        let Some(im) = self
+            .state
+            .paragraph_view(para_index)
+            .and_then(|p| p.images.into_iter().nth(img_index))
+        else {
+            return Ok(());
+        };
+        let aspect = (im.height_px / im.width_px.max(1.0)).clamp(0.05, 20.0);
+        let max_w = self.content_width_px();
+        let nw = (max_w * ratio.clamp(0.15, 1.0)).clamp(32.0, max_w);
+        let nh = (nw * aspect).clamp(24.0, 960.0);
+        self.resize_image(para_index, img_index, nw, nh)
+    }
+
+    /// 将图片恢复为自身原始像素尺寸（若超过页宽则等比收敛至页面正文宽）。
+    pub fn reset_image_original_size(
+        &mut self,
+        para_index: usize,
+        img_index: usize,
+    ) -> Result<()> {
+        let Some(im) = self
+            .state
+            .paragraph_view(para_index)
+            .and_then(|p| p.images.into_iter().nth(img_index))
+        else {
+            return Ok(());
+        };
+        let (nat_w, nat_h) = WordState::probe_image_dimensions_px(&im.bytes);
+        let max_w = self.content_width_px();
+        let scale = (max_w / nat_w.max(1.0)).min(1.0);
+        self.resize_image(para_index, img_index, nat_w * scale, nat_h * scale)
+    }
+
+    /// 设置图片所在段落的水平对齐方式（左对齐 / 居中 / 右对齐，可撤销）。
+    pub fn set_image_alignment(&mut self, para_index: usize, align: TextAlignKind) {
+        self.apply_to_para_span_labeled("设置图片对齐", (para_index, para_index), |st, idx| {
+            st.set_paragraph_alignment(idx, align);
+        });
+    }
+
+    /// 替换指定图片的内容（保持当前宽度并按新图纵横比自动适配高度，支持 Ctrl+Z 撤销）。
+    pub fn replace_image(
+        &mut self,
+        para_index: usize,
+        img_index: usize,
+        new_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let Some(im) = self
+            .state
+            .paragraph_view(para_index)
+            .and_then(|p| p.images.into_iter().nth(img_index))
+        else {
+            return Ok(());
+        };
+        let (nat_w, nat_h) = WordState::probe_image_dimensions_px(&new_bytes);
+        let aspect = (nat_h / nat_w.max(1.0)).clamp(0.05, 20.0);
+        let max_w = self.content_width_px();
+        let nw = im.width_px.clamp(32.0, max_w);
+        let nh = (nw * aspect).clamp(24.0, 960.0);
+
+        let cmd = ReplaceImageCmd {
+            rel_id: im.rel_id.clone(),
+            old_bytes: (*im.bytes).clone(),
+            old_width_px: im.width_px,
+            old_height_px: im.height_px,
+            new_bytes,
+            new_width_px: nw,
+            new_height_px: nh,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
+        Ok(())
+    }
+
+    /// 删除指定段落中的第 `img_index` 张图片（若该段无其它文字与图片且非末段，自动收拢空段；完整支持 Ctrl+Z 撤销）。
+    pub fn delete_image(&mut self, para_index: usize, img_index: usize) -> Result<bool> {
+        let Some(para) = self.state.paragraph_view(para_index) else {
+            return Ok(false);
+        };
+        let Some(im) = para.images.get(img_index) else {
+            return Ok(false);
+        };
+        let remove_empty_para =
+            para.text.trim().is_empty() && para.images.len() == 1 && self.state.paragraph_count() > 1;
+        let ext = match im.format {
+            crate::model::DocImageFormat::Png => "png",
+            crate::model::DocImageFormat::Jpeg => "jpg",
+            crate::model::DocImageFormat::Gif => "gif",
+            crate::model::DocImageFormat::Webp => "webp",
+            crate::model::DocImageFormat::Bmp => "bmp",
+            crate::model::DocImageFormat::Svg => "svg",
+            crate::model::DocImageFormat::Unknown => "png",
+        };
+        let cmd = DeleteImageCmd {
+            para_index,
+            run_index: im.run_index,
+            rel_id: im.rel_id.clone(),
+            bytes: (*im.bytes).clone(),
+            filename: format!("restored.{ext}"),
+            width_px: im.width_px,
+            height_px: im.height_px,
+            remove_empty_para,
+            old_align: para.alignment,
+        };
+        self.undo_stack.execute(Box::new(cmd), &mut self.state)?;
+        self.invalidate_layout_cache();
+        self.active_paragraph = para_index.min(self.state.paragraph_count().saturating_sub(1));
+        Ok(true)
     }
 
     // ==================== 查找与替换 ====================

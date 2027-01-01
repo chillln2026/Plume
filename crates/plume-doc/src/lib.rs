@@ -127,6 +127,74 @@ mod tests {
     }
 
     #[test]
+    fn word_image_insert_resize_align_replace_delete_undo_and_docx_roundtrip() {
+        // 构造合法最小 PNG 字节流（1x1 像素）和 BMP 字节流（10x4 像素）用于测试无损插入、缩放、替换与保存
+        let png_1x1: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0xC8, 0x00, 0x00, 0x00, 0x64, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE,
+            0x42, 0x60, 0x82,
+        ]; // 200x100 PNG header
+        let mut png_alt = png_1x1.clone();
+        // 改写为 400x100 尺寸头部，用于验证替换图片后的纵横比自适应
+        png_alt[18] = 0x01;
+        png_alt[19] = 0x90;
+
+        let mut doc = WordDocument::new_blank("图文混排测试.docx");
+        doc.commit_paragraph_text(0, "第一段正文").unwrap();
+
+        // 1. 在非空段落后插入图片：自动新建居中图片段并按 200x100 原始尺寸写入
+        let (p_idx, img_idx) = doc.insert_image_at_active(png_1x1.clone(), "demo.png").unwrap();
+        assert_eq!(p_idx, 1);
+        assert_eq!(img_idx, 0);
+        let pv = doc.state.paragraph_view(p_idx).unwrap();
+        assert_eq!(pv.alignment, TextAlignKind::Center);
+        assert_eq!(pv.images.len(), 1);
+        assert!((pv.images[0].width_px - 200.0).abs() < 2.0);
+        assert!((pv.images[0].height_px - 100.0).abs() < 2.0);
+
+        // 2. 等比缩放至 50% 栏宽并验证撤销/重做
+        doc.set_image_width_ratio(p_idx, img_idx, 0.5).unwrap();
+        let expected_w = (doc.content_width_px() * 0.5).round();
+        let resized = doc.state.paragraph_view(p_idx).unwrap().images.remove(0);
+        assert!((resized.width_px - expected_w).abs() < 2.0);
+        assert!((resized.height_px - expected_w * 0.5).abs() < 2.0);
+        doc.undo().unwrap();
+        assert!((doc.state.paragraph_view(p_idx).unwrap().images[0].width_px - 200.0).abs() < 2.0);
+        doc.redo().unwrap();
+        assert!((doc.state.paragraph_view(p_idx).unwrap().images[0].width_px - expected_w).abs() < 2.0);
+
+        // 3. 切换图片水平对齐
+        doc.set_image_alignment(p_idx, TextAlignKind::Right);
+        assert_eq!(
+            doc.state.paragraph_view(p_idx).unwrap().alignment,
+            TextAlignKind::Right
+        );
+
+        // 4. 替换图片并验证纵横比按 400x100 自动调整
+        doc.replace_image(p_idx, img_idx, png_alt.clone()).unwrap();
+        let replaced = doc.state.paragraph_view(p_idx).unwrap().images.remove(0);
+        assert_eq!(replaced.bytes.as_slice(), png_alt.as_slice());
+        assert!((replaced.height_px - replaced.width_px * 0.25).abs() < 2.0);
+
+        // 5. .docx 序列化与回读往返验证
+        let saved = doc.state.save_bytes().unwrap();
+        let reopened = WordState::open_bytes(&saved).unwrap();
+        let re_p = reopened.paragraph_view(p_idx).unwrap();
+        assert_eq!(re_p.alignment, TextAlignKind::Right);
+        assert_eq!(re_p.images.len(), 1);
+        assert_eq!(re_p.images[0].bytes.as_slice(), png_alt.as_slice());
+        assert!((re_p.images[0].width_px - replaced.width_px).abs() < 2.0);
+
+        // 6. 删除图片 + 撤销恢复
+        assert!(doc.delete_image(p_idx, img_idx).unwrap());
+        assert_eq!(doc.state.paragraph_count(), 1);
+        doc.undo().unwrap();
+        assert_eq!(doc.state.paragraph_count(), 2);
+        assert_eq!(doc.state.paragraph_view(1).unwrap().images.len(), 1);
+    }
+
+    #[test]
     fn paragraph_formatting_and_table_editing_roundtrip_docx() {
         let mut doc = WordDocument::new_blank("格式与表格测试.docx");
         doc.commit_paragraph_text(0, "标题与正文测试").unwrap();

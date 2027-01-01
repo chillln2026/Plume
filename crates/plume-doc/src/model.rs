@@ -608,6 +608,8 @@ pub struct DocImageView {
     pub id: u64,
     /// OOXML 图片关系 ID（如 `"rId7"`，供缩放、替换与删除图片精确定位）。
     pub rel_id: String,
+    /// 该图片所在段落内的 Run 索引（0 起始，用于精准删除图片 Run 而不误伤同段文字）。
+    pub run_index: usize,
     /// 目标逻辑渲染宽度（96 DPI 像素）。
     pub width_px: f32,
     /// 目标逻辑渲染高度（96 DPI 像素）。
@@ -2083,6 +2085,95 @@ impl WordState {
         self.inner.remove_content(slot)
     }
 
+    // ==================== 内嵌图片插入与编辑 ====================
+
+    /// 探测图片原始逻辑像素宽高（支持 PNG / JPEG / GIF / WebP / BMP，解析失败时兜底返回 `(320.0, 200.0)`）。
+    pub fn probe_image_dimensions_px(bytes: &[u8]) -> (f32, f32) {
+        if let Some(info) = oxml_media::probe(bytes)
+            && info.width_px > 0
+            && info.height_px > 0
+        {
+            return (info.width_px as f32, info.height_px as f32);
+        }
+        (320.0, 200.0)
+    }
+
+    /// 检查指定图片关系 ID 当前是否仍在包体中有效（用于撤销/重做时决定复用或重新嵌入）。
+    pub fn has_image_rel(&self, rel_id: &str) -> bool {
+        self.inner.image_data(rel_id).is_some()
+    }
+
+    /// 将原始图片字节嵌入 `.docx` 包体并返回分配的关系 ID（如 `"rId5"`）。
+    pub fn embed_image_bytes(&mut self, bytes: &[u8], filename: &str) -> PlumeResult<String> {
+        if DocImageFormat::sniff(bytes) == DocImageFormat::Unknown {
+            return Err(PlumeError::Document(
+                "不支持的图片格式（仅支持 PNG / JPEG / GIF / WebP / BMP）".to_string(),
+            ));
+        }
+        Ok(self.inner.embed_image(bytes, filename))
+    }
+
+    /// 使用已嵌入的关系 ID 在指定段落末尾追加内嵌图片 Run，返回追加后的 Run 索引。
+    pub fn append_picture_run(
+        &mut self,
+        para_index: usize,
+        rel_id: &str,
+        width_px: f32,
+        height_px: f32,
+    ) -> PlumeResult<usize> {
+        let w_pt = (width_px.clamp(16.0, 1400.0) * 0.75) as f64;
+        let h_pt = (height_px.clamp(16.0, 1400.0) * 0.75) as f64;
+        let mut para = self
+            .inner
+            .paragraph_mut(para_index)
+            .ok_or_else(|| PlumeError::Document(format!("段落 #{para_index} 不存在")))?;
+        let run_idx = para.run_count();
+        let mut run = para.add_run("");
+        run.add_picture(rel_id, RdocxLength::pt(w_pt), RdocxLength::pt(h_pt));
+        Ok(run_idx)
+    }
+
+    /// 修改指定关系 ID 对应图片的显示尺寸（96 DPI 像素 -> OOXML EMU，持久化至 `.docx`）。
+    pub fn resize_image_by_rel_id(
+        &mut self,
+        rel_id: &str,
+        width_px: f32,
+        height_px: f32,
+    ) -> PlumeResult<()> {
+        let w_pt = (width_px.clamp(16.0, 1400.0) * 0.75) as f64;
+        let h_pt = (height_px.clamp(16.0, 1400.0) * 0.75) as f64;
+        self.inner
+            .set_picture_size(rel_id, RdocxLength::pt(w_pt), RdocxLength::pt(h_pt))
+            .map(|_| ())
+            .map_err(|e| PlumeError::Document(format!("调整图片尺寸失败: {e}")))
+    }
+
+    /// 替换指定关系 ID 对应的底层图片二进制数据，保持原关系与文档内位置不变。
+    pub fn replace_image_by_rel_id(&mut self, rel_id: &str, new_bytes: &[u8]) -> PlumeResult<()> {
+        if DocImageFormat::sniff(new_bytes) == DocImageFormat::Unknown {
+            return Err(PlumeError::Document(
+                "不支持的图片格式（仅支持 PNG / JPEG / GIF / WebP / BMP）".to_string(),
+            ));
+        }
+        self.inner
+            .replace_image(rel_id, new_bytes)
+            .map_err(|e| PlumeError::Document(format!("替换图片失败: {e}")))
+    }
+
+    /// 删除指定段落中的指定索引 Run（用于删除图片 Run 而不破坏同段其它文本）。
+    pub fn remove_run_in_paragraph(
+        &mut self,
+        para_index: usize,
+        run_index: usize,
+    ) -> PlumeResult<()> {
+        let mut para = self
+            .inner
+            .paragraph_mut(para_index)
+            .ok_or_else(|| PlumeError::Document(format!("段落 #{para_index} 不存在")))?;
+        para.remove_run(run_index)
+            .map_err(|e| PlumeError::Document(format!("删除图片 Run 失败: {e}")))
+    }
+
     // ==================== 查找与替换 ====================
 
     /// 在所有段落中检索目标关键字，返回全部命中位置。
@@ -3060,7 +3151,7 @@ fn build_paragraph_view(
     let mut inline_break_before = false;
     let mut inline_break_after = false;
 
-    for r in p.runs() {
+    for (run_idx, r) in p.runs().enumerate() {
         let mut run_has_text = false;
         for item in r.items() {
             match item {
@@ -3102,6 +3193,7 @@ fn build_paragraph_view(
                         images.push(DocImageView {
                             id: img_id,
                             rel_id: rel_id.to_string(),
+                            run_index: run_idx,
                             width_px: w_px,
                             height_px: h_px,
                             alt_text,
@@ -3544,6 +3636,7 @@ fn build_table_view(
                                     cell_images.push(DocImageView {
                                         id: img_id,
                                         rel_id: rel_id.to_string(),
+                                        run_index: 0,
                                         width_px: w_px,
                                         height_px: h_px,
                                         alt_text: d.description().unwrap_or("").to_string(),
@@ -3759,6 +3852,7 @@ fn build_floating_box_from_anchor(
             image = Some(DocImageView {
                 id: img_id,
                 rel_id: fill_rel.clone(),
+                run_index: 0,
                 width_px,
                 height_px,
                 alt_text: anchor.name.clone().unwrap_or_default(),
@@ -3802,6 +3896,7 @@ fn build_floating_box_from_anchor(
         image = Some(DocImageView {
             id: img_id,
             rel_id: anchor.embed_id.clone(),
+            run_index: 0,
             width_px,
             height_px,
             alt_text: anchor
@@ -4129,6 +4224,7 @@ fn extract_drawing_image(
     Some(DocImageView {
         id: img_id,
         rel_id: rel_id.to_string(),
+        run_index: 0,
         width_px,
         height_px,
         alt_text: alt.to_string(),

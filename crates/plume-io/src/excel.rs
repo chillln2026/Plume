@@ -66,8 +66,11 @@ impl LegacySpreadsheetImporter for CalamineImporter {
                         Data::String(s) => ImportedCellValue::Text(s.clone()),
                         Data::Bool(b) => ImportedCellValue::Bool(*b),
                         Data::DateTime(dt) => ImportedCellValue::DateTime(dt.as_f64()),
-                        Data::DateTimeIso(s) | Data::DurationIso(s) => {
-                            ImportedCellValue::Text(s.clone())
+                        Data::DateTimeIso(s) => {
+                            ImportedCellValue::Text(format_ods_iso_datetime(s))
+                        }
+                        Data::DurationIso(s) => {
+                            ImportedCellValue::Text(format_ods_iso_duration(s))
                         }
                         Data::Error(err) => ImportedCellValue::Error(format!("{err:?}")),
                     };
@@ -260,6 +263,99 @@ fn extract_ods_merges(path: &Path) -> Option<FxHashMap<String, Vec<ImportedMerge
         }
     }
     Some(result)
+}
+
+/// 将 ODS ISO-8601 日期时间字符串（如 `2021-01-01T10:10:10`）转为更符合表格习惯的 `2021-01-01 10:10:10`。
+fn format_ods_iso_datetime(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some((date_part, time_part)) = s.split_once('T') {
+        let time_clean = time_part.trim_end_matches('Z');
+        if !date_part.is_empty() && !time_clean.is_empty() {
+            return format!("{date_part} {time_clean}");
+        }
+    }
+    s.to_string()
+}
+
+/// 将 ODS ISO-8601 时长字符串（如 `PT10H10M10S`、`PT10H10M10.123456S`、`P1DT2H3M4S`）转为 Excel/WPS 标准时间格式 `10:10:10`。
+fn format_ods_iso_duration(raw: &str) -> String {
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, s)
+    };
+    let Some(body) = rest.strip_prefix('P') else {
+        return s.to_string();
+    };
+    let (date_part, time_part) = match body.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (body, ""),
+    };
+
+    let mut days: u64 = 0;
+    let mut num_buf = String::new();
+    for ch in date_part.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else {
+            if ch == 'D'
+                && let Ok(v) = num_buf.parse::<u64>()
+            {
+                days = v;
+            }
+            num_buf.clear();
+        }
+    }
+
+    let mut hours: u64 = 0;
+    let mut mins: u64 = 0;
+    let mut secs: f64 = 0.0;
+    let mut has_time = false;
+    num_buf.clear();
+    for ch in time_part.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num_buf.push(ch);
+        } else {
+            match ch {
+                'H' => {
+                    if let Ok(v) = num_buf.parse::<u64>() {
+                        hours = v;
+                        has_time = true;
+                    }
+                }
+                'M' => {
+                    if let Ok(v) = num_buf.parse::<u64>() {
+                        mins = v;
+                        has_time = true;
+                    }
+                }
+                'S' => {
+                    if let Ok(v) = num_buf.parse::<f64>() {
+                        secs = v;
+                        has_time = true;
+                    }
+                }
+                _ => {}
+            }
+            num_buf.clear();
+        }
+    }
+
+    if !has_time && days == 0 {
+        return s.to_string();
+    }
+    let total_hours = days.saturating_mul(24).saturating_add(hours);
+    let sec_int = secs.trunc() as u64;
+    let frac = (secs - secs.trunc()).abs();
+    let sign = if neg { "-" } else { "" };
+    if frac > 1e-4 {
+        let frac_str = format!("{frac:.2}");
+        let frac_digits = frac_str.strip_prefix("0.").unwrap_or("00");
+        format!("{sign}{total_hours:02}:{mins:02}:{sec_int:02}.{frac_digits}")
+    } else {
+        format!("{sign}{total_hours:02}:{mins:02}:{sec_int:02}")
+    }
 }
 
 /// 清洗旧版 `.xls` BIFF8 与 `.ods` OpenFormula 公式语法，转换为标准 Excel 公式表达式。

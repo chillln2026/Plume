@@ -11,9 +11,10 @@ use gpui::{
 };
 use plume_core::{BorderLineStyle, ColorRgb};
 use plume_doc::{
-    DocFloatingBox, DocFontSettings, DocHighlightColor, DocImageFormat, DocImageView, DocPage,
-    DocUnderlineKind, FindMatch, PageBlock, PageMargins, PageSetup, ParagraphView, TableCellView,
-    TableView, TextAlignKind, WordDocument, compute_word_line_height_px,
+    DocFloatingBox, DocFontSettings, DocHeaderFooterView, DocHighlightColor, DocImageFormat,
+    DocImageView, DocNoteItem, DocPage, DocUnderlineKind, FindMatch, PageBlock, PageMargins,
+    PageSetup, ParagraphView, TableCellView, TableView, TextAlignKind, WordDocument,
+    compute_word_line_height_px,
 };
 use rustc_hash::FxHashMap;
 
@@ -279,9 +280,9 @@ pub fn render_doc_canvas(
     let layout = doc.layout_pages();
     let active_table = doc.active_table;
     let total_pages = layout.estimated_total_pages;
-    let header_text = doc.header_text();
-    let footer_text = doc.footer_text();
-    let notes = doc.notes();
+    let header_view = doc.header_view();
+    let footer_view = doc.footer_view();
+    let doc_notes = doc.doc_notes();
     let floating_boxes = doc.floating_boxes();
     let rendered_page_count = layout.pages.len();
 
@@ -299,7 +300,7 @@ pub fn render_doc_canvas(
         .gap(px(20.0 * zoom));
 
     for (page_idx, page) in layout.pages.iter().enumerate() {
-        let show_notes = !notes.is_empty() && page_idx + 1 == rendered_page_count;
+        let show_notes = !doc_notes.is_empty() && page_idx + 1 == rendered_page_count;
         pages_stack = pages_stack.child(render_single_a4_page(
             page,
             total_pages,
@@ -307,9 +308,9 @@ pub fn render_doc_canvas(
             zoom,
             active_table,
             theme,
-            header_text,
-            footer_text,
-            if show_notes { notes } else { &[] },
+            header_view,
+            footer_view,
+            if show_notes { doc_notes } else { &[] },
             if page.page_number == 1 {
                 &floating_boxes
             } else {
@@ -559,6 +560,29 @@ fn render_blocks_column(
                     } else {
                         block_wrap = block_wrap.child(para_el);
                     }
+                    // 若段落内含脚注/尾注引用标记（如 `i,ii` 或 `1`），在不破坏可编辑文本偏移的前提下于旁侧呈现清晰上标
+                    if !para.note_ref_markers.is_empty() {
+                        let ref_label = para.note_ref_markers.join(",");
+                        let est_x = if para.text.is_empty() {
+                            4.0 * zoom
+                        } else {
+                            let base_pt =
+                                (para.font_size_tenth_pt as f32 / 10.0).clamp(5.0, 72.0);
+                            let px_per_ch = base_pt * (96.0 / 72.0) * zoom * 0.56;
+                            (para.text.chars().count() as f32 * px_per_ch + 2.0)
+                                .min((col_avail_w - 24.0).max(0.0))
+                        };
+                        block_wrap = block_wrap.child(
+                            div()
+                                .absolute()
+                                .top(px(space_before_px))
+                                .left(px(left_indent_px + est_x))
+                                .text_size(px((8.5 * zoom).clamp(7.0, 12.0)))
+                                .line_height(px((10.0 * zoom).clamp(8.0, 14.0)))
+                                .text_color(theme.text_primary)
+                                .child(ref_label),
+                        );
+                    }
                 }
 
                 // 渲染段落内嵌或锚定的图片（支持单击选中、四角控制点、悬浮编辑工具条与右键菜单）
@@ -723,6 +747,68 @@ fn render_blocks_column(
                         .whitespace_normal()
                         .child(text.clone()),
                 );
+            }
+            PageBlock::ContentControl { paragraphs, .. } => {
+                let mut sdt_box = div().w_full().flex().flex_col();
+                for sp in paragraphs {
+                    let sp_before = sp.space_before_pt * pt_to_px;
+                    let sp_after = sp.space_after_pt * pt_to_px;
+                    let base_pt = (sp.font_size_tenth_pt as f32 / 10.0).clamp(8.0, 36.0);
+                    let font_px = (base_pt * pt_to_px).clamp(9.0, 44.0);
+                    let line_h = (font_px * 1.32).max(font_px + 2.0);
+                    let ink = theme.adapt_ink_color(sp.text_color, false);
+
+                    // 自动目录（TOC）含制表符的行按「左标题 + 点状引导线 + 右页码」排布，高度还原 WPS 目录样式
+                    if let Some((left_part, right_part)) = sp.text.rsplit_once('\t') {
+                        let left_str = left_part.replace('\t', " ").trim().to_string();
+                        let right_str = right_part.trim().to_string();
+                        let mut toc_row = div()
+                            .w_full()
+                            .pt(px(sp_before))
+                            .pb(px(sp_after))
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(4.0 * zoom))
+                            .font_family(sp.font_family.clone())
+                            .text_size(px(font_px))
+                            .line_height(px(line_h))
+                            .text_color(ink)
+                            .child(div().flex_shrink_0().child(left_str))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(16.0))
+                                    .h(px(1.0))
+                                    .mb(px(3.0 * zoom))
+                                    .border_b_1()
+                                    .border_color(theme.text_muted),
+                            )
+                            .child(div().flex_shrink_0().child(right_str));
+                        if sp.bold {
+                            toc_row = toc_row.font_weight(FontWeight::BOLD);
+                        }
+                        sdt_box = sdt_box.child(toc_row);
+                    } else if !sp.text.trim().is_empty() {
+                        let mut p_div = div()
+                            .w_full()
+                            .pt(px(sp_before))
+                            .pb(px(sp_after))
+                            .font_family(sp.font_family.clone())
+                            .text_size(px(font_px))
+                            .line_height(px(line_h))
+                            .text_color(ink)
+                            .child(sp.text.clone());
+                        if sp.bold {
+                            p_div = p_div.font_weight(FontWeight::BOLD);
+                        }
+                        if sp.italic {
+                            p_div = p_div.italic();
+                        }
+                        sdt_box = sdt_box.child(p_div);
+                    }
+                }
+                col = col.child(sdt_box);
             }
         }
     }
@@ -1180,9 +1266,9 @@ fn render_single_a4_page(
     zoom: f32,
     active_table: Option<usize>,
     theme: OfficeTheme,
-    header_text: Option<&str>,
-    footer_text: Option<&str>,
-    notes: &[(i32, String)],
+    header_view: Option<&DocHeaderFooterView>,
+    footer_view: Option<&DocHeaderFooterView>,
+    doc_notes: &[DocNoteItem],
     floating_boxes: &[DocFloatingBox],
     opts: &DocCanvasOptions<'_>,
     focused_match_para: Option<usize>,
@@ -1249,6 +1335,8 @@ fn render_single_a4_page(
             focused_match_para,
             on_action,
         )
+        .flex_none()
+        .w_full()
         .into_any_element()
     };
 
@@ -1258,6 +1346,7 @@ fn render_single_a4_page(
             && b.height_px >= setup.height_px * 0.85
     });
 
+    let footer_text = footer_view.and_then(|f| f.text.as_deref());
     let footer_display = footer_text.map(str::to_string).or_else(|| {
         (!has_full_page_bg).then(|| format!("— 第 {} / {} 页 —", page.page_number, total_pages))
     });
@@ -1297,9 +1386,62 @@ fn render_single_a4_page(
             .child(crop_mark_corner(false, false, margins, zoom, theme));
     }
 
-    if let Some(hdr) = header_text {
-        page_div = page_div.child(
-            div()
+    // 页眉：含图片时在流式顶栏按真实对齐与尺寸横排（避免遮挡正文），纯文本时绝对定位于上页边距区并遵循左/中/右对齐
+    if let Some(hdr) = header_view {
+        if !hdr.images.is_empty() {
+            let mut hdr_flow = div()
+                .w_full()
+                .mt(px(-(pad_t * 0.55).min(42.0 * zoom)))
+                .mb(px(6.0 * zoom))
+                .flex()
+                .flex_col()
+                .gap(px(4.0 * zoom));
+            let mut img_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0 * zoom));
+            img_row = match hdr.alignment {
+                TextAlignKind::Center => img_row.justify_center(),
+                TextAlignKind::Right => img_row.justify_end(),
+                _ => img_row.justify_start(),
+            };
+            let per_img_max_w = (body_w / hdr.images.len().min(3) as f32 - 8.0).max(48.0);
+            for im in &hdr.images {
+                if let Some(arc_img) = resolve_gpui_image(im) {
+                    let raw_w = im.width_px * zoom;
+                    let raw_h = im.height_px * zoom;
+                    let scale = (per_img_max_w / raw_w.max(1.0))
+                        .min((120.0 * zoom) / raw_h.max(1.0))
+                        .min(1.0);
+                    img_row = img_row.child(
+                        img(arc_img)
+                            .w(px((raw_w * scale).max(16.0)))
+                            .h(px((raw_h * scale).max(12.0)))
+                            .object_fit(ObjectFit::Contain),
+                    );
+                }
+            }
+            hdr_flow = hdr_flow.child(img_row);
+            if let Some(ref txt) = hdr.text {
+                let mut t_row = div()
+                    .w_full()
+                    .flex()
+                    .text_size(px((9.5 * zoom).clamp(8.0, 12.5)))
+                    .text_color(theme.text_muted)
+                    .child(txt.clone());
+                t_row = match hdr.alignment {
+                    TextAlignKind::Center => t_row.justify_center(),
+                    TextAlignKind::Right => t_row.justify_end(),
+                    _ => t_row.justify_start(),
+                };
+                hdr_flow = hdr_flow.child(t_row);
+            }
+            page_div = page_div.child(hdr_flow);
+        } else if let Some(ref txt) = hdr.text {
+            let mut hdr_abs = div()
                 .absolute()
                 .top(px((pad_t * 0.32).clamp(6.0, 28.0)))
                 .left(px(pad_l))
@@ -1308,42 +1450,108 @@ fn render_single_a4_page(
                 .border_b_1()
                 .border_color(theme.border_subtle)
                 .flex()
-                .justify_center()
                 .overflow_hidden()
                 .text_size(px((9.5 * zoom).clamp(8.0, 12.5)))
                 .text_color(theme.text_muted)
-                .child(hdr.to_string()),
-        );
+                .child(txt.clone());
+            hdr_abs = match hdr.alignment {
+                TextAlignKind::Center => hdr_abs.justify_center(),
+                TextAlignKind::Right => hdr_abs.justify_end(),
+                _ => hdr_abs.justify_start(),
+            };
+            page_div = page_div.child(hdr_abs);
+        }
     }
 
-    page_div = page_div.child(
-        div()
-            .w_full()
-            .flex_1()
-            .child(body_content),
-    );
+    let endnotes: Vec<&DocNoteItem> = doc_notes.iter().filter(|n| n.is_endnote).collect();
+    let footnotes: Vec<&DocNoteItem> = doc_notes.iter().filter(|n| !n.is_endnote).collect();
 
-    if !notes.is_empty() {
-        let mut notes_box = div()
+    let mut body_wrap = div().w_full().flex_1().flex().flex_col().child(body_content);
+    // 尾注紧随正文末尾展示（复刻 Word/WPS 短横线 + 罗马标号样式，如 01_tiny_endnotes.docx）
+    if !endnotes.is_empty() {
+        let mut en_box = div()
             .w_full()
-            .mt(px(8.0 * zoom))
-            .pt(px(6.0 * zoom))
-            .border_t_1()
-            .border_color(theme.border_subtle)
+            .mt(px(10.0 * zoom))
             .flex()
             .flex_col()
-            .gap(px(2.0 * zoom));
-        for (nid, ntxt) in notes.iter().take(12) {
-            notes_box = notes_box.child(
+            .gap(px(2.0 * zoom))
+            .child(
                 div()
-                    .text_size(px((9.5 * zoom).clamp(8.0, 12.5)))
-                    .line_height(px((14.0 * zoom).clamp(11.0, 19.0)))
-                    .text_color(theme.text_secondary)
-                    .whitespace_normal()
-                    .child(format!("[{nid}] {ntxt}")),
+                    .w(px((190.0 * zoom).min(body_w * 0.42)))
+                    .h(px(1.0))
+                    .mb(px(4.0 * zoom))
+                    .bg(theme.text_secondary),
+            );
+        for n in endnotes.iter().take(12) {
+            en_box = en_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(3.0 * zoom))
+                    .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+                    .line_height(px((15.0 * zoom).clamp(12.0, 20.0)))
+                    .text_color(theme.text_primary)
+                    .child(
+                        div()
+                            .text_size(px((8.5 * zoom).clamp(7.0, 11.0)))
+                            .child(n.marker.clone()),
+                    )
+                    .child(div().flex_1().whitespace_normal().child(n.text.clone())),
             );
         }
-        page_div = page_div.child(notes_box);
+        body_wrap = body_wrap.child(en_box);
+    }
+
+    page_div = page_div.child(body_wrap);
+
+    // 脚注固定锚定在页面底部正文区下缘（复刻 Word/WPS 短分隔线 + 上标编号 + 超链接蓝字下划线）
+    if !footnotes.is_empty() {
+        let link_color = theme.adapt_ink_color(Some(ColorRgb::from_u32_rgb(0x1D4ED8)), false);
+        let mut fn_box = div()
+            .w_full()
+            .mt(px(8.0 * zoom))
+            .flex()
+            .flex_col()
+            .gap(px(2.0 * zoom))
+            .child(
+                div()
+                    .w(px((190.0 * zoom).min(body_w * 0.42)))
+                    .h(px(1.0))
+                    .mb(px(4.0 * zoom))
+                    .bg(theme.text_secondary),
+            );
+        for n in footnotes.iter().take(12) {
+            let mut txt_div = div()
+                .flex_1()
+                .whitespace_normal()
+                .text_color(if n.has_hyperlink {
+                    link_color
+                } else {
+                    theme.text_secondary.into()
+                })
+                .child(n.text.clone());
+            if n.has_hyperlink {
+                txt_div = txt_div.underline();
+            }
+            fn_box = fn_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(3.0 * zoom))
+                    .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+                    .line_height(px((15.0 * zoom).clamp(12.0, 20.0)))
+                    .child(
+                        div()
+                            .text_size(px((8.5 * zoom).clamp(7.0, 11.0)))
+                            .text_color(theme.text_secondary)
+                            .child(n.marker.clone()),
+                    )
+                    .child(txt_div),
+            );
+        }
+        page_div = page_div.child(fn_box);
     }
 
     // 前景浮动对象（装饰边框形状与绝对定位富文本文本框）按 OOXML `relativeHeight` Z 轴顺序叠置于页面之上
@@ -1357,19 +1565,22 @@ fn render_single_a4_page(
     }
 
     if let Some(footer_str) = footer_display {
-        page_div = page_div.child(
-            div()
-                .absolute()
-                .bottom(px((margins.bottom_px * zoom * 0.32).clamp(6.0, 26.0)))
-                .left(px(pad_l))
-                .right(px(pad_r))
-                .flex()
-                .justify_center()
-                .overflow_hidden()
-                .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
-                .text_color(theme.text_muted)
-                .child(footer_str),
-        );
+        let mut ftr_abs = div()
+            .absolute()
+            .bottom(px((margins.bottom_px * zoom * 0.32).clamp(6.0, 26.0)))
+            .left(px(pad_l))
+            .right(px(pad_r))
+            .flex()
+            .overflow_hidden()
+            .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+            .text_color(theme.text_muted)
+            .child(footer_str);
+        ftr_abs = match footer_view.map(|f| f.alignment).unwrap_or(TextAlignKind::Center) {
+            TextAlignKind::Left => ftr_abs.justify_start(),
+            TextAlignKind::Right => ftr_abs.justify_end(),
+            _ => ftr_abs.justify_center(),
+        };
+        page_div = page_div.child(ftr_abs);
     }
 
     page_div
@@ -1853,11 +2064,25 @@ fn render_embedded_table(
         );
 
     let default_cell_style = TableCellView::default();
+    let outer_border_color: Hsla = table
+        .cell_styles
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|c| {
+            c.borders
+                .top
+                .color
+                .or(c.borders.left.color)
+                .or(c.borders.bottom.color)
+                .or(c.borders.right.color)
+        })
+        .map(color_rgb_to_hsla)
+        .unwrap_or_else(|| theme.border_subtle.into());
     let mut grid = div()
         .w_full()
         .when(is_active, |d| d.border_1().border_color(theme.accent))
         .when(!is_active && table.has_explicit_borders, |d| {
-            d.border_1().border_color(theme.border_subtle)
+            d.border_1().border_color(outer_border_color)
         })
         .overflow_hidden()
         .flex()
@@ -1905,14 +2130,14 @@ fn render_embedded_table(
                 .flex_shrink(1.0)
                 .flex_basis(px(0.0))
                 .min_w_0()
-                .min_h(px(16.0 * zoom))
-                .px(px(4.0 * zoom))
-                .py(px(1.5 * zoom))
+                .min_h(px(14.0 * zoom))
+                .px(px(3.5 * zoom))
+                .py(px(1.0 * zoom))
                 .flex()
                 .flex_col()
                 .justify_center()
                 .text_size(px(font_px))
-                .line_height(px(font_px * 1.28))
+                .line_height(px(font_px * 1.18))
                 .text_color(text_color);
 
             if cell_st.bold {

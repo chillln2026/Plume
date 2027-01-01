@@ -1646,7 +1646,11 @@ impl gpui::Element for DocParagraphElement {
                     };
                 }
 
-                let total_h = if justify || needs_mixed_size_layout(&runs, font_size) {
+                let total_h = if justify
+                    || text.contains('\n')
+                    || text.contains('\r')
+                    || needs_mixed_size_layout(&runs, font_size)
+                {
                     let mixed = shape_mixed_lines(
                         &text,
                         &runs,
@@ -1707,7 +1711,11 @@ impl gpui::Element for DocParagraphElement {
         let width = bounds.size.width.max(px(32.0));
         let (first_line, split_byte, rest_line, mixed_lines) = if self.text.is_empty() {
             (None, 0, None, None)
-        } else if self.justify || needs_mixed_size_layout(&self.runs, self.font_size) {
+        } else if self.justify
+            || self.text.contains('\n')
+            || self.text.contains('\r')
+            || needs_mixed_size_layout(&self.runs, self.font_size)
+        {
             let mixed = shape_mixed_lines(
                 &self.text,
                 &self.runs,
@@ -2497,7 +2505,23 @@ fn shape_mixed_lines(
                 }
             }
             if forced_break {
-                finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+                if cur_segments.is_empty() {
+                    let y_top = running_y;
+                    running_y += base_line_height;
+                    lines.push(MixedVisualLine {
+                        byte_start: abs_e,
+                        byte_end: abs_e,
+                        y_top,
+                        line_height: base_line_height,
+                        max_ascent: base_font_size * 0.8,
+                        max_descent: base_font_size * 0.2,
+                        total_width: px(0.0),
+                        is_first_line: lines.is_empty(),
+                        segments: Vec::new(),
+                    });
+                } else {
+                    finalize_line(&mut cur_segments, &mut lines, &mut running_y);
+                }
                 cur_x = px(0.0);
             }
         }

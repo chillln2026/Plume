@@ -2394,7 +2394,7 @@ fn shape_mixed_lines(
                 {
                     wb = prev_char_boundary(rem_slice, wb);
                 }
-                if wb > 0 {
+                if wb > 0 || !cur_segments.is_empty() {
                     cut = wb;
                 }
             }

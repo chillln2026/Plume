@@ -1,8 +1,8 @@
 //! 区域 3 / 4 / 7：快捷工具栏、下置文档标签栏、上下文栏（公式栏 / 水平标尺）、工作表切换栏与底部状态栏。
 
 use gpui::{
-    AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px,
-    rgb,
+    AnyElement, Context, Focusable, FontWeight, MouseButton, MouseDownEvent, ScrollDelta,
+    ScrollEvent, div, point, prelude::*, px, rgb,
 };
 
 use crate::doc_canvas::render_horizontal_ruler;
@@ -21,61 +21,80 @@ impl PlumeWorkspace {
         let can_undo = self.current_tab().is_some_and(DocumentTab::can_undo);
         let can_redo = self.current_tab().is_some_and(DocumentTab::can_redo);
         let home_active = self.active_tab.is_none();
+        let tab_count = self.tabs.len();
 
-        let mut tabs_row = div()
+        // 固定在左侧的「首页」标签（不可关闭，永不随多文档标签滚动移出视口）
+        let home_tab = div()
+            .id("doc-tab-home")
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(10.0))
+            .rounded_t(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .when(home_active, |d| {
+                d.bg(theme.surface_white)
+                    .border_t_2()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme.accent)
+                    .text_color(theme.text_primary)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!home_active, |d| {
+                d.bg(theme.subtle_panel_bg)
+                    .text_color(theme.text_secondary)
+                    .hover(move |s| s.bg(theme.hover_bg))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    w.prevent_default();
+                    this.switch_to_home(w, cx);
+                }),
+            )
+            .child(lucide_icon(
+                LucideIcon::Home,
+                12.5,
+                if home_active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                },
+            ))
+            .child(div().text_size(px(11.5)).whitespace_nowrap().child("首页"));
+
+        // 中部可水平滚动的文档标签轨道（支持鼠标垂直滚轮自动转横向滚动、左右箭头与打开自动定位）
+        let mut doc_tabs_strip = div()
+            .id("doc-tabs-scroll-strip")
             .flex_1()
+            .min_w_0()
             .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.doc_tabs_scroll)
             .flex()
             .flex_row()
             .items_end()
             .gap(px(3.0))
-            .overflow_hidden()
-            .when(!home_active, |d| d.pl_2());
-
-        // 最左侧固定「首页」标签（不可关闭，随时可一键返回新建/打开/最近文档工作台）
-        tabs_row = tabs_row.child(
-            div()
-                .id("doc-tab-home")
-                .h(px(24.0))
-                .px(px(10.0))
-                .rounded_t(px(4.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .when(home_active, |d| {
-                    d.bg(theme.surface_white)
-                        .border_t_2()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(theme.accent)
-                        .text_color(theme.text_primary)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!home_active, |d| {
-                    d.bg(theme.subtle_panel_bg)
-                        .text_color(theme.text_secondary)
-                        .hover(move |s| s.bg(theme.hover_bg))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, w, cx| {
-                        w.prevent_default();
-                        this.switch_to_home(w, cx);
-                    }),
-                )
-                .child(lucide_icon(
-                    LucideIcon::Home,
-                    12.5,
-                    if home_active {
-                        theme.accent
-                    } else {
-                        theme.text_secondary
-                    },
-                ))
-                .child(div().text_size(px(11.5)).child("首页")),
-        );
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+                    ScrollDelta::Lines(pt) => (pt.x * 56.0, pt.y * 56.0),
+                };
+                let step = if dx.abs() > 0.1 { dx } else { dy };
+                if step.abs() > 0.01 {
+                    let cur = this.doc_tabs_scroll.offset();
+                    let max_x = f32::from(this.doc_tabs_scroll.max_offset().x).max(0.0);
+                    let next_x = (f32::from(cur.x) + step).clamp(-max_x, 0.0);
+                    this.doc_tabs_scroll.set_offset(point(px(next_x), px(0.0)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }));
 
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = self.active_tab == Some(idx);
@@ -110,15 +129,18 @@ impl PlumeWorkspace {
 
             let tab_el = div()
                 .id(("doc-tab", idx))
+                .flex_shrink_0()
                 .h(px(24.0))
-                .max_w(px(210.0))
+                .min_w(px(96.0))
+                .max_w(px(196.0))
                 .px(px(8.0))
                 .rounded_t(px(4.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .cursor_pointer()
+                .overflow_hidden()
                 .when(active, |d| {
                     d.bg(theme.surface_white)
                         .border_t_2()
@@ -137,16 +159,28 @@ impl PlumeWorkspace {
                     MouseButton::Left,
                     cx.listener(move |this, _, w, cx| this.switch_tab(idx, w, cx)),
                 )
-                .child(lucide_icon(badge_icon, 13.0, badge_color))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(lucide_icon(badge_icon, 13.0, badge_color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
                         .child(label),
                 )
                 .child(
                     div()
                         .id(("doc-tab-close", idx))
+                        .flex_shrink_0()
                         .w(px(16.0))
                         .h(px(16.0))
                         .rounded(px(3.0))
@@ -163,23 +197,85 @@ impl PlumeWorkspace {
                         )
                         .child(lucide_icon(LucideIcon::X, 11.0, theme.text_muted)),
                 );
-            tabs_row = tabs_row.child(tab_el);
+            doc_tabs_strip = doc_tabs_strip.child(tab_el);
         }
 
-        // `+` 快捷新建表格 / 新建文字按钮
-        tabs_row = tabs_row
+        // 右侧固定区：多标签左右滚动按钮（打开 2+ 文档时显示）+ 固定 `+ 表格` / `+ 文档` 按钮（绝不被挤出视口）
+        let tabs_right_controls = div()
+            .flex_shrink_0()
+            .h_full()
+            .pl(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(tab_count > 1, |d| {
+                d.child(
+                    div()
+                        .id("doc-tabs-scroll-left")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                w.prevent_default();
+                                let cur = this.doc_tabs_scroll.offset();
+                                let max_x = f32::from(this.doc_tabs_scroll.max_offset().x).max(0.0);
+                                let next_x = (f32::from(cur.x) + 200.0).clamp(-max_x, 0.0);
+                                this.doc_tabs_scroll.set_offset(point(px(next_x), px(0.0)));
+                                cx.notify();
+                            }),
+                        )
+                        .child(lucide_icon(LucideIcon::ChevronLeft, 13.0, theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .id("doc-tabs-scroll-right")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                w.prevent_default();
+                                let cur = this.doc_tabs_scroll.offset();
+                                let max_x = f32::from(this.doc_tabs_scroll.max_offset().x).max(0.0);
+                                let next_x = (f32::from(cur.x) - 200.0).clamp(-max_x, 0.0);
+                                this.doc_tabs_scroll.set_offset(point(px(next_x), px(0.0)));
+                                cx.notify();
+                            }),
+                        )
+                        .child(lucide_icon(
+                            LucideIcon::ChevronRight,
+                            13.0,
+                            theme.text_secondary,
+                        )),
+                )
+                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border_subtle))
+            })
             .child(
                 div()
                     .id("new-sheet-tab-btn")
                     .h(px(22.0))
                     .px(px(7.0))
-                    .mb(px(2.0))
                     .rounded(px(4.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(3.0))
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .text_size(px(11.0))
                     .text_color(if theme.appearance.is_dark() {
                         rgb(0x38B872)
@@ -207,13 +303,13 @@ impl PlumeWorkspace {
                     .id("new-doc-tab-btn")
                     .h(px(22.0))
                     .px(px(7.0))
-                    .mb(px(2.0))
                     .rounded(px(4.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(3.0))
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .text_size(px(11.0))
                     .text_color(if theme.appearance.is_dark() {
                         rgb(0x5B9BF0)
@@ -237,6 +333,19 @@ impl PlumeWorkspace {
                     .child("文档"),
             );
 
+        let tabs_row = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(3.0))
+            .when(!home_active, |d| d.pl_2())
+            .child(home_tab)
+            .child(doc_tabs_strip)
+            .child(tabs_right_controls);
+
         div()
             .h(px(28.0))
             .w_full()
@@ -251,6 +360,7 @@ impl PlumeWorkspace {
             .when(!home_active, |d| {
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -557,7 +667,32 @@ impl PlumeWorkspace {
             .map(|af| af.column_filters.len())
             .unwrap_or(0);
 
-        let mut tabs = div().flex().flex_row().items_end().h_full().gap(px(2.0));
+        let mut tabs = div()
+            .id("sheet-tabs-scroll-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.sheet_tabs_scroll)
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(2.0))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+                    ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),
+                };
+                let step = if dx.abs() > 0.1 { dx } else { dy };
+                if step.abs() > 0.01 {
+                    let cur = this.sheet_tabs_scroll.offset();
+                    let max_x = f32::from(this.sheet_tabs_scroll.max_offset().x).max(0.0);
+                    let next_x = (f32::from(cur.x) + step).clamp(-max_x, 0.0);
+                    this.sheet_tabs_scroll.set_offset(point(px(next_x), px(0.0)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }));
         for meta in metas {
             let idx = meta.index;
             let active = idx == active_idx;
@@ -565,6 +700,7 @@ impl PlumeWorkspace {
                 tabs = tabs.child(
                     div()
                         .id(("sheet-tab-renaming", idx))
+                        .flex_shrink_0()
                         .h(px(22.0))
                         .w(px(96.0))
                         .px(px(6.0))
@@ -581,11 +717,14 @@ impl PlumeWorkspace {
             tabs = tabs.child(
                 div()
                     .id(("sheet-tab", idx))
+                    .flex_shrink_0()
+                    .max_w(px(160.0))
                     .h(px(22.0))
                     .px(px(12.0))
                     .rounded_t(px(3.0))
                     .flex()
                     .items_center()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .when(active, |d| {
@@ -609,6 +748,7 @@ impl PlumeWorkspace {
                             if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.select_sheet(idx);
                             }
+                            this.sheet_tabs_scroll.scroll_to_item(idx);
                             this.set_cell_editing(false, cx);
                             this.filter_popup_col = None;
                             this.renaming_sheet_idx = None;
@@ -632,7 +772,13 @@ impl PlumeWorkspace {
                             );
                         }),
                     )
-                    .child(meta.name),
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(meta.name),
+                    ),
             );
         }
 
@@ -660,6 +806,8 @@ impl PlumeWorkspace {
             .justify_between()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -668,6 +816,7 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .id("sheet-scroll-left")
+                            .flex_shrink_0()
                             .w(px(20.0))
                             .h(px(20.0))
                             .rounded(px(3.0))
@@ -681,9 +830,12 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        s.scroll_x = (s.scroll_x - 180.0).max(0.0);
-                                    }
+                                    let cur = this.sheet_tabs_scroll.offset();
+                                    let max_x =
+                                        f32::from(this.sheet_tabs_scroll.max_offset().x).max(0.0);
+                                    let next_x = (f32::from(cur.x) + 160.0).clamp(-max_x, 0.0);
+                                    this.sheet_tabs_scroll
+                                        .set_offset(point(px(next_x), px(0.0)));
                                     cx.notify();
                                 }),
                             )
@@ -692,6 +844,7 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .id("sheet-scroll-right")
+                            .flex_shrink_0()
                             .w(px(20.0))
                             .h(px(20.0))
                             .rounded(px(3.0))
@@ -703,9 +856,12 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
-                                        s.scroll_x += 180.0;
-                                    }
+                                    let cur = this.sheet_tabs_scroll.offset();
+                                    let max_x =
+                                        f32::from(this.sheet_tabs_scroll.max_offset().x).max(0.0);
+                                    let next_x = (f32::from(cur.x) - 160.0).clamp(-max_x, 0.0);
+                                    this.sheet_tabs_scroll
+                                        .set_offset(point(px(next_x), px(0.0)));
                                     cx.notify();
                                 }),
                             )
@@ -715,6 +871,7 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .id("sheet-add-btn")
+                            .flex_shrink_0()
                             .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(4.0))
@@ -739,6 +896,8 @@ impl PlumeWorkspace {
                     .child(
                         div()
                             .id("sheet-rename-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .h(px(20.0))
                             .px(px(5.0))
                             .rounded(px(3.0))
@@ -763,6 +922,8 @@ impl PlumeWorkspace {
                         d.child(
                             div()
                                 .id("sheet-delete-btn")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .h(px(20.0))
                                 .px(px(5.0))
                                 .rounded(px(3.0))
@@ -821,6 +982,7 @@ impl PlumeWorkspace {
             // 右侧真实可交互 WPS 风格水平滚动条（支持箭头步进、点轨跳转与拇指流畅拖拽）
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()

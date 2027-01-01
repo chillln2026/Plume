@@ -153,14 +153,18 @@ impl PlumeWorkspace {
                     .px_3()
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(gpui::white())
                             .whitespace_nowrap()
+                            .text_ellipsis()
                             .child(format!("{doc_title}{dirty_mark}")),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.0))
                             .text_color(rgba(0xFFFFFFA8))
                             .whitespace_nowrap()

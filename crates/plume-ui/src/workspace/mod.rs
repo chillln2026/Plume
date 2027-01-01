@@ -343,6 +343,10 @@ pub struct PlumeWorkspace {
     filter_popup_scroll: ScrollHandle,
     /// 右侧任务窗格列表/WAL 日志时间线专用滚动句柄。
     task_pane_scroll: ScrollHandle,
+    /// 顶部下置文档标签栏水平滚动句柄（支持打开数十个文档时滚轮/左右箭头顺滑切换）。
+    doc_tabs_scroll: ScrollHandle,
+    /// 底部 Excel 工作表标签栏水平滚动句柄（支持多 Sheet 工作簿顺滑横向浏览）。
+    sheet_tabs_scroll: ScrollHandle,
     /// 工作表底部标签重命名输入框实体。
     sheet_rename_input: Entity<PlumeTextInput>,
     /// 当前处于内联重命名态的工作表索引。
@@ -945,6 +949,8 @@ impl PlumeWorkspace {
             filter_popup_col: None,
             filter_popup_scroll: ScrollHandle::new(),
             task_pane_scroll: ScrollHandle::new(),
+            doc_tabs_scroll: ScrollHandle::new(),
+            sheet_tabs_scroll: ScrollHandle::new(),
             sheet_rename_input,
             renaming_sheet_idx: None,
             grid_layout: Rc::new(RefCell::new(GridLayoutSnapshot::default())),

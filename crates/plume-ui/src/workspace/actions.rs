@@ -1033,6 +1033,7 @@ impl PlumeWorkspace {
         self.grid_hover_cursor = None;
         self.renaming_sheet_idx = None;
         self.active_tab = Some(idx);
+        self.doc_tabs_scroll.scroll_to_item(idx);
         // 切换模式时若原 RibbonTab 在新模式不存在则回退至“开始”
         if let Some(tab) = self.current_tab() {
             let mode = tab.mode();

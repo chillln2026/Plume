@@ -9,8 +9,12 @@ pub mod workbook;
 pub use cf::{CellCfDecoration, ConditionalFormatRule, eval_three_color_scale, lerp_color};
 pub use commands::SheetDocument;
 pub use formula::{
-    FORMULA_CATALOG, FormulaRefHighlight, FormulaSuggestion, adjust_number_format_decimals,
-    extract_formula_references, suggest_formula_functions,
+    ActiveFormulaCall, COMMON_FUNCTION_NAMES, FORMULA_CATALOG, FormulaRefHighlight,
+    FormulaSuggestion, FunctionCategory, active_formula_call_at_cursor,
+    adjust_number_format_decimals, all_formula_functions_sorted, cycle_formula_ref_abs_at,
+    extract_formula_references, formula_can_insert_cell_ref, functions_in_category,
+    lookup_formula_function, normalize_formula_on_commit, search_formula_functions,
+    suggest_formula_functions, suggest_formula_functions_at,
 };
 pub use types::{
     AutoFilterState, CellCoord, CellRange, CellRenderData, DEFAULT_COL_WIDTH_PX,
@@ -289,5 +293,75 @@ mod tests {
         assert_eq!(new_idx, 1);
         assert_eq!(groups, 2);
         assert_eq!(doc.cell_render_data(3, 2).text, "350");
+    }
+
+    #[test]
+    fn formula_ux_param_hints_point_ref_f4_normalize_and_categories_work() {
+        // 1. 光标处函数参数提示解析（覆盖函数名本身、第 0/1/2 参数与嵌套调用）
+        let f = r#"=IF(E6>=60000,"优秀","达标")"#;
+        let on_fn = active_formula_call_at_cursor(f, 2).unwrap();
+        assert_eq!(on_fn.func.name, "IF");
+        assert_eq!(on_fn.active_param_index, None);
+
+        let on_p0 = active_formula_call_at_cursor(f, 6).unwrap();
+        assert_eq!(on_p0.func.name, "IF");
+        assert_eq!(on_p0.active_param_index, Some(0));
+
+        let comma1 = f.find(',').unwrap();
+        let on_p1 = active_formula_call_at_cursor(f, comma1 + 2).unwrap();
+        assert_eq!(on_p1.active_param_index, Some(1));
+
+        let comma2 = f.rfind(',').unwrap();
+        let on_p2 = active_formula_call_at_cursor(f, comma2 + 2).unwrap();
+        assert_eq!(on_p2.active_param_index, Some(2));
+
+        let nested = r#"=IF(SUM(C3:C7)>500,"好","差")"#;
+        let inner = active_formula_call_at_cursor(nested, 10).unwrap();
+        assert_eq!(inner.func.name, "SUM");
+        assert_eq!(inner.active_param_index, Some(0));
+        let outer = active_formula_call_at_cursor(nested, nested.find(',').unwrap() + 1).unwrap();
+        assert_eq!(outer.func.name, "IF");
+        assert_eq!(outer.active_param_index, Some(1));
+
+        // 2. 点选单元格插入/替换引用判定
+        assert_eq!(formula_can_insert_cell_ref("=IF(", 4), Some(4..4));
+        assert_eq!(formula_can_insert_cell_ref("=IF(E6", 6), Some(4..6));
+        assert_eq!(formula_can_insert_cell_ref(r#"=IF(E6>0,"测试"#, 12), None);
+        assert_eq!(formula_can_insert_cell_ref("=SUM(E3:E7)", 11), None);
+
+        // 3. F4 四态绝对/相对引用循环
+        let (s1, c1) = cycle_formula_ref_abs_at("=IF(E6", 6).unwrap();
+        assert_eq!(s1, "=IF($E$6");
+        let (s2, c2) = cycle_formula_ref_abs_at(&s1, c1).unwrap();
+        assert_eq!(s2, "=IF(E$6");
+        let (s3, c3) = cycle_formula_ref_abs_at(&s2, c2).unwrap();
+        assert_eq!(s3, "=IF($E6");
+        let (s4, _) = cycle_formula_ref_abs_at(&s3, c3).unwrap();
+        assert_eq!(s4, "=IF(E6");
+        let (r1, _) = cycle_formula_ref_abs_at("=SUM(E3:E7)", 8).unwrap();
+        assert_eq!(r1, "=SUM($E$3:$E$7)");
+
+        // 4. 提交公式自动转换中文全角标点并补齐缺失右括号
+        assert_eq!(
+            normalize_formula_on_commit("=IF(E6>=60000，“优秀”，“达标”"),
+            r#"=IF(E6>=60000,"优秀","达标")"#
+        );
+
+        // 5. 分类函数库与中英文搜索、自动汇总与显示公式模式
+        assert!(!functions_in_category(FunctionCategory::Statistical).is_empty());
+        assert!(!functions_in_category(FunctionCategory::Engineering).is_empty());
+        assert!(!functions_in_category(FunctionCategory::Information).is_empty());
+        let cn_hits = search_formula_functions("求和", None);
+        assert!(cn_hits.iter().any(|x| x.name == "SUM"));
+
+        let mut doc = SheetDocument::new_blank("公式体验测试.xlsx").unwrap();
+        doc.commit_cell_edit(CellCoord::new(0, 0), "10").unwrap();
+        doc.commit_cell_edit(CellCoord::new(1, 0), "30").unwrap();
+        doc.active_cell = CellCoord::new(2, 0);
+        assert_eq!(doc.suggest_auto_func("AVERAGE"), "=AVERAGE(A1:A2)");
+        doc.apply_auto_func("AVERAGE").unwrap();
+        assert_eq!(doc.cell_render_data(2, 0).text, "20");
+        doc.show_formulas = true;
+        assert_eq!(doc.cell_render_data(2, 0).text, "=AVERAGE(A1:A2)");
     }
 }

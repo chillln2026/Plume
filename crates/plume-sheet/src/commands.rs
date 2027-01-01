@@ -230,6 +230,8 @@ pub struct SheetDocument {
     pub show_comments: bool,
     /// 是否持续追踪显示当前活动公式单元格的前驱引用区域（对应 WPS 公式 -> 追踪引用单元格）。
     pub trace_precedents: bool,
+    /// 是否在单元格中直接显示原始公式文本而非计算结果（对应 WPS 公式 -> 显示公式）。
+    pub show_formulas: bool,
     /// 视图模式（普通视图 / 分页预览）。
     pub view_mode: SheetViewMode,
     /// 视觉护眼主题（默认白底 / 护眼豆沙绿 / 夜间模式）。
@@ -283,6 +285,7 @@ impl SheetDocument {
             reading_mode: false,
             show_comments: false,
             trace_precedents: false,
+            show_formulas: false,
             view_mode: SheetViewMode::Normal,
             visual_theme: SheetVisualTheme::Default,
         }
@@ -1078,9 +1081,18 @@ impl SheetDocument {
 
     /// 一键智能求和：向当前活动单元格写入自动推导的 `=SUM(...)` 公式。
     pub fn apply_auto_sum(&mut self) -> Result<String> {
-        let formula = self
-            .state
-            .suggest_auto_sum_formula(self.active_sheet, self.active_cell);
+        self.apply_auto_func("SUM")
+    }
+
+    /// 推导智能汇总公式（如 `SUM` / `AVERAGE` / `COUNT` / `MAX` / `MIN`），供交互式编辑高亮或直接写入。
+    pub fn suggest_auto_func(&self, func_name: &str) -> String {
+        self.state
+            .suggest_auto_func_formula(self.active_sheet, self.active_cell, func_name)
+    }
+
+    /// 向当前活动单元格写入自动推导的汇总函数公式（`SUM` / `AVERAGE` / `COUNT` / `MAX` / `MIN`）。
+    pub fn apply_auto_func(&mut self, func_name: &str) -> Result<String> {
+        let formula = self.suggest_auto_func(func_name);
         self.commit_cell_edit(self.active_cell, formula.clone())?;
         Ok(formula)
     }
@@ -1240,9 +1252,14 @@ impl SheetDocument {
             .get_cell_style(self.active_sheet, anchor.row, anchor.col)
     }
 
-    /// 查询渲染数据。
+    /// 查询渲染数据（若开启「显示公式」则对含公式单元格展示原始公式字符串）。
     pub fn cell_render_data(&self, row: u32, col: u32) -> CellRenderData {
-        self.state.get_cell_render_data(self.active_sheet, row, col)
+        let mut data = self.state.get_cell_render_data(self.active_sheet, row, col);
+        if self.show_formulas && data.has_formula {
+            data.text = self.state.get_cell_input(self.active_sheet, row, col);
+            data.h_align = HorizontalAlign::Left;
+        }
+        data
     }
 
     /// 查询全部工作表摘要。

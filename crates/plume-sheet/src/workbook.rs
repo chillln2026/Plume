@@ -1670,8 +1670,9 @@ impl WorkbookState {
         }
     }
 
-    /// 智能推导当前活动单元格上方或左侧连续数值区域，生成 `=SUM(...)` 公式。
-    pub fn suggest_auto_sum_formula(&self, sheet: usize, target: CellCoord) -> String {
+    /// 智能推导当前活动单元格上方或左侧连续数值区域，生成 `=SUM(...)` / `=AVERAGE(...)` / `=COUNT(...)` / `=MAX(...)` / `=MIN(...)` 等汇总公式。
+    pub fn suggest_auto_func_formula(&self, sheet: usize, target: CellCoord, func_name: &str) -> String {
+        let fname = func_name.trim().to_ascii_uppercase();
         if target.row > 0 {
             let mut r = target.row - 1;
             let mut end_row = None;
@@ -1693,7 +1694,7 @@ impl WorkbookState {
             }
             if let (Some(sr), Some(er)) = (start_row, end_row) {
                 return format!(
-                    "=SUM({})",
+                    "={fname}({})",
                     format_range_ref(sr, target.col, er, target.col)
                 );
             }
@@ -1720,13 +1721,18 @@ impl WorkbookState {
             }
             if let (Some(sc), Some(ec)) = (start_col, end_col) {
                 return format!(
-                    "=SUM({})",
+                    "={fname}({})",
                     format_range_ref(target.row, sc, target.row, ec)
                 );
             }
         }
 
-        "=SUM()".to_string()
+        format!("={fname}()")
+    }
+
+    /// 智能推导当前活动单元格上方或左侧连续数值区域，生成 `=SUM(...)` 公式。
+    pub fn suggest_auto_sum_formula(&self, sheet: usize, target: CellCoord) -> String {
+        self.suggest_auto_func_formula(sheet, target, "SUM")
     }
 
     /// 将选区内容导出为制表符分隔（TSV）纯文本。

@@ -13,13 +13,13 @@ impl PlumeWorkspace {
     /// 文字处理模式 Ribbon 工具栏（覆盖开始 / 插入 / 页面布局 / 视图多页签、中文字号、缩进行距、表格插入与查找替换）。
     pub(super) fn render_doc_ribbon(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
         let (active_para_view, show_ruler, margins, active_table) = match self.current_tab() {
-            DocumentTab::Doc(d) => (
+            Some(DocumentTab::Doc(d)) => (
                 d.state.paragraph_view(d.active_paragraph),
                 d.show_ruler,
                 d.page_margins,
                 d.active_table,
             ),
-            DocumentTab::Sheet(_) => return div().into_any_element(),
+            _ => return div().into_any_element(),
         };
 
         let cur_style = active_para_view
@@ -72,7 +72,7 @@ impl PlumeWorkspace {
                             "表格 3×3",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     let idx = d.insert_table_after_active(3, 3);
                                     this.status_hint =
                                         format!("已插入 3×3 表格 #{}（点击单元格可直接编辑）", idx + 1);
@@ -87,7 +87,7 @@ impl PlumeWorkspace {
                             "表格 4×4",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     let idx = d.insert_table_after_active(4, 4);
                                     this.status_hint =
                                         format!("已插入 4×4 表格 #{}（点击单元格可直接编辑）", idx + 1);
@@ -107,7 +107,7 @@ impl PlumeWorkspace {
                                     active_table.is_some(),
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             let target = d.active_table.unwrap_or(0);
                                             if d.state.table_count() > target {
                                                 let _ = d.add_row_to_table(target);
@@ -125,7 +125,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             let target = d.active_table.unwrap_or(0);
                                             if d.state.table_count() > target {
                                                 let _ = d.add_col_to_table(target);
@@ -153,7 +153,7 @@ impl PlumeWorkspace {
                             if has_page_break { "取消分页" } else { "分页符" },
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     let on = d.toggle_active_page_break();
                                     this.status_hint = if on {
                                         "已在当前段前插入强制分页符".to_string()
@@ -177,7 +177,7 @@ impl PlumeWorkspace {
                                     theme,
                                     |this, w, cx| {
                                         let next_idx =
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                                 d.add_paragraph_after_active("");
                                                 Some(d.active_paragraph)
                                             } else {
@@ -195,7 +195,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, w, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut()
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut()
                                             && d.delete_active_paragraph().unwrap_or(false)
                                         {
                                             this.status_hint = "已删除当前段落（Ctrl+Z 可恢复）".to_string();
@@ -229,7 +229,7 @@ impl PlumeWorkspace {
                             margins.label == PageMargins::NORMAL.label,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.page_margins = PageMargins::NORMAL;
                                     this.status_hint = "已切换为常规 A4 页边距".to_string();
                                 }
@@ -243,7 +243,7 @@ impl PlumeWorkspace {
                             margins.label == PageMargins::NARROW.label,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.page_margins = PageMargins::NARROW;
                                     this.status_hint = "已切换为窄页边距（增大正文版心）".to_string();
                                 }
@@ -257,7 +257,7 @@ impl PlumeWorkspace {
                             margins.label == PageMargins::WIDE.label,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.page_margins = PageMargins::WIDE;
                                     this.status_hint = "已切换为宽页边距（适合阅读与公文）".to_string();
                                 }
@@ -285,7 +285,7 @@ impl PlumeWorkspace {
                                     has_first_indent,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             let on = d.toggle_active_first_line_indent();
                                             this.status_hint = if on {
                                                 "已开启首行缩进 2 字符".to_string()
@@ -303,7 +303,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             d.adjust_active_left_indent(true);
                                         }
                                         cx.notify();
@@ -316,7 +316,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             d.adjust_active_left_indent(false);
                                         }
                                         cx.notify();
@@ -335,7 +335,7 @@ impl PlumeWorkspace {
                                     (cur_line_sp - 1.0).abs() < 0.1,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             d.set_active_line_spacing(1.0);
                                         }
                                         cx.notify();
@@ -348,7 +348,7 @@ impl PlumeWorkspace {
                                     (cur_line_sp - 1.5).abs() < 0.1,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             d.set_active_line_spacing(1.5);
                                         }
                                         cx.notify();
@@ -361,7 +361,7 @@ impl PlumeWorkspace {
                                     (cur_line_sp - 2.0).abs() < 0.1,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                             d.set_active_line_spacing(2.0);
                                         }
                                         cx.notify();
@@ -392,7 +392,7 @@ impl PlumeWorkspace {
                             show_ruler,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.show_ruler = !d.show_ruler;
                                 }
                                 cx.notify();
@@ -405,7 +405,7 @@ impl PlumeWorkspace {
                             false,
                             theme,
                             |this, _, cx| {
-                                this.current_tab_mut().set_zoom(1.0);
+                                if let Some(tab) = this.current_tab_mut() { tab.set_zoom(1.0); }
                                 cx.notify();
                             },
                             cx,
@@ -417,7 +417,7 @@ impl PlumeWorkspace {
                             false,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.expand_all_pages();
                                     this.status_hint = "已展开全部 A4 页面".to_string();
                                 }
@@ -1015,7 +1015,7 @@ impl PlumeWorkspace {
                                         show_ruler,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                                 d.show_ruler = !d.show_ruler;
                                             }
                                             cx.notify();
@@ -1085,7 +1085,7 @@ impl PlumeWorkspace {
                                 "插表格",
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                         let idx = d.insert_table_after_active(3, 3);
                                         this.status_hint =
                                             format!("已插入 3×3 表格 #{}", idx + 1);
@@ -1100,7 +1100,7 @@ impl PlumeWorkspace {
                                 if has_page_break { "取消分页" } else { "分页符" },
                                 theme,
                                 |this, w, cx| {
-                                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                         let on = d.toggle_active_page_break();
                                         this.status_hint = if on {
                                             "已在当前段前插入强制分页符（Ctrl+Z 可撤销）".to_string()

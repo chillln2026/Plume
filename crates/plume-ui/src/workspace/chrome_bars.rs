@@ -6,6 +6,7 @@ use gpui::{
 
 use crate::doc_canvas::render_horizontal_ruler;
 use crate::icons::{LucideIcon, lucide_icon};
+use crate::native_dialog::current_process_memory_mb;
 use crate::theme::{OfficeMode, OfficeTheme};
 
 use super::{ContextMenuKind, DocumentTab, PlumeWorkspace};
@@ -16,8 +17,9 @@ impl PlumeWorkspace {
         theme: OfficeTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_undo = self.current_tab().can_undo();
-        let can_redo = self.current_tab().can_redo();
+        let can_undo = self.current_tab().is_some_and(DocumentTab::can_undo);
+        let can_redo = self.current_tab().is_some_and(DocumentTab::can_redo);
+        let home_active = self.active_tab.is_none();
 
         let mut tabs_row = div()
             .flex_1()
@@ -29,16 +31,63 @@ impl PlumeWorkspace {
             .overflow_hidden()
             .pl_2();
 
+        // 最左侧固定「首页」标签（不可关闭，随时可一键返回新建/打开/最近文档工作台）
+        tabs_row = tabs_row.child(
+            div()
+                .id("doc-tab-home")
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded_t(px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .when(home_active, |d| {
+                    d.bg(theme.surface_white)
+                        .border_t_2()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(theme.accent)
+                        .text_color(theme.text_primary)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!home_active, |d| {
+                    d.bg(rgb(0xE6EBF1))
+                        .text_color(theme.text_secondary)
+                        .hover(|s| s.bg(rgb(0xECEFF4)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, w, cx| {
+                        w.prevent_default();
+                        this.switch_to_home(w, cx);
+                    }),
+                )
+                .child(lucide_icon(
+                    LucideIcon::Home,
+                    12.5,
+                    if home_active {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    },
+                ))
+                .child(div().text_size(px(11.5)).child("首页")),
+        );
+
         for (idx, tab) in self.tabs.iter().enumerate() {
-            let active = idx == self.active_tab;
+            let active = self.active_tab == Some(idx);
             let tab_mode = tab.mode();
             let badge_color = match tab_mode {
                 OfficeMode::Sheet => rgb(0x1D6F42),
                 OfficeMode::Doc => rgb(0x2B579A),
+                OfficeMode::Home => theme.accent,
             };
             let badge_icon = match tab_mode {
                 OfficeMode::Sheet => LucideIcon::FileSpreadsheet,
                 OfficeMode::Doc => LucideIcon::FileText,
+                OfficeMode::Home => LucideIcon::Home,
             };
             let label = if tab.is_dirty() {
                 format!("{} *", tab.title())
@@ -275,7 +324,8 @@ impl PlumeWorkspace {
 
     pub(super) fn render_context_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
         match self.current_tab() {
-            DocumentTab::Sheet(sheet) => {
+            None => div().into_any_element(),
+            Some(DocumentTab::Sheet(sheet)) => {
                 if !sheet.show_formula_bar {
                     return div().into_any_element();
                 }
@@ -409,7 +459,7 @@ impl PlumeWorkspace {
                     )
                     .into_any_element()
             }
-            DocumentTab::Doc(doc) => {
+            Some(DocumentTab::Doc(doc)) => {
                 if doc.show_ruler {
                     let active_p = doc.state.paragraph_view(doc.active_paragraph);
                     let left_ind = active_p.as_ref().map(|p| p.indent_left_pt).unwrap_or(0.0);
@@ -426,7 +476,7 @@ impl PlumeWorkspace {
     }
 
     pub(super) fn render_sheet_tab_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
-        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+        let Some(DocumentTab::Sheet(sheet)) = self.current_tab() else {
             return div().into_any_element();
         };
         let active_idx = sheet.active_sheet;
@@ -486,7 +536,7 @@ impl PlumeWorkspace {
                                 this.begin_sheet_rename(w, cx);
                                 return;
                             }
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.select_sheet(idx);
                             }
                             this.cell_editing = false;
@@ -501,7 +551,7 @@ impl PlumeWorkspace {
                         cx.listener(move |this, event: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
                             w.prevent_default();
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.select_sheet(idx);
                             }
                             this.sync_formula_bar_from_active_cell(Some(w), cx);
@@ -561,7 +611,7 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_x = (s.scroll_x - 180.0).max(0.0);
                                     }
                                     cx.notify();
@@ -583,7 +633,7 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_x += 180.0;
                                     }
                                     cx.notify();
@@ -606,7 +656,7 @@ impl PlumeWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.add_sheet();
                                         this.status_hint = "已新建工作表".to_string();
                                     }
@@ -657,7 +707,7 @@ impl PlumeWorkspace {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, w, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             match s.delete_active_sheet() {
                                                 Ok(()) => {
                                                     this.status_hint =
@@ -714,7 +764,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_x = (s.scroll_x - 160.0).max(0.0);
                                     }
                                     cx.notify();
@@ -742,7 +792,7 @@ impl PlumeWorkspace {
                                     let track_left = track_right - track_w;
                                     let rel = (f32::from(ev.position.x) - track_left - thumb_w * 0.5)
                                         .clamp(0.0, travel_x);
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_x = (rel / travel_x) * max_scroll_x;
                                         this.h_scroll_drag = Some((
                                             f32::from(ev.position.x),
@@ -774,7 +824,7 @@ impl PlumeWorkspace {
                                         cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                                             cx.stop_propagation();
                                             w.prevent_default();
-                                            if let DocumentTab::Sheet(s) = this.current_tab() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab() {
                                                 this.h_scroll_drag = Some((
                                                     f32::from(ev.position.x),
                                                     s.scroll_x,
@@ -802,7 +852,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_x += 160.0;
                                     }
                                     cx.notify();
@@ -815,13 +865,49 @@ impl PlumeWorkspace {
     }
 
     pub(super) fn render_status_bar(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let zoom = self.current_tab().zoom();
+        let Some(active_doc) = self.current_tab() else {
+            let mem_txt = current_process_memory_mb()
+                .map(|m| format!("常驻内存 {m:.1} MB"))
+                .unwrap_or_else(|| "纯本地运行".to_string());
+            let left = format!(
+                "{}   |   冷启动 {} ms   ·   已打开 {} 个文档",
+                self.status_hint,
+                self.startup_ms,
+                self.tabs.len()
+            );
+            return div()
+                .h(px(24.0))
+                .w_full()
+                .bg(theme.app_bg)
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .px_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .child(left)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_color(theme.text_muted)
+                        .child("首页工作台")
+                        .child(mem_txt),
+                );
+        };
+
+        let zoom = active_doc.zoom();
         let zoom_pct = (zoom * 100.0).round() as i32;
         let zoom_ratio = ((zoom - 0.5) / 1.5).clamp(0.0, 1.0);
         let slider_w = 88.0f32;
         let slider_thumb_x = (zoom_ratio * (slider_w - 10.0)).clamp(0.0, slider_w - 10.0);
 
-        let left_info = match self.current_tab() {
+        let left_info = match active_doc {
             DocumentTab::Sheet(sheet) => {
                 let stats = sheet.selection_stats();
                 let mut text = self.status_hint.clone();
@@ -856,6 +942,11 @@ impl PlumeWorkspace {
             }
         };
 
+        let view_label = match active_doc {
+            DocumentTab::Sheet(_) => "普通视图",
+            DocumentTab::Doc(_) => "页面视图",
+        };
+
         div()
             .h(px(24.0))
             .w_full()
@@ -876,15 +967,7 @@ impl PlumeWorkspace {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_color(theme.text_muted)
-                            .pr_1()
-                            .child(match self.current_tab() {
-                                DocumentTab::Sheet(_) => "普通视图",
-                                DocumentTab::Doc(_) => "页面视图",
-                            }),
-                    )
+                    .child(div().text_color(theme.text_muted).pr_1().child(view_label))
                     .child(
                         div()
                             .id("zoom-out-btn")
@@ -900,8 +983,10 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    let z = this.current_tab().zoom();
-                                    this.current_tab_mut().set_zoom(z - 0.1);
+                                    if let Some(tab) = this.current_tab_mut() {
+                                        let z = tab.zoom();
+                                        tab.set_zoom(z - 0.1);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -928,7 +1013,9 @@ impl PlumeWorkspace {
                                     let ratio = ((f32::from(ev.position.x) - slider_left) / slider_w)
                                         .clamp(0.0, 1.0);
                                     let next_z = (0.5 + ratio * 1.5 * 10.0).round() / 10.0;
-                                    this.current_tab_mut().set_zoom(next_z);
+                                    if let Some(tab) = this.current_tab_mut() {
+                                        tab.set_zoom(next_z);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -974,8 +1061,10 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    let z = this.current_tab().zoom();
-                                    this.current_tab_mut().set_zoom(z + 0.1);
+                                    if let Some(tab) = this.current_tab_mut() {
+                                        let z = tab.zoom();
+                                        tab.set_zoom(z + 0.1);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -993,7 +1082,9 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    this.current_tab_mut().set_zoom(1.0);
+                                    if let Some(tab) = this.current_tab_mut() {
+                                        tab.set_zoom(1.0);
+                                    }
                                     cx.notify();
                                 }),
                             )

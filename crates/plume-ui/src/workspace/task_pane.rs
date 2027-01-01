@@ -137,7 +137,8 @@ impl PlumeWorkspace {
                 .into_any_element(),
 
             TaskPaneKind::Styles => match self.current_tab() {
-                DocumentTab::Sheet(_) => div()
+                None => div().into_any_element(),
+                Some(DocumentTab::Sheet(_)) => div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -147,7 +148,7 @@ impl PlumeWorkspace {
                         "适用于财务/汇总表首行",
                         theme,
                         |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.modify_selection_style("应用表头样式", |st| {
                                     st.bold = true;
                                     st.fill_color = Some(ColorRgb::from_u32_rgb(0xE8F3EC));
@@ -164,7 +165,7 @@ impl PlumeWorkspace {
                         "突出异常数据或超标项",
                         theme,
                         |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.modify_selection_style("应用警示样式", |st| {
                                     st.bold = true;
                                     st.fill_color = Some(ColorRgb::from_u32_rgb(0xFDECEA));
@@ -181,7 +182,7 @@ impl PlumeWorkspace {
                         "清除填充色与自定义格式",
                         theme,
                         |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.modify_selection_style("还原默认样式", |st| {
                                     *st = plume_core::CellStyle::default();
                                 });
@@ -191,7 +192,7 @@ impl PlumeWorkspace {
                         cx,
                     ))
                     .into_any_element(),
-                DocumentTab::Doc(_) => {
+                Some(DocumentTab::Doc(_)) => {
                     let mut col = div()
                         .id("pane-doc-sizes-scroll")
                         .size_full()
@@ -206,7 +207,7 @@ impl PlumeWorkspace {
                             "应用至当前活动段落",
                             theme,
                             move |this, _, cx| {
-                                if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                                     d.set_active_font_size(sz);
                                     this.status_hint = format!("已应用字号：{label}");
                                 }
@@ -220,7 +221,8 @@ impl PlumeWorkspace {
             },
 
             TaskPaneKind::Selection => match self.current_tab() {
-                DocumentTab::Sheet(s) => {
+                None => div().into_any_element(),
+                Some(DocumentTab::Sheet(s)) => {
                     let stats = s.selection_stats();
                     let raw = s.active_formula_bar_text();
                     let fr = s.state.frozen_rows(s.active_sheet);
@@ -262,7 +264,7 @@ impl PlumeWorkspace {
                         ))
                         .into_any_element()
                 }
-                DocumentTab::Doc(d) => {
+                Some(DocumentTab::Doc(d)) => {
                     let mut col = div()
                         .id("pane-doc-outline-scroll")
                         .size_full()
@@ -339,21 +341,26 @@ impl PlumeWorkspace {
             TaskPaneKind::Properties => {
                 let path_str = self
                     .current_tab()
-                    .file_path()
+                    .and_then(DocumentTab::file_path)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "尚未保存到磁盘".to_string());
+                let title_str = self
+                    .current_tab()
+                    .map(|t| t.title().to_string())
+                    .unwrap_or_else(|| "首页".to_string());
                 let engine_str = match self.current_tab() {
-                    DocumentTab::Sheet(s) => format!(
+                    Some(DocumentTab::Sheet(s)) => format!(
                         "IronCalc 0.10 稀疏公式引擎 · {} 个工作表",
                         s.sheets_meta().len()
                     ),
-                    DocumentTab::Doc(d) => {
+                    Some(DocumentTab::Doc(d)) => {
                         let st = d.stats();
                         format!(
                             "rdocx 0.19 无损文档引擎 · {} 段 / {} 表",
                             st.paragraph_count, st.table_count
                         )
                     }
+                    None => "Plume Office 多标签工作台".to_string(),
                 };
                 let mem_str = current_process_memory_mb()
                     .map(|mb| format!("{mb:.1} MB（工作集常驻）"))
@@ -369,7 +376,7 @@ impl PlumeWorkspace {
                     .gap(px(8.0))
                     .text_size(px(12.0))
                     .text_color(theme.text_primary)
-                    .child(format!("文件名：{}", self.current_tab().title()))
+                    .child(format!("文件名：{title_str}"))
                     .child(format!("路径：{path_str}"))
                     .child(format!("引擎：{engine_str}"))
                     .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))

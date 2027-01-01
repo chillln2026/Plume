@@ -30,10 +30,11 @@ impl PlumeWorkspace {
         theme: OfficeTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.ribbon_collapsed {
+        if self.ribbon_collapsed || mode == OfficeMode::Home {
             return div().into_any_element();
         }
         let body = match mode {
+            OfficeMode::Home => return div().into_any_element(),
             OfficeMode::Sheet => self.render_sheet_ribbon(theme, cx),
             OfficeMode::Doc => self.render_doc_ribbon(theme, cx),
         };
@@ -219,7 +220,7 @@ impl PlumeWorkspace {
 
     /// 电子表格模式完整 7 页签 WPS 经典功能区。
     pub(super) fn render_sheet_ribbon(&self, theme: OfficeTheme, cx: &mut Context<Self>) -> AnyElement {
-        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+        let Some(DocumentTab::Sheet(sheet)) = self.current_tab() else {
             return div().into_any_element();
         };
 
@@ -271,7 +272,7 @@ impl PlumeWorkspace {
                             "数据透视表",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.create_pivot_summary_sheet() {
                                         Ok((_, groups)) => {
                                             this.status_hint = format!(
@@ -292,7 +293,7 @@ impl PlumeWorkspace {
                             "套用表格",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let _ = s.apply_table_style(TableStylePreset::ClassicGreen);
                                     this.status_hint = "已为选中区域套用经典表格样式".to_string();
                                 }
@@ -306,7 +307,7 @@ impl PlumeWorkspace {
                             "插入工作表",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let idx = s.add_sheet();
                                     this.status_hint = format!("已新建工作表 Sheet{}", idx + 1);
                                 }
@@ -330,7 +331,7 @@ impl PlumeWorkspace {
                             "插入行",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.insert_row_at_active() {
                                         Ok(()) => this.status_hint = "已在当前行上方插入新行".to_string(),
                                         Err(e) => this.status_hint = format!("插入行失败: {e}"),
@@ -347,7 +348,7 @@ impl PlumeWorkspace {
                             "插入列",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.insert_col_at_active() {
                                         Ok(()) => this.status_hint = "已在当前列左侧插入新列".to_string(),
                                         Err(e) => this.status_hint = format!("插入列失败: {e}"),
@@ -370,7 +371,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, w, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             match s.delete_active_row() {
                                                 Ok(()) => this.status_hint = "已删除当前行".to_string(),
                                                 Err(e) => this.status_hint = format!("删除行失败: {e}"),
@@ -388,7 +389,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, w, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             match s.delete_active_col() {
                                                 Ok(()) => this.status_hint = "已删除当前列".to_string(),
                                                 Err(e) => this.status_hint = format!("删除列失败: {e}"),
@@ -415,7 +416,7 @@ impl PlumeWorkspace {
                             "数据条图",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.add_cf_data_bar(ColorRgb::from_u32_rgb(0x1D6F42));
                                     this.status_hint = "已为选中数据添加内嵌数据条可视化".to_string();
                                 }
@@ -429,7 +430,7 @@ impl PlumeWorkspace {
                             "色阶热图",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.add_cf_color_scale();
                                     this.status_hint = "已为选中数据添加三色阶热力图".to_string();
                                 }
@@ -582,7 +583,7 @@ impl PlumeWorkspace {
                             "经典绿",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let _ = s.apply_table_style(TableStylePreset::ClassicGreen);
                                     this.status_hint = "已对选区应用「经典表格绿」配色主题".to_string();
                                 }
@@ -601,7 +602,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let _ = s.apply_table_style(TableStylePreset::BusinessBlue);
                                             this.status_hint = "已应用「商务办公蓝」配色主题".to_string();
                                         }
@@ -615,7 +616,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let _ = s.apply_table_style(TableStylePreset::SlateGray);
                                             this.status_hint = "已应用「极简雅致灰」配色主题".to_string();
                                         }
@@ -643,7 +644,7 @@ impl PlumeWorkspace {
                             },
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let next = match s.state.page_setup(s.active_sheet).margins {
                                         PageMarginPreset::Normal => PageMarginPreset::Narrow,
                                         PageMarginPreset::Narrow => PageMarginPreset::Wide,
@@ -666,7 +667,7 @@ impl PlumeWorkspace {
                             page_setup.orientation == PageOrientation::Landscape,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let next = match s.state.page_setup(s.active_sheet).orientation {
                                         PageOrientation::Portrait => PageOrientation::Landscape,
                                         PageOrientation::Landscape => PageOrientation::Portrait,
@@ -692,7 +693,7 @@ impl PlumeWorkspace {
                             },
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let next = match s.state.page_setup(s.active_sheet).paper_size {
                                         PaperSizeKind::A4 => PaperSizeKind::A3,
                                         PaperSizeKind::A3 => PaperSizeKind::Letter,
@@ -721,7 +722,7 @@ impl PlumeWorkspace {
                             has_print_area,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     if s.state.print_area(s.active_sheet).is_some() {
                                         s.state.set_print_area(s.active_sheet, None);
                                         this.status_hint = "已清除打印区域".to_string();
@@ -751,7 +752,7 @@ impl PlumeWorkspace {
                                     has_page_break,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let row = s.active_cell.row;
                                             let added = s.state.toggle_page_break_row(s.active_sheet, row);
                                             s.view_mode = SheetViewMode::PageBreakPreview;
@@ -775,7 +776,7 @@ impl PlumeWorkspace {
                                     page_setup.repeat_header_row,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let next = !s.state.page_setup(s.active_sheet).repeat_header_row;
                                             s.state.mutate_page_setup(s.active_sheet, |p| {
                                                 p.repeat_header_row = next
@@ -806,7 +807,7 @@ impl PlumeWorkspace {
                                     page_setup.scale_percent == 0,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let cur = s.state.page_setup(s.active_sheet).scale_percent;
                                             let next = if cur == 0 { 100 } else { 0 };
                                             s.state.mutate_page_setup(s.active_sheet, |p| {
@@ -869,7 +870,7 @@ impl PlumeWorkspace {
                             "自动求和",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut()
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
                                     && let Ok(f) = s.apply_auto_sum()
                                 {
                                     this.status_hint = format!("已插入公式 {f}");
@@ -985,7 +986,7 @@ impl PlumeWorkspace {
                             trace_precedents,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.trace_precedents = !s.trace_precedents;
                                     this.status_hint = if s.trace_precedents {
                                         "已开启公式前驱引用追踪（选中含公式单元格即彩色框显引用区）".to_string()
@@ -1004,13 +1005,13 @@ impl PlumeWorkspace {
                             theme,
                             |this, w, cx| {
                                 let err_cell = match this.current_tab() {
-                                    DocumentTab::Sheet(s) => {
+                                    Some(DocumentTab::Sheet(s)) => {
                                         s.state.find_next_error_cell(s.active_sheet, s.active_cell)
                                     }
-                                    DocumentTab::Doc(_) => None,
+                                    _ => None,
                                 };
                                 if let Some(coord) = err_cell {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.active_cell = coord;
                                         s.selection = plume_sheet::CellRange::single(coord);
                                     }
@@ -1034,7 +1035,7 @@ impl PlumeWorkspace {
                         "重算工作簿",
                         theme,
                         |this, w, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.state.evaluate();
                                 this.status_hint = "IronCalc 依赖图全量重算完成".to_string();
                             }
@@ -1064,7 +1065,7 @@ impl PlumeWorkspace {
                             "数据透视表",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.create_pivot_summary_sheet() {
                                         Ok((_, groups)) => {
                                             this.status_hint =
@@ -1085,7 +1086,7 @@ impl PlumeWorkspace {
                             has_filter,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let on = s.toggle_auto_filter();
                                     this.filter_popup_col = None;
                                     this.status_hint = if on {
@@ -1110,7 +1111,7 @@ impl PlumeWorkspace {
                                     false,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.state.clear_all_filters(s.active_sheet);
                                             let r = s.state.unhide_all_rows(s.active_sheet);
                                             let c = s.state.unhide_all_cols(s.active_sheet);
@@ -1129,7 +1130,7 @@ impl PlumeWorkspace {
                                     self.filter_popup_col.is_some(),
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             if s.auto_filter().is_none() {
                                                 s.toggle_auto_filter();
                                             }
@@ -1155,7 +1156,7 @@ impl PlumeWorkspace {
                             "升序排序",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.sort_active_column(true) {
                                         Ok(n) => this.status_hint = format!("已升序排序（变更 {n} 格）"),
                                         Err(e) => this.status_hint = format!("排序失败: {e}"),
@@ -1172,7 +1173,7 @@ impl PlumeWorkspace {
                             "降序排序",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.sort_active_column(false) {
                                         Ok(n) => this.status_hint = format!("已降序排序（变更 {n} 格）"),
                                         Err(e) => this.status_hint = format!("排序失败: {e}"),
@@ -1198,7 +1199,7 @@ impl PlumeWorkspace {
                             "高亮重复项",
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.highlight_duplicates_in_selection() {
                                         Ok(n) => {
                                             this.status_hint = if n > 0 {
@@ -1220,7 +1221,7 @@ impl PlumeWorkspace {
                             "删除重复项",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.remove_duplicates_in_selection() {
                                         Ok(n) => {
                                             this.status_hint = if n > 0 {
@@ -1243,7 +1244,7 @@ impl PlumeWorkspace {
                             "分列",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.split_selection_text_to_columns() {
                                         Ok(n) => {
                                             this.status_hint = if n > 0 {
@@ -1283,7 +1284,7 @@ impl PlumeWorkspace {
                             "全部刷新",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.state.evaluate();
                                     this.status_hint = "已刷新全部公式与筛选视图".to_string();
                                 }
@@ -1314,7 +1315,7 @@ impl PlumeWorkspace {
                             "繁转简",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.convert_selection_trad_simp(false) {
                                         Ok(n) => this.status_hint = format!("繁转简完成（转换 {n} 个单元格）"),
                                         Err(e) => this.status_hint = format!("转换失败: {e}"),
@@ -1331,7 +1332,7 @@ impl PlumeWorkspace {
                             "简转繁",
                             theme,
                             |this, w, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     match s.convert_selection_trad_simp(true) {
                                         Ok(n) => this.status_hint = format!("简转繁完成（转换 {n} 个单元格）"),
                                         Err(e) => this.status_hint = format!("转换失败: {e}"),
@@ -1401,7 +1402,7 @@ impl PlumeWorkspace {
                                             false,
                                             theme,
                                             |this, _, cx| {
-                                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                     let c = s.active_cell;
                                                     if s.state.delete_cell_comment(s.active_sheet, c.row, c.col) {
                                                         this.status_hint = format!("已删除 {} 批注", c.to_a1());
@@ -1420,7 +1421,7 @@ impl PlumeWorkspace {
                                             show_comments,
                                             theme,
                                             |this, _, cx| {
-                                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                     s.show_comments = !s.show_comments;
                                                     this.status_hint = if s.show_comments {
                                                         "已展开显示全部单元格批注便签".to_string()
@@ -1450,7 +1451,7 @@ impl PlumeWorkspace {
                             is_protected,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     let on = s.state.toggle_sheet_protected(s.active_sheet);
                                     this.status_hint = if on {
                                         "已开启工作表只读保护（禁止编辑/清空/删行）".to_string()
@@ -1485,7 +1486,7 @@ impl PlumeWorkspace {
                             view_mode == SheetViewMode::Normal,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.view_mode = SheetViewMode::Normal;
                                     this.status_hint = "已切换为普通网格视图".to_string();
                                 }
@@ -1500,7 +1501,7 @@ impl PlumeWorkspace {
                             view_mode == SheetViewMode::PageBreakPreview,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.view_mode = SheetViewMode::PageBreakPreview;
                                     this.status_hint = "已切换为分页预览（蓝虚线标示打印分页边界）".to_string();
                                 }
@@ -1515,7 +1516,7 @@ impl PlumeWorkspace {
                             reading_mode,
                             theme,
                             |this, _, cx| {
-                                if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                     s.reading_mode = !s.reading_mode;
                                     this.status_hint = if s.reading_mode {
                                         "已开启 WPS 经典阅读模式（十字聚光灯高亮当前行列）".to_string()
@@ -1547,7 +1548,7 @@ impl PlumeWorkspace {
                                     show_formula_bar,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.show_formula_bar = !s.show_formula_bar;
                                         }
                                         cx.notify();
@@ -1560,7 +1561,7 @@ impl PlumeWorkspace {
                                     show_grid,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.show_gridlines = !s.show_gridlines;
                                         }
                                         cx.notify();
@@ -1594,7 +1595,7 @@ impl PlumeWorkspace {
                                     show_headers,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.show_headers = !s.show_headers;
                                         }
                                         cx.notify();
@@ -1617,7 +1618,7 @@ impl PlumeWorkspace {
                             "100%比例",
                             theme,
                             |this, _, cx| {
-                                this.current_tab_mut().set_zoom(1.0);
+                                if let Some(tab) = this.current_tab_mut() { tab.set_zoom(1.0); }
                                 this.status_hint = "显示比例已重置为 100%".to_string();
                                 cx.notify();
                             },
@@ -1635,7 +1636,7 @@ impl PlumeWorkspace {
                                     visual_theme == SheetVisualTheme::EyeCare,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.visual_theme = if s.visual_theme == SheetVisualTheme::EyeCare {
                                                 SheetVisualTheme::Default
                                             } else {
@@ -1658,7 +1659,7 @@ impl PlumeWorkspace {
                                     visual_theme == SheetVisualTheme::Night,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.visual_theme = if s.visual_theme == SheetVisualTheme::Night {
                                                 SheetVisualTheme::Default
                                             } else {
@@ -1695,7 +1696,7 @@ impl PlumeWorkspace {
                                     frozen_rows == 1 && frozen_cols == 0,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.state.set_frozen_panes(s.active_sheet, 1, 0);
                                             this.status_hint = "已冻结首行".to_string();
                                         }
@@ -1709,7 +1710,7 @@ impl PlumeWorkspace {
                                     frozen_rows == 0 && frozen_cols == 1,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.state.set_frozen_panes(s.active_sheet, 0, 1);
                                             this.status_hint = "已冻结首列".to_string();
                                         }
@@ -1729,7 +1730,7 @@ impl PlumeWorkspace {
                                     frozen_rows > 0 && frozen_cols > 0,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             let r = s.active_cell.row;
                                             let c = s.active_cell.col;
                                             s.state.set_frozen_panes(s.active_sheet, r, c);
@@ -1746,7 +1747,7 @@ impl PlumeWorkspace {
                                     frozen_rows == 0 && frozen_cols == 0,
                                     theme,
                                     |this, _, cx| {
-                                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                             s.state.set_frozen_panes(s.active_sheet, 0, 0);
                                             this.status_hint = "已取消冻结窗格".to_string();
                                         }
@@ -1792,7 +1793,7 @@ impl PlumeWorkspace {
                                 this.format_painter = None;
                                 this.format_painter_locked = false;
                                 this.status_hint = "已退出格式刷".to_string();
-                            } else if let DocumentTab::Sheet(s) = this.current_tab() {
+                            } else if let Some(DocumentTab::Sheet(s)) = this.current_tab() {
                                 this.format_painter = Some(s.active_cell_style());
                                 this.format_painter_locked = event.click_count >= 2;
                                 this.status_hint = if this.format_painter_locked {
@@ -1910,7 +1911,7 @@ impl PlumeWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let next = match s.active_cell_style().font_family.as_str() {
                                                             "SimSun" => "Microsoft YaHei",
                                                             "Microsoft YaHei" => "SimHei",
@@ -1948,7 +1949,7 @@ impl PlumeWorkspace {
                                         false,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.step_font_size(10);
                                             }
                                             cx.notify();
@@ -1961,7 +1962,7 @@ impl PlumeWorkspace {
                                         false,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.step_font_size(-10);
                                             }
                                             cx.notify();
@@ -1982,7 +1983,7 @@ impl PlumeWorkspace {
                                         style.bold,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.toggle_bold();
                                             }
                                             cx.notify();
@@ -1996,7 +1997,7 @@ impl PlumeWorkspace {
                                         style.italic,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.toggle_italic();
                                             }
                                             cx.notify();
@@ -2010,7 +2011,7 @@ impl PlumeWorkspace {
                                         style.underline,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.toggle_underline();
                                             }
                                             cx.notify();
@@ -2024,7 +2025,7 @@ impl PlumeWorkspace {
                                         style.fill_color.is_some(),
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let cur = s.active_cell_style().fill_color;
                                                 let next = match cur {
                                                     None => Some(ColorRgb::from_u32_rgb(0xFFF7D6)),
@@ -2056,7 +2057,7 @@ impl PlumeWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let cur = s.active_cell_style().text_color;
                                                         let next = match cur {
                                                             None => Some(ColorRgb::from_u32_rgb(0xC62828)),
@@ -2102,7 +2103,7 @@ impl PlumeWorkspace {
                                                 style.v_align == VerticalAlign::Top,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_vertical_align(VerticalAlign::Top);
                                                     }
                                                     cx.notify();
@@ -2115,7 +2116,7 @@ impl PlumeWorkspace {
                                                 style.v_align == VerticalAlign::Middle,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_vertical_align(VerticalAlign::Middle);
                                                     }
                                                     cx.notify();
@@ -2128,7 +2129,7 @@ impl PlumeWorkspace {
                                                 style.v_align == VerticalAlign::Bottom,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_vertical_align(VerticalAlign::Bottom);
                                                     }
                                                     cx.notify();
@@ -2148,7 +2149,7 @@ impl PlumeWorkspace {
                                                 style.h_align == HorizontalAlign::Left,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_horizontal_align(HorizontalAlign::Left);
                                                     }
                                                     cx.notify();
@@ -2162,7 +2163,7 @@ impl PlumeWorkspace {
                                                 style.h_align == HorizontalAlign::Center,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_horizontal_align(HorizontalAlign::Center);
                                                     }
                                                     cx.notify();
@@ -2176,7 +2177,7 @@ impl PlumeWorkspace {
                                                 style.h_align == HorizontalAlign::Right,
                                                 theme,
                                                 |this, _, cx| {
-                                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                         let _ = s.set_horizontal_align(HorizontalAlign::Right);
                                                     }
                                                     cx.notify();
@@ -2192,7 +2193,7 @@ impl PlumeWorkspace {
                                 is_merged,
                                 theme,
                                 |this, w, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         match s.toggle_merge_center() {
                                             Ok(true) => this.status_hint = "已合并居中选中区域".to_string(),
                                             Ok(false) => this.status_hint = "已取消合并单元格".to_string(),
@@ -2211,7 +2212,7 @@ impl PlumeWorkspace {
                                 style.wrap_text,
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let _ = s.toggle_wrap_text();
                                     }
                                     cx.notify();
@@ -2239,7 +2240,7 @@ impl PlumeWorkspace {
                                         fmt.is_empty(),
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.set_number_format(None);
                                             }
                                             cx.notify();
@@ -2252,7 +2253,7 @@ impl PlumeWorkspace {
                                         fmt.contains("yyyy"),
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.set_number_format(Some("yyyy-mm-dd".to_string()));
                                             }
                                             cx.notify();
@@ -2271,7 +2272,7 @@ impl PlumeWorkspace {
                                         fmt.contains('¥'),
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.set_number_format(Some("\"¥\"#,##0.00".to_string()));
                                             }
                                             cx.notify();
@@ -2284,7 +2285,7 @@ impl PlumeWorkspace {
                                         fmt.contains('%'),
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.set_number_format(Some("0.0%".to_string()));
                                             }
                                             cx.notify();
@@ -2297,7 +2298,7 @@ impl PlumeWorkspace {
                                         fmt == "#,##0.00",
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.set_number_format(Some("#,##0.00".to_string()));
                                             }
                                             cx.notify();
@@ -2310,7 +2311,7 @@ impl PlumeWorkspace {
                                         false,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.adjust_decimals(true);
                                             }
                                             cx.notify();
@@ -2323,7 +2324,7 @@ impl PlumeWorkspace {
                                         false,
                                         theme,
                                         |this, _, cx| {
-                                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                                 let _ = s.adjust_decimals(false);
                                             }
                                             cx.notify();
@@ -2347,7 +2348,7 @@ impl PlumeWorkspace {
                                 "条件格式",
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.add_cf_data_bar(ColorRgb::from_u32_rgb(0x1D6F42));
                                         this.status_hint = "已为选中数值区域添加数据条条件格式".to_string();
                                     }
@@ -2361,7 +2362,7 @@ impl PlumeWorkspace {
                                 "表格样式",
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let _ = s.apply_table_style(TableStylePreset::ClassicGreen);
                                         this.status_hint = "已对选区套用斑马纹表格样式".to_string();
                                     }
@@ -2385,7 +2386,7 @@ impl PlumeWorkspace {
                                 "求和",
                                 theme,
                                 |this, w, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut()
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
                                         && let Ok(f) = s.apply_auto_sum()
                                     {
                                         this.status_hint = format!("已自动求和 {f}");
@@ -2402,7 +2403,7 @@ impl PlumeWorkspace {
                                 has_filter,
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let on = s.toggle_auto_filter();
                                         this.filter_popup_col = None;
                                         this.status_hint = if on {
@@ -2421,7 +2422,7 @@ impl PlumeWorkspace {
                                 "排序",
                                 theme,
                                 |this, w, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut()
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
                                         && let Ok(n) = s.sort_active_column(true)
                                     {
                                         this.status_hint = format!("已按当前列升序排序（变更 {n} 格）");
@@ -2437,7 +2438,7 @@ impl PlumeWorkspace {
                                 "行和列",
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let c = s.active_cell.col;
                                         let r = s.active_cell.row;
                                         let fw = s.state.auto_fit_col_width(s.active_sheet, c);
@@ -2455,7 +2456,7 @@ impl PlumeWorkspace {
                                 "工作表",
                                 theme,
                                 |this, w, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let idx = s.add_sheet();
                                         this.status_hint = format!("已新建工作表 Sheet{}", idx + 1);
                                     }
@@ -2471,7 +2472,7 @@ impl PlumeWorkspace {
                                 frozen_rows > 0 || frozen_cols > 0,
                                 theme,
                                 |this, _, cx| {
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         if s.state.frozen_rows(s.active_sheet) > 0
                                             || s.state.frozen_cols(s.active_sheet) > 0
                                         {

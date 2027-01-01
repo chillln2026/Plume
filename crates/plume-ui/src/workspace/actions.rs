@@ -1,5 +1,7 @@
 //! 文档编辑、文件读写、多标签切换、剪贴板互通、工作表重命名与 Word 查找替换动作。
 
+use std::path::PathBuf;
+
 use gpui::{ClipboardItem, Context, Focusable, Pixels, Point, TextAlign, Window, rgb};
 use plume_doc::{DocCursor, DocRange, WordDocument, WordState};
 use plume_io::DocumentFormat;
@@ -8,14 +10,16 @@ use plume_sheet::SheetDocument;
 use crate::clipboard::{read_sheet_clipboard, write_sheet_clipboard};
 use crate::doc_canvas::DocCanvasAction;
 use crate::doc_editor::DocEditorEvent;
-use crate::native_dialog::{open_office_file_dialog, save_office_file_dialog};
+use crate::native_dialog::{
+    open_office_file_dialog, record_recent_file, save_office_file_dialog,
+};
 
 use super::{ClosePrompt, ContextMenuKind, DocumentTab, PlumeWorkspace, RibbonTab};
 
 impl PlumeWorkspace {
     /// 同步公式栏文本为当前活动单元格的原始输入或公式。
     pub(super) fn sync_formula_bar_from_active_cell(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
-        if let DocumentTab::Sheet(sheet) = self.current_tab() {
+        if let Some(DocumentTab::Sheet(sheet)) = self.current_tab() {
             let text = sheet.active_formula_bar_text();
             self.formula_input.update(cx, |input, cx| {
                 input.set_text(text, window, cx);
@@ -31,12 +35,12 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         let (coord, text) = match self.current_tab() {
-            DocumentTab::Sheet(sheet) => {
+            Some(DocumentTab::Sheet(sheet)) => {
                 let c = sheet.active_cell;
                 let t = initial_override.unwrap_or_else(|| sheet.active_formula_bar_text());
                 (c, t)
             }
-            DocumentTab::Doc(_) => return,
+            _ => return,
         };
         self.cell_editing = true;
         self.editing_coord = coord;
@@ -61,14 +65,14 @@ impl PlumeWorkspace {
     ) {
         let target = if self.cell_editing {
             self.editing_coord
-        } else if let DocumentTab::Sheet(sheet) = self.current_tab() {
+        } else if let Some(DocumentTab::Sheet(sheet)) = self.current_tab() {
             sheet.active_cell
         } else {
             return;
         };
 
         let mut committed_ok = false;
-        if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
             match sheet.commit_cell_edit(target, value.clone()) {
                 Ok(()) => {
                     committed_ok = true;
@@ -96,18 +100,21 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 将焦点平滑交回当前模式对应的主编辑容器（Word 交回整篇编辑器，表格交回工作区焦点），保障快捷键与键入永不失效。
+    /// 将焦点平滑交回当前模式对应的主编辑容器（Word 交回整篇编辑器，表格或首页交回工作区焦点），保障快捷键与键入永不失效。
     pub(super) fn restore_primary_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 if self.doc_editing_table_cell.is_none() && !self.doc_find_open {
                     self.focus_doc_editor(window, cx);
                 }
             }
-            DocumentTab::Sheet(_) => {
+            Some(DocumentTab::Sheet(_)) => {
                 if !self.cell_editing && !self.doc_find_open && !self.sheet_comment_open {
                     window.focus(&self.workspace_focus, cx);
                 }
+            }
+            None => {
+                window.focus(&self.workspace_focus, cx);
             }
         }
     }
@@ -115,7 +122,7 @@ impl PlumeWorkspace {
     /// 快捷键 `Ctrl+A` 全选（表格选中当前已用数据区，Word 全选整篇正文）。
     pub(super) fn select_all_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab_mut() {
-            DocumentTab::Sheet(sheet) => {
+            Some(DocumentTab::Sheet(sheet)) => {
                 let (max_r, max_c) = sheet.state.used_bounds(sheet.active_sheet);
                 let end_r = max_r.max(20);
                 let end_c = max_c.max(10);
@@ -127,12 +134,13 @@ impl PlumeWorkspace {
                 self.status_hint = format!("已全选工作表区域 {}", sheet.selection.to_a1());
                 self.sync_formula_bar_from_active_cell(Some(window), cx);
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 self.doc_editor
                     .update(cx, |ed, cx| ed.select_all_document(window, cx));
                 self.focus_doc_editor(window, cx);
                 self.status_hint = "已全选整篇文档".to_string();
             }
+            None => return,
         }
         cx.notify();
     }
@@ -140,15 +148,16 @@ impl PlumeWorkspace {
     /// 快捷键 `Ctrl+B` 切换加粗（支持表格选区与 Word 跨段选区）。
     pub(super) fn toggle_bold_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            Some(DocumentTab::Sheet(_)) => {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     let _ = s.toggle_bold();
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 self.apply_doc_format_to_selection(|st, p| st.toggle_paragraph_bold(p), window, cx);
                 return;
             }
+            None => return,
         }
         cx.notify();
     }
@@ -156,12 +165,12 @@ impl PlumeWorkspace {
     /// 快捷键 `Ctrl+I` 切换斜体（支持表格选区与 Word 跨段选区）。
     pub(super) fn toggle_italic_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            Some(DocumentTab::Sheet(_)) => {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     let _ = s.toggle_italic();
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 self.apply_doc_format_to_selection(
                     |st, p| st.toggle_paragraph_italic(p),
                     window,
@@ -169,6 +178,7 @@ impl PlumeWorkspace {
                 );
                 return;
             }
+            None => return,
         }
         cx.notify();
     }
@@ -176,12 +186,12 @@ impl PlumeWorkspace {
     /// 快捷键 `Ctrl+U` 切换下划线（支持表格选区与 Word 跨段选区）。
     pub(super) fn toggle_underline_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            Some(DocumentTab::Sheet(_)) => {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     let _ = s.toggle_underline();
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 self.apply_doc_format_to_selection(
                     |st, p| st.toggle_paragraph_underline(p),
                     window,
@@ -189,13 +199,15 @@ impl PlumeWorkspace {
                 );
                 return;
             }
+            None => return,
         }
         cx.notify();
     }
 
     /// 将焦点平滑交回 Word 整篇直接编辑器（保持光标常驻可键入状态）。
     pub(super) fn focus_doc_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.current_tab(), DocumentTab::Doc(_)) && self.doc_editing_table_cell.is_none()
+        if matches!(self.current_tab(), Some(DocumentTab::Doc(_)))
+            && self.doc_editing_table_cell.is_none()
         {
             let h = self.doc_editor.focus_handle(cx);
             window.focus(&h, cx);
@@ -211,10 +223,10 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         let texts = match self.current_tab() {
-            DocumentTab::Doc(doc) => (0..doc.state.paragraph_count())
+            Some(DocumentTab::Doc(doc)) => (0..doc.state.paragraph_count())
                 .map(|i| doc.state.paragraph_text(i))
                 .collect::<Vec<_>>(),
-            DocumentTab::Sheet(_) => return,
+            _ => return,
         };
         self.doc_editor.update(cx, |ed, cx| {
             ed.sync_from_paragraphs(texts, override_sel, window, cx);
@@ -229,7 +241,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         let span = self.doc_editor.read(cx).selected_para_span();
-        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
             doc.apply_to_para_span(span, f);
         }
         self.focus_doc_editor(window, cx);
@@ -248,14 +260,14 @@ impl PlumeWorkspace {
             self.commit_active_doc_editor(cur_val, window, cx);
         }
         let target = match self.current_tab_mut() {
-            DocumentTab::Doc(doc) => {
+            Some(DocumentTab::Doc(doc)) => {
                 let clamped = para_idx.min(doc.state.paragraph_count().saturating_sub(1));
                 doc.active_paragraph = clamped;
                 doc.active_table = None;
                 let end_off = doc.state.paragraph_text(clamped).len();
                 DocCursor::new(clamped, end_off)
             }
-            DocumentTab::Sheet(_) => return,
+            _ => return,
         };
         self.sync_doc_editor_from_active_doc(Some(DocRange::collapsed(target)), Some(window), cx);
         self.focus_doc_editor(window, cx);
@@ -276,7 +288,7 @@ impl PlumeWorkspace {
                 text,
             } => {
                 let mut next_cursor = None;
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     if let Some((base_p, base_txt)) = restore_ime_base {
                         let _ = doc.state.set_paragraph_text(base_p, &base_txt);
                     }
@@ -291,8 +303,8 @@ impl PlumeWorkspace {
                 }
                 if let Some(cur) = next_cursor {
                     let latest_para_text = match self.current_tab() {
-                        DocumentTab::Doc(doc) => doc.state.paragraph_text(cur.para),
-                        DocumentTab::Sheet(_) => String::new(),
+                        Some(DocumentTab::Doc(doc)) => doc.state.paragraph_text(cur.para),
+                        _ => String::new(),
                     };
                     self.record_wal(
                         "doc_edit",
@@ -307,7 +319,7 @@ impl PlumeWorkspace {
                 cx.notify();
             }
             DocEditorEvent::ImePreview { para, text } => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     let _ = doc.state.set_paragraph_text(para, &text);
                     doc.active_paragraph = para;
                 }
@@ -317,13 +329,13 @@ impl PlumeWorkspace {
                 para,
                 original_text,
             } => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     let _ = doc.state.set_paragraph_text(para, &original_text);
                 }
                 cx.notify();
             }
             DocEditorEvent::SelectionChanged(range) => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     let clamped = range
                         .head
                         .para
@@ -389,7 +401,7 @@ impl PlumeWorkspace {
             self.commit_active_doc_editor(cur_val, window, cx);
         }
         let (text, font_px, line_h) = match self.current_tab_mut() {
-            DocumentTab::Doc(doc) => {
+            Some(DocumentTab::Doc(doc)) => {
                 doc.active_table = Some(table_idx);
                 let zoom = doc.zoom.clamp(0.6, 1.8);
                 let px_sz = (12.5 * zoom).clamp(10.0, 22.0);
@@ -399,7 +411,7 @@ impl PlumeWorkspace {
                     (px_sz * 1.45).max(px_sz + 4.0),
                 )
             }
-            DocumentTab::Sheet(_) => return,
+            _ => return,
         };
         self.doc_editing_table_cell = Some((table_idx, row, col));
         self.doc_input.update(cx, |input, cx| {
@@ -427,7 +439,7 @@ impl PlumeWorkspace {
         if let Some((t_idx, r, c)) = self.doc_editing_table_cell {
             self.commit_active_doc_editor(value, window, cx);
             let next_cell = match self.current_tab() {
-                DocumentTab::Doc(doc) => doc
+                Some(DocumentTab::Doc(doc)) => doc
                     .state
                     .body_blocks_view()
                     .into_iter()
@@ -448,7 +460,7 @@ impl PlumeWorkspace {
                         }
                         _ => None,
                     }),
-                DocumentTab::Sheet(_) => None,
+                _ => None,
             };
             if let Some((nt, nr, nc)) = next_cell {
                 self.begin_doc_table_cell_edit(nt, nr, nc, window, cx);
@@ -466,7 +478,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         if let Some((t_idx, row, col)) = self.doc_editing_table_cell.take() {
-            if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+            if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                 match doc.commit_table_cell_text(t_idx, row, col, value.clone()) {
                     Ok(()) => {
                         self.status_hint =
@@ -546,7 +558,7 @@ impl PlumeWorkspace {
                 );
             }
             DocCanvasAction::AddTableRow(t_idx) => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     doc.active_table = Some(t_idx);
                     match doc.add_row_to_table(t_idx) {
                         Ok(rows) => {
@@ -560,7 +572,7 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::RemoveTableRow(t_idx) => {
                 self.doc_editing_table_cell = None;
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     doc.active_table = Some(t_idx);
                     match doc.remove_last_row_from_table(t_idx) {
                         Ok(true) => {
@@ -575,7 +587,7 @@ impl PlumeWorkspace {
                 cx.notify();
             }
             DocCanvasAction::AddTableCol(t_idx) => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     doc.active_table = Some(t_idx);
                     match doc.add_col_to_table(t_idx) {
                         Ok(()) => {
@@ -588,7 +600,7 @@ impl PlumeWorkspace {
             }
             DocCanvasAction::DeleteTable(t_idx) => {
                 self.doc_editing_table_cell = None;
-                if let DocumentTab::Doc(doc) = self.current_tab_mut()
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut()
                     && doc.delete_table(t_idx)
                 {
                     self.status_hint = format!("已删除嵌入式表格 #{}", t_idx + 1);
@@ -596,13 +608,37 @@ impl PlumeWorkspace {
                 cx.notify();
             }
             DocCanvasAction::LoadMorePages => {
-                if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+                if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
                     doc.load_more_pages();
                     self.status_hint = format!("已扩展懒分页窗口至前 {} 页", doc.rendered_page_limit);
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// 切换回固定 WPS「首页」标签（保留所有已打开文档在后台，不关闭任何文档）。
+    pub(super) fn switch_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_inline_edits(window, cx);
+        self.cell_editing = false;
+        self.doc_editing_table_cell = None;
+        self.doc_find_open = false;
+        self.sheet_comment_open = false;
+        self.context_menu = None;
+        self.file_menu_open = false;
+        self.filter_popup_col = None;
+        self.format_painter = None;
+        self.format_painter_locked = false;
+        self.fill_dragging = false;
+        self.fill_preview = None;
+        self.resizing_col = None;
+        self.resizing_row = None;
+        self.resize_guide = None;
+        self.grid_hover_cursor = None;
+        self.renaming_sheet_idx = None;
+        self.active_tab = None;
+        window.focus(&self.workspace_focus, cx);
+        cx.notify();
     }
 
     /// 切换文档标签页并自动同步主题色、Ribbon 页签、公式栏及 Word 直接编辑焦点。
@@ -627,21 +663,23 @@ impl PlumeWorkspace {
         self.resize_guide = None;
         self.grid_hover_cursor = None;
         self.renaming_sheet_idx = None;
-        self.active_tab = idx;
+        self.active_tab = Some(idx);
         // 切换模式时若原 RibbonTab 在新模式不存在则回退至“开始”
-        let mode = self.current_tab().mode();
-        if !RibbonTab::tabs_for_mode(mode)
-            .iter()
-            .any(|(t, _)| *t == self.ribbon_tab)
-        {
-            self.ribbon_tab = RibbonTab::Home;
+        if let Some(tab) = self.current_tab() {
+            let mode = tab.mode();
+            if !RibbonTab::tabs_for_mode(mode)
+                .iter()
+                .any(|(t, _)| *t == self.ribbon_tab)
+            {
+                self.ribbon_tab = RibbonTab::Home;
+            }
         }
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
+            Some(DocumentTab::Sheet(_)) => {
                 self.sync_formula_bar_from_active_cell(Some(window), cx);
                 window.focus(&self.workspace_focus, cx);
             }
-            DocumentTab::Doc(doc) => {
+            Some(DocumentTab::Doc(doc)) => {
                 let p = doc
                     .active_paragraph
                     .min(doc.state.paragraph_count().saturating_sub(1));
@@ -654,6 +692,9 @@ impl PlumeWorkspace {
                 let dh = self.doc_editor.focus_handle(cx);
                 window.focus(&dh, cx);
                 window.prevent_default();
+            }
+            None => {
+                window.focus(&self.workspace_focus, cx);
             }
         }
         cx.notify();
@@ -681,7 +722,7 @@ impl PlumeWorkspace {
         if idx >= self.tabs.len() {
             return;
         }
-        if idx == self.active_tab {
+        if self.active_tab == Some(idx) {
             self.flush_pending_inline_edits(window, cx);
         }
         if self.tabs[idx].is_dirty() {
@@ -778,20 +819,29 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 直接关闭指定文档标签页（保留至少一个空白标签）。
+    /// 直接关闭指定文档标签页（关闭最后一个文档标签时平滑返回 WPS「首页」）。
     pub(super) fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
-            let blank = SheetDocument::new_blank("工作簿1.xlsx").expect("创建空白工作簿");
-            self.tabs.push(DocumentTab::Sheet(blank));
-            self.active_tab = 0;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+            self.switch_to_home(window, cx);
+            return;
         }
-        self.switch_tab(self.active_tab, window, cx);
+        match self.active_tab {
+            None => {
+                cx.notify();
+            }
+            Some(cur) => {
+                let next = if cur > idx {
+                    cur - 1
+                } else {
+                    cur.min(self.tabs.len() - 1)
+                };
+                self.switch_tab(next, window, cx);
+            }
+        }
     }
 
     /// 新建空白电子表格标签页。
@@ -839,9 +889,35 @@ impl PlumeWorkspace {
             cx.notify();
             return;
         };
+        self.open_file_from_path(path, window, cx);
+    }
+
+    /// 从指定磁盘路径打开本地 Office 文档（若已打开则直接切换，并自动记录至首页「最近打开」列表）。
+    pub(super) fn open_file_from_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_menu_open = false;
+        let norm = path.display().to_string();
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.file_path()
+                .is_some_and(|p| p.display().to_string().eq_ignore_ascii_case(&norm))
+        }) {
+            self.status_hint = format!("已切换至已打开的 {}", self.tabs[existing_idx].title());
+            self.switch_tab(existing_idx, window, cx);
+            return;
+        }
+        if !path.is_file() {
+            self.status_hint = format!("文件不存在或已移动：{}", path.display());
+            cx.notify();
+            return;
+        }
         match DocumentFormat::from_path(&path) {
             Some(fmt) if fmt.is_spreadsheet() => match SheetDocument::open(&path) {
                 Ok(doc) => {
+                    record_recent_file(&mut self.recent_files, &path, true);
                     self.tabs.push(DocumentTab::Sheet(doc));
                     let idx = self.tabs.len() - 1;
                     self.status_hint = format!("已打开 {}", path.display());
@@ -854,6 +930,7 @@ impl PlumeWorkspace {
             },
             Some(fmt) if fmt.is_word() => match WordDocument::open(&path) {
                 Ok(doc) => {
+                    record_recent_file(&mut self.recent_files, &path, false);
                     self.tabs.push(DocumentTab::Doc(doc));
                     let idx = self.tabs.len() - 1;
                     self.status_hint = format!("已打开 {}", path.display());
@@ -901,6 +978,10 @@ impl PlumeWorkspace {
 
         match res {
             Ok(()) => {
+                if let Some(saved_path) = self.tabs[idx].file_path().cloned() {
+                    let is_sheet = matches!(self.tabs[idx], DocumentTab::Sheet(_));
+                    record_recent_file(&mut self.recent_files, &saved_path, is_sheet);
+                }
                 if let Some(wal) = self.wal.as_mut() {
                     let _ = wal.checkpoint_clear();
                     self.wal_entry_count = 0;
@@ -915,28 +996,34 @@ impl PlumeWorkspace {
         }
     }
 
-    /// 保存当前文档（未关联路径时自动触发另存为对话框）。
+    /// 保存当前文档（未关联路径时自动触发另存为对话框；首页状态下安全忽略）。
     pub(super) fn save_action(&mut self, save_as: bool, cx: &mut Context<Self>) {
         self.file_menu_open = false;
-        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        let Some(idx) = self.active_tab else {
+            cx.notify();
+            return;
+        };
         self.save_tab_at(idx, save_as, cx);
         cx.notify();
     }
 
     /// 执行撤销操作并刷新视图、公式栏与 Word 连续编辑器镜像（保持输入焦点不丢失）。
     pub(super) fn undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let res = match self.current_tab_mut() {
+        let Some(res) = self.current_tab_mut().map(|tab| match tab {
             DocumentTab::Sheet(s) => s.undo(),
             DocumentTab::Doc(d) => d.undo(),
+        }) else {
+            return;
         };
         if let Ok(Some(label)) = res {
             self.status_hint = format!("已撤销: {label}");
             match self.current_tab() {
-                DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
-                DocumentTab::Doc(_) => {
+                Some(DocumentTab::Sheet(_)) => self.sync_formula_bar_from_active_cell(Some(window), cx),
+                Some(DocumentTab::Doc(_)) => {
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
                     self.focus_doc_editor(window, cx);
                 }
+                None => {}
             }
         } else {
             self.restore_primary_focus(window, cx);
@@ -946,18 +1033,21 @@ impl PlumeWorkspace {
 
     /// 执行重做操作并刷新视图、公式栏与 Word 连续编辑器镜像（保持输入焦点不丢失）。
     pub(super) fn redo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let res = match self.current_tab_mut() {
+        let Some(res) = self.current_tab_mut().map(|tab| match tab {
             DocumentTab::Sheet(s) => s.redo(),
             DocumentTab::Doc(d) => d.redo(),
+        }) else {
+            return;
         };
         if let Ok(Some(label)) = res {
             self.status_hint = format!("已重做: {label}");
             match self.current_tab() {
-                DocumentTab::Sheet(_) => self.sync_formula_bar_from_active_cell(Some(window), cx),
-                DocumentTab::Doc(_) => {
+                Some(DocumentTab::Sheet(_)) => self.sync_formula_bar_from_active_cell(Some(window), cx),
+                Some(DocumentTab::Doc(_)) => {
                     self.sync_doc_editor_from_active_doc(None, Some(window), cx);
                     self.focus_doc_editor(window, cx);
                 }
+                None => {}
             }
         } else {
             self.restore_primary_focus(window, cx);
@@ -968,7 +1058,7 @@ impl PlumeWorkspace {
     /// 复制选区内容到系统剪贴板（表格写入 `CF_HTML` + `TSV`，Word 支持跨段选区精确复制）。
     pub(super) fn copy_action(&mut self, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(s) => {
+            Some(DocumentTab::Sheet(s)) => {
                 let tsv = s.copy_selection_tsv();
                 let html = s.copy_selection_html();
                 if write_sheet_clipboard(&tsv, &html) {
@@ -978,7 +1068,7 @@ impl PlumeWorkspace {
                     self.status_hint = "已复制选区 (TSV)".to_string();
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 if self.doc_editing_table_cell.is_some() {
                     let txt = self.doc_input.read(cx).text().to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
@@ -992,6 +1082,7 @@ impl PlumeWorkspace {
                     }
                 }
             }
+            None => return,
         }
         cx.notify();
     }
@@ -999,15 +1090,15 @@ impl PlumeWorkspace {
     /// 剪切选区内容到系统剪贴板。
     pub(super) fn cut_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
+            Some(DocumentTab::Sheet(_)) => {
                 self.copy_action(cx);
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     let _ = s.clear_selection();
                     self.sync_formula_bar_from_active_cell(Some(window), cx);
                     self.status_hint = "已剪切选区".to_string();
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 if self.doc_editing_table_cell.is_some() {
                     let txt = self.doc_input.read(cx).text().to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
@@ -1022,6 +1113,7 @@ impl PlumeWorkspace {
                     }
                 }
             }
+            None => return,
         }
         cx.notify();
     }
@@ -1029,8 +1121,8 @@ impl PlumeWorkspace {
     /// 从系统剪贴板粘贴（表格解析 `CF_HTML` / `TSV`，Word 支持多行多段落直接粘贴）。
     pub(super) fn paste_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_tab() {
-            DocumentTab::Sheet(_) => {
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            Some(DocumentTab::Sheet(_)) => {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     if let Some(rows) = read_sheet_clipboard() {
                         if s.paste_rows(&rows).is_ok() {
                             let count: usize = rows.iter().map(Vec::len).sum();
@@ -1050,7 +1142,7 @@ impl PlumeWorkspace {
                     }
                 }
             }
-            DocumentTab::Doc(_) => {
+            Some(DocumentTab::Doc(_)) => {
                 if self.doc_editing_table_cell.is_some() {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let clean = text.replace(['\r', '\n'], " ");
@@ -1067,6 +1159,7 @@ impl PlumeWorkspace {
                     }
                 }
             }
+            None => return,
         }
         cx.notify();
     }
@@ -1074,7 +1167,7 @@ impl PlumeWorkspace {
     /// 开始重命名当前激活工作表。
     pub(super) fn begin_sheet_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (idx, cur_name) = match self.current_tab() {
-            DocumentTab::Sheet(s) => {
+            Some(DocumentTab::Sheet(s)) => {
                 let name = s
                     .sheets_meta()
                     .into_iter()
@@ -1083,7 +1176,7 @@ impl PlumeWorkspace {
                     .unwrap_or_else(|| format!("Sheet{}", s.active_sheet + 1));
                 (s.active_sheet, name)
             }
-            DocumentTab::Doc(_) => return,
+            _ => return,
         };
         self.renaming_sheet_idx = Some(idx);
         self.sheet_rename_input.update(cx, |input, cx| {
@@ -1105,7 +1198,7 @@ impl PlumeWorkspace {
         self.renaming_sheet_idx = None;
         let trimmed = new_name.trim().to_string();
         if !trimmed.is_empty()
-            && let DocumentTab::Sheet(s) = self.current_tab_mut()
+            && let Some(DocumentTab::Sheet(s)) = self.current_tab_mut()
         {
             match s.rename_active_sheet(&trimmed) {
                 Ok(()) => {
@@ -1168,7 +1261,7 @@ impl PlumeWorkspace {
         }
         let case_sensitive = self.doc_find_case_sensitive;
         let mut active_idx = self.doc_find_active_match;
-        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
             let matches = doc.find_matches(&query, case_sensitive);
             if matches.is_empty() {
                 self.doc_find_active_match = 0;
@@ -1209,8 +1302,8 @@ impl PlumeWorkspace {
         }
         let case_sensitive = self.doc_find_case_sensitive;
         let total = match self.current_tab() {
-            DocumentTab::Doc(doc) => doc.find_matches(&query, case_sensitive).len(),
-            DocumentTab::Sheet(_) => 0,
+            Some(DocumentTab::Doc(doc)) => doc.find_matches(&query, case_sensitive).len(),
+            _ => 0,
         };
         if total == 0 {
             self.status_hint = format!("未找到「{query}」");
@@ -1233,7 +1326,7 @@ impl PlumeWorkspace {
         let case_sensitive = self.doc_find_case_sensitive;
         let idx = self.doc_find_active_match;
         let mut replaced = false;
-        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
             let matches = doc.find_matches(&query, case_sensitive);
             if let Some(m) = matches.get(idx).or_else(|| matches.first())
                 && doc.replace_single_match(m, &replacement).unwrap_or(false)
@@ -1264,7 +1357,7 @@ impl PlumeWorkspace {
         let replacement = self.doc_replace_input.read(cx).text().to_string();
         let case_sensitive = self.doc_find_case_sensitive;
         let mut count = 0usize;
-        if let DocumentTab::Doc(doc) = self.current_tab_mut() {
+        if let Some(DocumentTab::Doc(doc)) = self.current_tab_mut() {
             count = doc
                 .replace_all_undoable(&query, &replacement, case_sensitive)
                 .unwrap_or(0);
@@ -1294,8 +1387,8 @@ impl PlumeWorkspace {
         }
         let cs = self.doc_find_case_sensitive;
         let hits = match self.current_tab() {
-            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
-            DocumentTab::Doc(_) => Vec::new(),
+            Some(DocumentTab::Sheet(s)) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            _ => Vec::new(),
         };
         if hits.is_empty() {
             self.doc_find_active_match = 0;
@@ -1307,7 +1400,7 @@ impl PlumeWorkspace {
         let next_idx = (cur + delta).rem_euclid(hits.len() as isize) as usize;
         self.doc_find_active_match = next_idx;
         let target = hits[next_idx];
-        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
             s.active_cell = target;
             s.selection = plume_sheet::CellRange::single(target);
             let cell_top = target.row as f32 * plume_sheet::DEFAULT_ROW_HEIGHT_PX * s.zoom;
@@ -1338,8 +1431,8 @@ impl PlumeWorkspace {
         let replacement = self.doc_replace_input.read(cx).text().to_string();
         let cs = self.doc_find_case_sensitive;
         let hits = match self.current_tab() {
-            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
-            DocumentTab::Doc(_) => Vec::new(),
+            Some(DocumentTab::Sheet(s)) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            _ => Vec::new(),
         };
         let Some(&target) = hits.get(self.doc_find_active_match).or_else(|| hits.first()) else {
             self.status_hint = format!("未找到可替换的「{query}」");
@@ -1347,7 +1440,7 @@ impl PlumeWorkspace {
             return;
         };
         let mut ok = false;
-        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
             let raw = s.state.get_cell_input(s.active_sheet, target.row, target.col);
             let next = replace_substring(&raw, &query, &replacement, cs);
             if next != raw && s.commit_cell_edit(target, next).is_ok() {
@@ -1373,11 +1466,11 @@ impl PlumeWorkspace {
         let replacement = self.doc_replace_input.read(cx).text().to_string();
         let cs = self.doc_find_case_sensitive;
         let hits = match self.current_tab() {
-            DocumentTab::Sheet(s) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
-            DocumentTab::Doc(_) => Vec::new(),
+            Some(DocumentTab::Sheet(s)) => s.state.find_all_matching_cells(s.active_sheet, &query, cs),
+            _ => Vec::new(),
         };
         let mut replaced = 0usize;
-        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
             for target in hits {
                 let raw = s.state.get_cell_input(s.active_sheet, target.row, target.col);
                 let next = replace_substring(&raw, &query, &replacement, cs);
@@ -1398,12 +1491,12 @@ impl PlumeWorkspace {
     /// 打开当前活动单元格的批注编辑器（有批注时载入原文，无批注时新建）。
     pub(super) fn open_sheet_comment_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let existing = match self.current_tab() {
-            DocumentTab::Sheet(s) => s
+            Some(DocumentTab::Sheet(s)) => s
                 .state
                 .cell_comment(s.active_sheet, s.active_cell.row, s.active_cell.col)
                 .unwrap_or("")
                 .to_string(),
-            DocumentTab::Doc(_) => return,
+            _ => return,
         };
         self.sheet_comment_open = true;
         self.sheet_comment_input.update(cx, |input, cx| {
@@ -1423,7 +1516,7 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.sheet_comment_open = false;
-        if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
             let coord = s.active_cell;
             s.state
                 .set_cell_comment(s.active_sheet, coord.row, coord.col, text.clone());
@@ -1440,7 +1533,7 @@ impl PlumeWorkspace {
     /// 在全部批注之间跳转（`delta = 1` 下一条 / `-1` 上一条）。
     pub(super) fn step_sheet_comment(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let target_opt = match self.current_tab() {
-            DocumentTab::Sheet(s) => {
+            Some(DocumentTab::Sheet(s)) => {
                 let mut coords: Vec<plume_sheet::CellCoord> = s
                     .state
                     .comments_map(s.active_sheet)
@@ -1466,10 +1559,10 @@ impl PlumeWorkspace {
                     Some((coords[idx], coords.len(), idx + 1))
                 }
             }
-            DocumentTab::Doc(_) => None,
+            _ => None,
         };
         if let Some((coord, total, ord)) = target_opt {
-            if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                 s.active_cell = coord;
                 s.selection = plume_sheet::CellRange::single(coord);
                 let comment_preview = s

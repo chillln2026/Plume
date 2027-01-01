@@ -1,0 +1,686 @@
+//! 经典 WPS 风格零广告「首页」工作台：快速新建空白表格/文档、打开本地文件、最近文档列表与按需示例入口。
+
+use gpui::{AnyElement, Context, FontWeight, MouseButton, Rgba, div, prelude::*, px, rgb};
+
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::native_dialog::{format_relative_time_cn, save_recent_files};
+use crate::theme::OfficeTheme;
+
+use super::PlumeWorkspace;
+
+/// 首页「最近使用」列表的文档类型筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecentFilter {
+    All,
+    Sheet,
+    Doc,
+}
+
+impl PlumeWorkspace {
+    /// 渲染简洁现代、零广告的 WPS 风格「首页」主视图。
+    pub(super) fn render_home_page(
+        &self,
+        theme: OfficeTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let filter = self.home_recent_filter;
+        let filtered_recent: Vec<(usize, &_)> = self
+            .recent_files
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| match filter {
+                RecentFilter::All => true,
+                RecentFilter::Sheet => e.is_sheet,
+                RecentFilter::Doc => !e.is_sheet,
+            })
+            .collect();
+
+        let action_card = |id: &'static str,
+                           icon: LucideIcon,
+                           icon_fg: Rgba,
+                           icon_bg: Rgba,
+                           title: &'static str,
+                           subtitle: &'static str,
+                           hover_border: Rgba,
+                           on_click: fn(&mut Self, &mut gpui::Window, &mut Context<Self>),
+                           cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(180.0))
+                .p(px(16.0))
+                .rounded(px(10.0))
+                .bg(theme.surface_white)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .hover(move |s| s.border_color(hover_border).bg(rgb(0xFCFDFE)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| {
+                        w.prevent_default();
+                        on_click(this, w, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .h(px(42.0))
+                        .rounded(px(10.0))
+                        .bg(icon_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(lucide_icon(icon, 21.0, icon_fg)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(subtitle),
+                        ),
+                )
+        };
+
+        let filter_pill = |id: &'static str, label: &'static str, kind: RecentFilter, cx: &mut Context<Self>| {
+            let active = filter == kind;
+            div()
+                .id(id)
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(px(12.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .when(active, |d| {
+                    d.bg(theme.accent_tint)
+                        .text_color(theme.accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.text_color(theme.text_secondary)
+                        .hover(move |s| s.bg(theme.hover_bg))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| {
+                        w.prevent_default();
+                        this.home_recent_filter = kind;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        // 最近使用列表主体
+        let mut recent_list = div().flex().flex_col().w_full();
+        if filtered_recent.is_empty() {
+            recent_list = recent_list.child(
+                div()
+                    .w_full()
+                    .py(px(44.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .rounded(px(22.0))
+                            .bg(rgb(0xEEF2F6))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide_icon(LucideIcon::Clock, 20.0, theme.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child("暂无最近打开的文档"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("点击上方「新建空白表格 / 文档」或「打开本地文件」即可开始办公"),
+                    ),
+            );
+        } else {
+            for (row_idx, (orig_idx, entry)) in filtered_recent.into_iter().enumerate() {
+                let path_for_open = entry.path.clone();
+                let path_for_remove = entry.path.clone();
+                let is_sheet = entry.is_sheet;
+                let badge_icon = if is_sheet {
+                    LucideIcon::FileSpreadsheet
+                } else {
+                    LucideIcon::FileText
+                };
+                let badge_fg = if is_sheet {
+                    rgb(0x1D6F42)
+                } else {
+                    rgb(0x2B579A)
+                };
+                let badge_bg = if is_sheet {
+                    rgb(0xE6F4EC)
+                } else {
+                    rgb(0xE8F0FA)
+                };
+                let parent_dir = entry
+                    .path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let time_label = format_relative_time_cn(entry.opened_at_secs);
+                let exists = entry.path.is_file();
+
+                recent_list = recent_list.child(
+                    div()
+                        .id(("home-recent-row", orig_idx))
+                        .w_full()
+                        .h(px(48.0))
+                        .px(px(14.0))
+                        .when(row_idx > 0, |d| d.border_t_1().border_color(rgb(0xEEF2F6)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(0xF6F9FC)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                w.prevent_default();
+                                this.open_file_from_path(path_for_open.clone(), w, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(7.0))
+                                        .bg(badge_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(lucide_icon(badge_icon, 15.0, badge_fg)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if exists {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .overflow_hidden()
+                                                        .child(entry.title.clone()),
+                                                )
+                                                .when(!exists, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(rgb(0xFDECEA))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(0xC62828))
+                                                            .child("文件已移动或删除"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .overflow_hidden()
+                                                .child(parent_dir),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(time_label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("home-recent-del", orig_idx))
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0xE2E8F0)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, w, cx| {
+                                                cx.stop_propagation();
+                                                w.prevent_default();
+                                                let norm = path_for_remove.display().to_string();
+                                                this.recent_files.retain(|e| {
+                                                    !e.path
+                                                        .display()
+                                                        .to_string()
+                                                        .eq_ignore_ascii_case(&norm)
+                                                });
+                                                save_recent_files(&this.recent_files);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(lucide_icon(LucideIcon::X, 12.0, theme.text_muted)),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        // 内置演示模板按需体验小卡片（绝不强制在启动时打开）
+        let sample_card = div()
+            .flex_1()
+            .min_w(px(200.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_white)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_secondary)
+                    .child(lucide_icon(LucideIcon::Sparkles, 14.0, theme.accent))
+                    .child("按需体验示例模板"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("home-sample-sheet")
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE6F4EC))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x1D6F42))
+                            .hover(|s| s.bg(rgb(0xD3EBDD)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    this.create_new_sheet(true, w, cx);
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::FileSpreadsheet, 12.0, rgb(0x1D6F42)))
+                            .child("销售示例表"),
+                    )
+                    .child(
+                        div()
+                            .id("home-sample-doc")
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE8F0FA))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x2B579A))
+                            .hover(|s| s.bg(rgb(0xD4E3F7)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.prevent_default();
+                                    this.create_new_doc(true, w, cx);
+                                }),
+                            )
+                            .child(lucide_icon(LucideIcon::FileText, 12.0, rgb(0x2B579A)))
+                            .child("架构白皮书"),
+                    ),
+            );
+
+        div()
+            .id("plume-home-scroll")
+            .flex_1()
+            .size_full()
+            .bg(rgb(0xF5F7FA))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .py(px(28.0))
+            .px(px(32.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(960.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.0))
+                    // 1. 顶部品牌欢迎栏
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .w(px(44.0))
+                                            .h(px(44.0))
+                                            .rounded(px(12.0))
+                                            .bg(theme.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(lucide_icon(
+                                                LucideIcon::Feather,
+                                                22.0,
+                                                gpui::white(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(20.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child("Plume Office"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Windows 原生高性能办公套件 · 零广告 · 纯本地运行"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("home-hero-open-btn")
+                                    .h(px(34.0))
+                                    .px(px(14.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.accent)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            w.prevent_default();
+                                            this.open_file_action(w, cx);
+                                        }),
+                                    )
+                                    .child(lucide_icon(LucideIcon::FolderOpen, 14.5, gpui::white()))
+                                    .child("打开本地文件"),
+                            ),
+                    )
+                    // 2. 快捷新建与打开卡片行
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_stretch()
+                            .gap(px(12.0))
+                            .child(action_card(
+                                "home-new-sheet",
+                                LucideIcon::FileSpreadsheet,
+                                rgb(0x1D6F42),
+                                rgb(0xE6F4EC),
+                                "新建空白表格",
+                                "电子表格 (.xlsx) · IronCalc 引擎",
+                                rgb(0x1D6F42),
+                                |this, w, cx| this.create_new_sheet(false, w, cx),
+                                cx,
+                            ))
+                            .child(action_card(
+                                "home-new-doc",
+                                LucideIcon::FileText,
+                                rgb(0x2B579A),
+                                rgb(0xE8F0FA),
+                                "新建空白文档",
+                                "文字处理 (.docx) · rdocx 无损引擎",
+                                rgb(0x2B579A),
+                                |this, w, cx| this.create_new_doc(false, w, cx),
+                                cx,
+                            ))
+                            .child(action_card(
+                                "home-open-file",
+                                LucideIcon::FolderOpen,
+                                rgb(0xB45309),
+                                rgb(0xFEF3C7),
+                                "打开本地文件",
+                                "支持 .xlsx / .xls / .ods / .docx",
+                                rgb(0xD97706),
+                                |this, w, cx| this.open_file_action(w, cx),
+                                cx,
+                            ))
+                            .child(sample_card),
+                    )
+                    // 3. 最近使用文档卡片
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .bg(theme.surface_white)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .h(px(42.0))
+                                    .px(px(14.0))
+                                    .border_b_1()
+                                    .border_color(rgb(0xEEF2F6))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(lucide_icon(
+                                                        LucideIcon::Clock,
+                                                        14.5,
+                                                        theme.accent,
+                                                    ))
+                                                    .child("最近打开"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(filter_pill(
+                                                        "recent-flt-all",
+                                                        "全部",
+                                                        RecentFilter::All,
+                                                        cx,
+                                                    ))
+                                                    .child(filter_pill(
+                                                        "recent-flt-sheet",
+                                                        "表格",
+                                                        RecentFilter::Sheet,
+                                                        cx,
+                                                    ))
+                                                    .child(filter_pill(
+                                                        "recent-flt-doc",
+                                                        "文字",
+                                                        RecentFilter::Doc,
+                                                        cx,
+                                                    )),
+                                            ),
+                                    )
+                                    .when(!self.recent_files.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("home-recent-clear-all")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .hover(|s| {
+                                                    s.bg(rgb(0xFDECEA))
+                                                        .text_color(rgb(0xC62828))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, w, cx| {
+                                                        w.prevent_default();
+                                                        this.recent_files.clear();
+                                                        save_recent_files(&this.recent_files);
+                                                        this.status_hint =
+                                                            "已清空最近打开记录".to_string();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("清空记录"),
+                                        )
+                                    }),
+                            )
+                            .child(recent_list),
+                    )
+                    // 4. 底部常用快捷键提示条
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(16.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Ctrl+N 新建表格")
+                            .child("·")
+                            .child("Ctrl+Shift+N 新建文档")
+                            .child("·")
+                            .child("Ctrl+O 打开文件")
+                            .child("·")
+                            .child("Ctrl+S 保存")
+                            .child("·")
+                            .child("Ctrl+Z 撤销")
+                            .child("·")
+                            .child("Ctrl+F 查找替换"),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+

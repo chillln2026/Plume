@@ -53,7 +53,7 @@ impl PlumeWorkspace {
                 let cur_val = self.doc_input.read(cx).text().to_string();
                 self.commit_active_doc_editor(cur_val, window, cx);
             }
-            if let DocumentTab::Doc(d) = self.current_tab_mut() {
+            if let Some(DocumentTab::Doc(d)) = self.current_tab_mut() {
                 d.add_paragraph_after_active("");
                 let idx = d.active_paragraph;
                 self.begin_doc_paragraph_edit(idx, window, cx);
@@ -88,7 +88,7 @@ impl PlumeWorkspace {
         }
 
         // 以下按键仅在表格非编辑态下处理
-        if !matches!(self.current_tab(), DocumentTab::Sheet(_)) || self.cell_editing {
+        if !matches!(self.current_tab(), Some(DocumentTab::Sheet(_))) || self.cell_editing {
             return;
         }
 
@@ -101,7 +101,7 @@ impl PlumeWorkspace {
             "enter" => self.move_sheet_selection(if shift { -1 } else { 1 }, 0, false, window, cx),
             "f2" => self.begin_cell_edit(None, window, cx),
             "delete" | "backspace" => {
-                if let DocumentTab::Sheet(s) = self.current_tab_mut() {
+                if let Some(DocumentTab::Sheet(s)) = self.current_tab_mut() {
                     let _ = s.clear_selection();
                 }
                 self.sync_formula_bar_from_active_cell(Some(window), cx);
@@ -135,7 +135,7 @@ impl PlumeWorkspace {
                 return;
             }
             let dx = f32::from(event.position.x) - start_mx;
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.scroll_x = (start_sx + dx / travel_px.max(1.0) * max_scroll_x)
                     .clamp(0.0, max_scroll_x);
             }
@@ -148,7 +148,7 @@ impl PlumeWorkspace {
                 return;
             }
             let dy = f32::from(event.position.y) - start_my;
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.scroll_y = (start_sy + dy / travel_px.max(1.0) * max_scroll_y)
                     .clamp(0.0, max_scroll_y);
             }
@@ -179,7 +179,7 @@ impl PlumeWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
             sheet.move_active_cell(dr, dc, extend);
             let target = if extend {
                 sheet.selection.end
@@ -223,7 +223,7 @@ impl PlumeWorkspace {
                 self.commit_active_cell_input(text, 0, 0, window, cx);
             }
             if event.click_count >= 2 {
-                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                     let fitted = sheet.state.auto_fit_col_width(sheet.active_sheet, col);
                     self.status_hint = format!(
                         "已自动调整 {} 列宽为 {:.0} px ({:.1} 字符)",
@@ -237,8 +237,8 @@ impl PlumeWorkspace {
                 return;
             }
             let init_w = match self.current_tab() {
-                DocumentTab::Sheet(sheet) => sheet.state.col_width_px(sheet.active_sheet, col),
-                DocumentTab::Doc(_) => DEFAULT_COL_WIDTH_PX,
+                Some(DocumentTab::Sheet(sheet)) => sheet.state.col_width_px(sheet.active_sheet, col),
+                _ => DEFAULT_COL_WIDTH_PX,
             };
             let lx = f32::from(event.position.x - snap.bounds.left());
             self.resizing_col = Some((col, f32::from(event.position.x), init_w));
@@ -260,7 +260,7 @@ impl PlumeWorkspace {
                 self.commit_active_cell_input(text, 0, 0, window, cx);
             }
             if event.click_count >= 2 {
-                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                     let fitted = sheet.state.auto_fit_row_height(sheet.active_sheet, row);
                     self.status_hint = format!(
                         "已自动调整第 {} 行高为 {:.0} px ({:.1} 磅)",
@@ -274,8 +274,8 @@ impl PlumeWorkspace {
                 return;
             }
             let init_h = match self.current_tab() {
-                DocumentTab::Sheet(sheet) => sheet.state.row_height_px(sheet.active_sheet, row),
-                DocumentTab::Doc(_) => DEFAULT_ROW_HEIGHT_PX,
+                Some(DocumentTab::Sheet(sheet)) => sheet.state.row_height_px(sheet.active_sheet, row),
+                _ => DEFAULT_ROW_HEIGHT_PX,
             };
             let ly = f32::from(event.position.y - snap.bounds.top());
             self.resizing_row = Some((row, f32::from(event.position.y), init_h));
@@ -312,8 +312,8 @@ impl PlumeWorkspace {
         // 2. 命中活动选区右下角智能填充柄
         if self.format_painter.is_none() && snap.hit_test_fill_handle(event.position) {
             let initial_sel = match self.current_tab() {
-                DocumentTab::Sheet(sheet) => Some(sheet.selection),
-                DocumentTab::Doc(_) => None,
+                Some(DocumentTab::Sheet(sheet)) => Some(sheet.selection),
+                _ => None,
             };
             if let Some(sel) = initial_sel {
                 self.fill_dragging = true;
@@ -327,7 +327,7 @@ impl PlumeWorkspace {
 
         // 3. 普通单元格点击（支持合并单元格锚点解析）
         if let Some(coord) = snap.hit_test_cell(event.position) {
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 let anchor = sheet.resolve_merge_anchor(coord);
                 let merged = sheet
                     .state
@@ -354,7 +354,7 @@ impl PlumeWorkspace {
         }
 
         if let Some(col) = snap.hit_test_col_header(event.position) {
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.active_cell = CellCoord::new(0, col);
                 sheet.selection = CellRange::new(CellCoord::new(0, col), CellCoord::new(999, col));
             }
@@ -365,7 +365,7 @@ impl PlumeWorkspace {
         }
 
         if let Some(row) = snap.hit_test_row_header(event.position) {
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.active_cell = CellCoord::new(row, 0);
                 sheet.selection = CellRange::new(CellCoord::new(row, 0), CellCoord::new(row, 63));
             }
@@ -393,7 +393,7 @@ impl PlumeWorkspace {
             }
             let dx = f32::from(event.position.x) - start_x;
             let mut updated_w = init_w;
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 let z = sheet.zoom.clamp(0.5, 2.5);
                 updated_w = (init_w + dx / z).clamp(24.0, 600.0);
                 sheet.state.set_col_width_px(sheet.active_sheet, col, updated_w);
@@ -419,7 +419,7 @@ impl PlumeWorkspace {
             }
             let dy = f32::from(event.position.y) - start_y;
             let mut updated_h = init_h;
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 let z = sheet.zoom.clamp(0.5, 2.5);
                 updated_h = (init_h + dy / z).clamp(16.0, 400.0);
                 sheet.state.set_row_height_px(sheet.active_sheet, row, updated_h);
@@ -455,7 +455,7 @@ impl PlumeWorkspace {
 
         if self.fill_dragging {
             if let Some(coord) = snap.hit_test_cell(event.position)
-                && let DocumentTab::Sheet(sheet) = self.current_tab()
+                && let Some(DocumentTab::Sheet(sheet)) = self.current_tab()
             {
                 let next_preview = Self::compute_fill_preview(sheet.selection, coord);
                 if self.fill_preview != Some(next_preview) {
@@ -470,7 +470,7 @@ impl PlumeWorkspace {
             return;
         }
         if let Some(coord) = snap.hit_test_cell(event.position)
-            && let DocumentTab::Sheet(sheet) = self.current_tab_mut()
+            && let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut()
             && sheet.selection.end != coord
         {
             sheet.selection.end = coord;
@@ -487,7 +487,7 @@ impl PlumeWorkspace {
     ) {
         if let Some((col, _, _)) = self.resizing_col.take() {
             self.resize_guide = None;
-            if let DocumentTab::Sheet(sheet) = self.current_tab() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab() {
                 let w = sheet.state.col_width_px(sheet.active_sheet, col);
                 self.record_wal(
                     "resize_col",
@@ -506,7 +506,7 @@ impl PlumeWorkspace {
 
         if let Some((row, _, _)) = self.resizing_row.take() {
             self.resize_guide = None;
-            if let DocumentTab::Sheet(sheet) = self.current_tab() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab() {
                 let h = sheet.state.row_height_px(sheet.active_sheet, row);
                 self.record_wal(
                     "resize_row",
@@ -527,7 +527,7 @@ impl PlumeWorkspace {
             self.fill_dragging = false;
             if let Some(preview) = self.fill_preview.take() {
                 let mut filled_count = 0usize;
-                if let DocumentTab::Sheet(sheet) = self.current_tab_mut()
+                if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut()
                     && preview != sheet.selection
                 {
                     match sheet.apply_smart_fill(preview) {
@@ -555,7 +555,7 @@ impl PlumeWorkspace {
         if self.grid_dragging {
             self.grid_dragging = false;
             if let Some(copied_style) = self.format_painter.clone() {
-                if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+                if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                     if sheet.apply_format_painter_style(&copied_style).is_ok() {
                         self.status_hint = "已应用格式刷样式".to_string();
                     }
@@ -590,7 +590,7 @@ impl PlumeWorkspace {
         let snap = self.grid_layout.borrow().clone();
 
         if let Some(col) = snap.hit_test_col_header(event.position) {
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.active_cell = CellCoord::new(0, col);
                 sheet.selection = CellRange::new(CellCoord::new(0, col), CellCoord::new(999, col));
             }
@@ -600,7 +600,7 @@ impl PlumeWorkspace {
         }
 
         if let Some(row) = snap.hit_test_row_header(event.position) {
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 sheet.active_cell = CellCoord::new(row, 0);
                 sheet.selection = CellRange::new(CellCoord::new(row, 0), CellCoord::new(row, 63));
             }
@@ -611,7 +611,7 @@ impl PlumeWorkspace {
 
         if let Some(coord) = snap.hit_test_cell(event.position) {
             let mut target_coord = coord;
-            if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+            if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
                 let anchor = sheet.resolve_merge_anchor(coord);
                 target_coord = anchor;
                 if !sheet.selection.contains(coord.row, coord.col) {
@@ -644,13 +644,15 @@ impl PlumeWorkspace {
             ScrollDelta::Lines(pt) => (pt.x * 48.0, pt.y * 48.0),
         };
         if event.modifiers.control {
-            let z = self.current_tab().zoom();
-            let step = if dy > 0.0 { 0.1 } else { -0.1 };
-            self.current_tab_mut().set_zoom(z + step);
+            if let Some(tab) = self.current_tab_mut() {
+                let z = tab.zoom();
+                let step = if dy > 0.0 { 0.1 } else { -0.1 };
+                tab.set_zoom(z + step);
+            }
             cx.notify();
             return;
         }
-        if let DocumentTab::Sheet(sheet) = self.current_tab_mut() {
+        if let Some(DocumentTab::Sheet(sheet)) = self.current_tab_mut() {
             if event.modifiers.shift {
                 sheet.scroll_x = (sheet.scroll_x - dy).max(0.0);
             } else {

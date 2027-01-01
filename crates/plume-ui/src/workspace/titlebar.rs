@@ -18,8 +18,13 @@ impl PlumeWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let doc_title = self.current_tab().title().to_string();
-        let dirty_mark = if self.current_tab().is_dirty() { " *" } else { "" };
+        let (doc_title, dirty_mark) = match self.current_tab() {
+            Some(t) => (
+                t.title().to_string(),
+                if t.is_dirty() { " *" } else { "" },
+            ),
+            None => ("首页".to_string(), ""),
+        };
         let is_max = window.is_maximized();
         let menu_open = self.file_menu_open;
 
@@ -163,33 +168,35 @@ impl PlumeWorkspace {
                     .flex_row()
                     .items_center()
                     .h_full()
-                    .child(
-                        div()
-                            .id("ribbon-collapse-btn")
-                            .w(px(34.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.ribbon_collapsed = !this.ribbon_collapsed;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(lucide_icon(
-                                if self.ribbon_collapsed {
-                                    LucideIcon::ChevronDown
-                                } else {
-                                    LucideIcon::ChevronUp
-                                },
-                                14.0,
-                                rgba(0xFFFFFFE0),
-                            )),
-                    )
+                    .when(mode != OfficeMode::Home, |d| {
+                        d.child(
+                            div()
+                                .id("ribbon-collapse-btn")
+                                .w(px(34.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.ribbon_collapsed = !this.ribbon_collapsed;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(lucide_icon(
+                                    if self.ribbon_collapsed {
+                                        LucideIcon::ChevronDown
+                                    } else {
+                                        LucideIcon::ChevronUp
+                                    },
+                                    14.0,
+                                    rgba(0xFFFFFFE0),
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .id("win-min-btn")
@@ -311,11 +318,20 @@ impl PlumeWorkspace {
             .flex_col()
             .gap(px(2.0))
             .child(menu_item(
+                "menu-go-home",
+                LucideIcon::Home,
+                theme.accent,
+                "返回首页工作台",
+                "",
+                Box::new(|this, w, cx| this.switch_to_home(w, cx)),
+            ))
+            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))
+            .child(menu_item(
                 "menu-new-sheet",
                 LucideIcon::FileSpreadsheet,
                 rgb(0x1D6F42),
                 "新建空白表格 (.xlsx)",
-                "",
+                "Ctrl+N",
                 Box::new(|this, w, cx| this.create_new_sheet(false, w, cx)),
             ))
             .child(menu_item(
@@ -323,7 +339,7 @@ impl PlumeWorkspace {
                 LucideIcon::FileText,
                 rgb(0x2B579A),
                 "新建空白文档 (.docx)",
-                "",
+                "Ctrl+Shift+N",
                 Box::new(|this, w, cx| this.create_new_doc(false, w, cx)),
             ))
             .child(div().h(px(1.0)).w_full().bg(theme.border_subtle).my(px(2.0)))

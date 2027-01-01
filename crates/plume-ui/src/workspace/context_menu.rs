@@ -179,7 +179,7 @@ impl PlumeWorkspace {
                                     w.prevent_default();
                                     this.context_menu = None;
                                     handler(this, w, cx);
-                                    if matches!(this.current_tab(), DocumentTab::Doc(_))
+                                    if matches!(this.current_tab(), Some(DocumentTab::Doc(_)))
                                         && this.doc_editing_table_cell.is_none()
                                         && !this.doc_find_open
                                     {
@@ -255,13 +255,13 @@ impl PlumeWorkspace {
         match kind {
             ContextMenuKind::SheetCell { row, col } => {
                 let (is_merged, wrap_on, has_filter, has_comment) = match self.current_tab() {
-                    DocumentTab::Sheet(s) => (
+                    Some(DocumentTab::Sheet(s)) => (
                         s.is_active_merged(),
                         s.active_cell_style().wrap_text,
                         s.auto_filter().is_some(),
                         s.state.cell_comment(s.active_sheet, row, col).is_some(),
                     ),
-                    DocumentTab::Doc(_) => (false, false, false, false),
+                    _ => (false, false, false, false),
                 };
 
                 let mut v = vec![
@@ -281,7 +281,7 @@ impl PlumeWorkspace {
                     ),
                     MenuEntry::Separator,
                     item("cm-sh-ins-row", LucideIcon::Rows3, "在上方插入行", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             match s.insert_row_at_active() {
                                 Ok(()) => this.status_hint = "已在上方插入新行".to_string(),
                                 Err(e) => this.status_hint = format!("插入行失败: {e}"),
@@ -291,7 +291,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-sh-ins-col", LucideIcon::Columns3, "在左侧插入列", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             match s.insert_col_at_active() {
                                 Ok(()) => this.status_hint = "已在左侧插入新列".to_string(),
                                 Err(e) => this.status_hint = format!("插入列失败: {e}"),
@@ -301,7 +301,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-sh-del-row", LucideIcon::Trash2, "删除整行", "", true, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             match s.delete_active_row() {
                                 Ok(()) => this.status_hint = "已删除当前行".to_string(),
                                 Err(e) => this.status_hint = format!("删除行失败: {e}"),
@@ -311,7 +311,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-sh-del-col", LucideIcon::Trash2, "删除整列", "", true, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             match s.delete_active_col() {
                                 Ok(()) => this.status_hint = "已删除当前列".to_string(),
                                 Err(e) => this.status_hint = format!("删除列失败: {e}"),
@@ -321,7 +321,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-sh-clear", LucideIcon::Eraser, "清除内容", "Del", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.clear_selection();
                         }
                         this.sync_formula_bar_from_active_cell(Some(w), cx);
@@ -336,7 +336,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         |this, w, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 match s.toggle_merge_center() {
                                     Ok(true) => this.status_hint = "已合并居中选中区域".to_string(),
                                     Ok(false) => this.status_hint = "已取消合并单元格".to_string(),
@@ -354,7 +354,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.toggle_wrap_text();
                             }
                             cx.notify();
@@ -367,7 +367,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         move |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let fw = s.state.auto_fit_col_width(s.active_sheet, col);
                                 this.status_hint =
                                     format!("已自适应 {} 列宽为 {:.0} px", col_to_name(col), fw);
@@ -377,7 +377,7 @@ impl PlumeWorkspace {
                     ),
                     MenuEntry::Separator,
                     item("cm-sh-sort-asc", LucideIcon::ArrowDownAZ, "升序排序 (A-Z)", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut()
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
                             && let Ok(n) = s.sort_active_column(true)
                         {
                             this.status_hint = format!("已升序排序（变更 {n} 格）");
@@ -386,7 +386,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-sh-sort-desc", LucideIcon::ArrowDownZA, "降序排序 (Z-A)", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut()
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut()
                             && let Ok(n) = s.sort_active_column(false)
                         {
                             this.status_hint = format!("已降序排序（变更 {n} 格）");
@@ -401,7 +401,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let on = s.toggle_auto_filter();
                                 this.filter_popup_col = None;
                                 this.status_hint = if on {
@@ -430,7 +430,7 @@ impl PlumeWorkspace {
                         "",
                         true,
                         move |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.state.delete_cell_comment(s.active_sheet, row, col);
                                 this.status_hint = "已删除单元格批注".to_string();
                             }
@@ -461,7 +461,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         |this, w, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.insert_col_at_active();
                                 this.status_hint = "已插入新列".to_string();
                             }
@@ -476,7 +476,7 @@ impl PlumeWorkspace {
                         "",
                         true,
                         |this, w, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let _ = s.delete_active_col();
                                 this.status_hint = "已删除整列".to_string();
                             }
@@ -485,7 +485,7 @@ impl PlumeWorkspace {
                         },
                     ),
                     item("cm-col-clear", LucideIcon::Eraser, "清除整列内容", "Del", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.clear_selection();
                         }
                         this.sync_formula_bar_from_active_cell(Some(w), cx);
@@ -499,7 +499,7 @@ impl PlumeWorkspace {
                         "",
                         false,
                         move |this, _, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 let fw = s.state.auto_fit_col_width(s.active_sheet, col);
                                 this.status_hint =
                                     format!("已自适应 {} 列宽为 {:.0} px", col_to_name(col), fw);
@@ -508,14 +508,14 @@ impl PlumeWorkspace {
                         },
                     ),
                     item("cm-col-hide", LucideIcon::Eye, format!("隐藏 {col_name} 列"), "", false, move |this, _, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             s.state.set_col_hidden(s.active_sheet, col, true);
                             this.status_hint = format!("已隐藏 {} 列", col_to_name(col));
                         }
                         cx.notify();
                     }),
                     item("cm-col-unhide", LucideIcon::Eye, "取消隐藏所有列", "", false, |this, _, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let n = s.state.unhide_all_cols(s.active_sheet);
                             this.status_hint = format!("已取消隐藏 {n} 列");
                         }
@@ -523,14 +523,14 @@ impl PlumeWorkspace {
                     }),
                     MenuEntry::Separator,
                     item("cm-col-sort-asc", LucideIcon::ArrowDownAZ, "按此列升序排序", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.sort_active_column(true);
                         }
                         this.sync_formula_bar_from_active_cell(Some(w), cx);
                         cx.notify();
                     }),
                     item("cm-col-sort-desc", LucideIcon::ArrowDownZA, "按此列降序排序", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.sort_active_column(false);
                         }
                         this.sync_formula_bar_from_active_cell(Some(w), cx);
@@ -553,7 +553,7 @@ impl PlumeWorkspace {
                     }),
                     MenuEntry::Separator,
                     item("cm-row-ins", LucideIcon::Rows3, format!("在第 {r_num} 行上方插入行"), "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.insert_row_at_active();
                             this.status_hint = "已在上方插入新行".to_string();
                         }
@@ -561,7 +561,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-row-del", LucideIcon::Trash2, format!("删除第 {r_num} 行"), "", true, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.delete_active_row();
                             this.status_hint = "已删除整行".to_string();
                         }
@@ -569,7 +569,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-row-clear", LucideIcon::Eraser, "清除整行内容", "Del", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let _ = s.clear_selection();
                         }
                         this.sync_formula_bar_from_active_cell(Some(w), cx);
@@ -577,21 +577,21 @@ impl PlumeWorkspace {
                     }),
                     MenuEntry::Separator,
                     item("cm-row-autofit", LucideIcon::Maximize2, format!("自适应第 {r_num} 行高"), "", false, move |this, _, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let fh = s.state.auto_fit_row_height(s.active_sheet, row);
                             this.status_hint = format!("已自适应第 {} 行高为 {:.0} px", row + 1, fh);
                         }
                         cx.notify();
                     }),
                     item("cm-row-hide", LucideIcon::Eye, format!("隐藏第 {r_num} 行"), "", false, move |this, _, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             s.state.set_row_hidden(s.active_sheet, row, true);
                             this.status_hint = format!("已隐藏第 {} 行", row + 1);
                         }
                         cx.notify();
                     }),
                     item("cm-row-unhide", LucideIcon::Eye, "取消隐藏所有行", "", false, |this, _, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let n = s.state.unhide_all_rows(s.active_sheet);
                             this.status_hint = format!("已取消隐藏 {n} 行");
                         }
@@ -602,12 +602,12 @@ impl PlumeWorkspace {
 
             ContextMenuKind::SheetTab { sheet_idx } => {
                 let can_del = match self.current_tab() {
-                    DocumentTab::Sheet(s) => s.sheets_meta().len() > 1,
-                    DocumentTab::Doc(_) => false,
+                    Some(DocumentTab::Sheet(s)) => s.sheets_meta().len() > 1,
+                    _ => false,
                 };
                 let mut v = vec![
                     item("cm-st-new", LucideIcon::Plus, "新建工作表", "", false, |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             let idx = s.add_sheet();
                             this.status_hint = format!("已新建工作表 Sheet{}", idx + 1);
                         }
@@ -615,7 +615,7 @@ impl PlumeWorkspace {
                         cx.notify();
                     }),
                     item("cm-st-rename", LucideIcon::Pencil, "重命名工作表", "", false, move |this, w, cx| {
-                        if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                        if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                             s.select_sheet(sheet_idx);
                         }
                         this.begin_sheet_rename(w, cx);
@@ -630,7 +630,7 @@ impl PlumeWorkspace {
                         "",
                         true,
                         move |this, w, cx| {
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.select_sheet(sheet_idx);
                                 if s.delete_active_sheet().is_ok() {
                                     this.status_hint = "已删除工作表".to_string();
@@ -712,7 +712,7 @@ impl PlumeWorkspace {
                     );
                 }),
                 item("cm-doc-indent", LucideIcon::IndentIncrease, "切换首行缩进（2 字符）", "", false, |this, w, cx| {
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let on = d.toggle_active_first_line_indent();
                         this.status_hint = if on {
                             "已开启首行缩进 2 字符".to_string()
@@ -725,7 +725,7 @@ impl PlumeWorkspace {
                 }),
                 MenuEntry::Separator,
                 item("cm-doc-ins-tbl", LucideIcon::Table, "插入 3×3 表格", "", false, |this, w, cx| {
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let idx = d.insert_table_after_active(3, 3);
                         this.status_hint = format!("已插入 3×3 表格 #{}", idx + 1);
                     }
@@ -733,7 +733,7 @@ impl PlumeWorkspace {
                     cx.notify();
                 }),
                 item("cm-doc-pagebreak", LucideIcon::SeparatorHorizontal, "插入/取消分页符", "", false, |this, w, cx| {
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let on = d.toggle_active_page_break();
                         this.status_hint = if on {
                             "已在当前段前插入分页符".to_string()
@@ -761,7 +761,7 @@ impl PlumeWorkspace {
                 }),
                 MenuEntry::Separator,
                 item("cm-dt-add-row", LucideIcon::Plus, "在下方新增行", "", false, move |this, _, cx| {
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let _ = d.add_row_to_table(table_idx);
                         this.status_hint = format!("表格 #{} 已新增一行", table_idx + 1);
                     }
@@ -769,14 +769,14 @@ impl PlumeWorkspace {
                 }),
                 item("cm-dt-del-row", LucideIcon::Minus, "删除表格末行", "", false, move |this, _, cx| {
                     this.doc_editing_table_cell = None;
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let _ = d.remove_last_row_from_table(table_idx);
                         this.status_hint = format!("表格 #{} 已删除末行", table_idx + 1);
                     }
                     cx.notify();
                 }),
                 item("cm-dt-add-col", LucideIcon::Plus, "在右侧新增列", "", false, move |this, _, cx| {
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         let _ = d.add_col_to_table(table_idx);
                         this.status_hint = format!("表格 #{} 已新增一列", table_idx + 1);
                     }
@@ -785,7 +785,7 @@ impl PlumeWorkspace {
                 MenuEntry::Separator,
                 item("cm-dt-del-tbl", LucideIcon::Trash2, "删除整个表格", "", true, move |this, w, cx| {
                     this.doc_editing_table_cell = None;
-                    if let DocumentTab::Doc(d) = this.current_tab_mut() {
+                    if let Some(DocumentTab::Doc(d)) = this.current_tab_mut() {
                         d.delete_table(table_idx);
                         this.status_hint = format!("已删除表格 #{}", table_idx + 1);
                     }

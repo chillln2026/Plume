@@ -11,6 +11,8 @@ use gpui::{AssetSource, Hsla, Result, SharedString, Svg, prelude::*, px, svg};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LucideIcon {
     // 品牌与文件
+    Home,
+    Clock,
     Feather,
     FileSpreadsheet,
     FileText,
@@ -107,6 +109,8 @@ pub enum LucideIcon {
 impl LucideIcon {
     /// 返回全部图标变体（供资源注册与单元测试遍历校验）。
     pub const ALL: &'static [Self] = &[
+        Self::Home,
+        Self::Clock,
         Self::Feather,
         Self::FileSpreadsheet,
         Self::FileText,
@@ -191,6 +195,8 @@ impl LucideIcon {
     /// 返回图标在 GPUI 资源缓存中的唯一静态路径。
     pub const fn path(self) -> &'static str {
         match self {
+            Self::Home => "icons/lucide/home.svg",
+            Self::Clock => "icons/lucide/clock.svg",
             Self::Feather => "icons/lucide/feather.svg",
             Self::FileSpreadsheet => "icons/lucide/file-spreadsheet.svg",
             Self::FileText => "icons/lucide/file-text.svg",
@@ -276,6 +282,8 @@ impl LucideIcon {
     /// 返回对应的标准 Lucide 24×24 SVG 静态字节切片。
     pub const fn svg_bytes(self) -> &'static [u8] {
         match self {
+            Self::Home => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"#,
+            Self::Clock => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>"#,
             Self::Feather => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.67 19a2 2 0 0 0 1.416-.588l6.154-6.172a6 6 0 0 0-8.49-8.49L5.586 9.914A2 2 0 0 0 5 11.328V18a1 1 0 0 0 1 1z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/></svg>"#,
             Self::FileSpreadsheet => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/></svg>"#,
             Self::FileText => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"#,

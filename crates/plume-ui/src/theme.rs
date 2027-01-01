@@ -3,9 +3,11 @@
 use gpui::{Hsla, Rgba, rgb, rgba};
 use plume_core::ColorRgb;
 
-/// 当前激活文档的模式，用于驱动顶部强调色与功能区切换。
+/// 当前激活标签的模式，用于驱动顶部强调色与功能区切换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeMode {
+    /// WPS 风格首页（深海青蓝中性品牌主题）。
+    Home,
     /// 电子表格模式（Excel 绿主题）。
     Sheet,
     /// 文字处理模式（Word 蓝主题）。
@@ -55,6 +57,25 @@ impl OfficeTheme {
     /// 按当前文档模式返回对应的主题色板。
     pub fn for_mode(mode: OfficeMode) -> Self {
         match mode {
+            OfficeMode::Home => Self {
+                accent: rgb(0x1E4E5F),
+                accent_hover: rgb(0x173D4B),
+                accent_tint: rgb(0xE6F1F5),
+                selection_overlay: rgba(0x1E4E5F20),
+                header_highlight: rgb(0xDCEAF0),
+                app_bg: rgb(0xF3F5F8),
+                ribbon_bg: rgb(0xFAFBFC),
+                surface_white: rgb(0xFFFFFF),
+                doc_desk_bg: rgb(0xF5F7FA),
+                header_bg: rgb(0xF5F7FA),
+                border_subtle: rgb(0xDCE1E8),
+                grid_line: rgb(0xE2E6EC),
+                text_primary: rgb(0x1F2329),
+                text_secondary: rgb(0x57606A),
+                text_muted: rgb(0x8C959F),
+                hover_bg: rgb(0xEAEFF5),
+                close_red: rgb(0xE81123),
+            },
             OfficeMode::Sheet => Self {
                 accent: rgb(0x1D6F42),
                 accent_hover: rgb(0x165934),

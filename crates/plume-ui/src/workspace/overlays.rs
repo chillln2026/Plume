@@ -22,7 +22,8 @@ impl PlumeWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.current_tab() {
-            DocumentTab::Sheet(sheet) => {
+            None => self.render_home_page(theme, cx),
+            Some(DocumentTab::Sheet(sheet)) => {
                 let vp = window.viewport_size();
                 let editing_formula = self.cell_editing
                     || self.formula_input.focus_handle(cx).is_focused(window);
@@ -158,7 +159,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_y = (s.scroll_y - 120.0).max(0.0);
                                     }
                                     cx.notify();
@@ -182,7 +183,7 @@ impl PlumeWorkspace {
                                     let track_top = 186.0f32;
                                     let rel = (f32::from(ev.position.y) - track_top - v_thumb_h * 0.5)
                                         .clamp(0.0, v_travel);
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_y = (rel / v_travel) * max_scroll_y;
                                         this.v_scroll_drag = Some((
                                             f32::from(ev.position.y),
@@ -214,7 +215,7 @@ impl PlumeWorkspace {
                                         cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                                             cx.stop_propagation();
                                             w.prevent_default();
-                                            if let DocumentTab::Sheet(s) = this.current_tab() {
+                                            if let Some(DocumentTab::Sheet(s)) = this.current_tab() {
                                                 this.v_scroll_drag = Some((
                                                     f32::from(ev.position.y),
                                                     s.scroll_y,
@@ -242,7 +243,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
                                     w.prevent_default();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         s.scroll_y += 120.0;
                                     }
                                     cx.notify();
@@ -265,7 +266,7 @@ impl PlumeWorkspace {
                     .child(v_scrollbar)
                     .into_any_element()
             }
-            DocumentTab::Doc(doc) => {
+            Some(DocumentTab::Doc(doc)) => {
                 // 每帧重绘前重置段落屏幕坐标缓存，确保跨段拖选与中文 IME 锚框实时精确
                 self.doc_editor.read(cx).clear_frame_layouts();
 
@@ -308,9 +309,11 @@ impl PlumeWorkspace {
                                 ScrollDelta::Pixels(pt) => f32::from(pt.y),
                                 ScrollDelta::Lines(pt) => pt.y * 48.0,
                             };
-                            let z = this.current_tab().zoom();
-                            let step = if dy > 0.0 { 0.1 } else { -0.1 };
-                            this.current_tab_mut().set_zoom(z + step);
+                            if let Some(tab) = this.current_tab_mut() {
+                                let z = tab.zoom();
+                                let step = if dy > 0.0 { 0.1 } else { -0.1 };
+                                tab.set_zoom(z + step);
+                            }
                             cx.notify();
                         }
                     }))
@@ -407,7 +410,7 @@ impl PlumeWorkspace {
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
                                             this.doc_find_open = false;
-                                            if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                                            if matches!(this.current_tab(), Some(DocumentTab::Doc(_))) {
                                                 this.focus_doc_editor(w, cx);
                                             } else {
                                                 w.focus(&this.workspace_focus, cx);
@@ -444,7 +447,7 @@ impl PlumeWorkspace {
                         false,
                         theme,
                         |this, w, cx| {
-                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                            if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                                 this.sheet_find_step(-1, w, cx);
                             } else {
                                 this.doc_find_step(-1, cx);
@@ -459,7 +462,7 @@ impl PlumeWorkspace {
                         false,
                         theme,
                         |this, w, cx| {
-                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                            if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                                 this.sheet_find_step(1, w, cx);
                             } else {
                                 this.doc_find_step(1, cx);
@@ -475,7 +478,7 @@ impl PlumeWorkspace {
                         |this, w, cx| {
                             this.doc_find_case_sensitive = !this.doc_find_case_sensitive;
                             this.doc_find_active_match = 0;
-                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                            if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                                 this.sheet_find_step(0, w, cx);
                             } else {
                                 this.sync_doc_find_focus_paragraph(cx);
@@ -509,7 +512,7 @@ impl PlumeWorkspace {
                         false,
                         theme,
                         |this, w, cx| {
-                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                            if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                                 this.sheet_replace_current(w, cx);
                             } else {
                                 this.doc_replace_current(cx);
@@ -523,7 +526,7 @@ impl PlumeWorkspace {
                         false,
                         theme,
                         |this, w, cx| {
-                            if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                            if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                                 this.sheet_replace_all(w, cx);
                             } else {
                                 this.doc_replace_all(cx);
@@ -652,7 +655,7 @@ impl PlumeWorkspace {
         theme: OfficeTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let DocumentTab::Sheet(sheet) = self.current_tab() else {
+        let Some(DocumentTab::Sheet(sheet)) = self.current_tab() else {
             return div().into_any_element();
         };
         let active_kw = sheet
@@ -698,7 +701,7 @@ impl PlumeWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.state.set_column_filter(s.active_sheet, col, None);
                                 this.status_hint =
                                     format!("已清除 {} 列筛选条件", col_to_name(col));
@@ -736,7 +739,7 @@ impl PlumeWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                            if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                 s.state.set_column_filter(
                                     s.active_sheet,
                                     col,
@@ -841,7 +844,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let _ = s.sort_by_columns(&[SortKey {
                                             col,
                                             ascending: true,
@@ -874,7 +877,7 @@ impl PlumeWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    if let DocumentTab::Sheet(s) = this.current_tab_mut() {
+                                    if let Some(DocumentTab::Sheet(s)) = this.current_tab_mut() {
                                         let _ = s.sort_by_columns(&[SortKey {
                                             col,
                                             ascending: false,
@@ -902,7 +905,7 @@ impl PlumeWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !matches!(self.current_tab(), DocumentTab::Sheet(_)) {
+        if !matches!(self.current_tab(), Some(DocumentTab::Sheet(_))) {
             return None;
         }
         let editing = self.cell_editing || self.formula_input.focus_handle(cx).is_focused(window);

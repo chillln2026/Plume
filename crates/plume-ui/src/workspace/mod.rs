@@ -14,6 +14,7 @@ mod actions;
 mod chrome_bars;
 mod context_menu;
 mod events;
+mod home_page;
 mod overlays;
 mod ribbon_doc;
 mod ribbon_sheet;
@@ -35,12 +36,15 @@ use plume_sheet::{CellCoord, CellRange, SheetDocument};
 
 use crate::doc_editor::{DocEditorEvent, PlumeDocEditor};
 use crate::icons::{LucideIcon, lucide_icon};
-use crate::native_dialog::default_wal_journal_path;
+use crate::native_dialog::{
+    RecentFileEntry, default_wal_journal_path, load_recent_files, record_recent_file,
+};
 use crate::sheet_canvas::{GridLayoutSnapshot, ResizeGuide};
 use crate::text_input::{PlumeTextInput, TextInputEvent};
 use crate::theme::{OfficeMode, OfficeTheme};
 
 pub(super) use self::context_menu::{ClosePrompt, ContextMenuKind, ContextMenuState};
+use self::home_page::RecentFilter;
 
 actions!(
     plume_workspace,
@@ -181,6 +185,7 @@ impl RibbonTab {
     /// 返回指定文档模式下的一级导航标签序列（严格对齐经典 WPS 规范）。
     pub fn tabs_for_mode(mode: OfficeMode) -> &'static [(RibbonTab, &'static str)] {
         match mode {
+            OfficeMode::Home => &[],
             OfficeMode::Sheet => &[
                 (RibbonTab::Home, "开始"),
                 (RibbonTab::Insert, "插入"),
@@ -231,8 +236,12 @@ pub struct PlumeWorkspace {
     workspace_focus: FocusHandle,
     /// 已打开的多文档标签页列表。
     tabs: Vec<DocumentTab>,
-    /// 当前激活标签页索引。
-    active_tab: usize,
+    /// 当前激活标签页索引（`None` 表示当前处于固定的 WPS「首页」标签）。
+    active_tab: Option<usize>,
+    /// 本地持久化保存的最近打开/保存文档记录。
+    recent_files: Vec<RecentFileEntry>,
+    /// 首页「最近打开」筛选类型。
+    home_recent_filter: RecentFilter,
     /// 新建文档递增编号。
     next_untitled_seq: usize,
     /// 当前 Ribbon 一级标签。
@@ -371,18 +380,21 @@ impl PlumeWorkspace {
             input
         });
 
+        let mut recent_files = load_recent_files();
         let mut tabs: Vec<DocumentTab> = Vec::new();
         let mut initial_status = "就绪".to_string();
         for path in initial_files {
             match DocumentFormat::from_path(&path) {
                 Some(fmt) if fmt.is_spreadsheet() => {
                     if let Ok(doc) = SheetDocument::open(&path) {
+                        record_recent_file(&mut recent_files, &path, true);
                         initial_status = format!("已打开 {}", path.display());
                         tabs.push(DocumentTab::Sheet(doc));
                     }
                 }
                 Some(fmt) if fmt.is_word() => {
                     if let Ok(doc) = WordDocument::open(&path) {
+                        record_recent_file(&mut recent_files, &path, false);
                         initial_status = format!("已打开 {}", path.display());
                         tabs.push(DocumentTab::Doc(doc));
                     }
@@ -390,18 +402,13 @@ impl PlumeWorkspace {
                 _ => {}
             }
         }
-        if tabs.is_empty() {
-            let sheet_doc = SheetDocument::new_welcome_sample().unwrap_or_else(|_| {
-                SheetDocument::new_blank("工作簿1.xlsx").expect("创建空白工作簿")
-            });
-            let word_doc = WordDocument::new_welcome_sample();
-            tabs.push(DocumentTab::Sheet(sheet_doc));
-            tabs.push(DocumentTab::Doc(word_doc));
-        }
 
-        let initial_formula = match &tabs[0] {
-            DocumentTab::Sheet(s) => s.active_formula_bar_text(),
-            DocumentTab::Doc(_) => String::new(),
+        // 无命令行传入文件时默认进入简洁 WPS「首页」（不自动创建示例表格/示例文档）
+        let active_tab = if tabs.is_empty() { None } else { Some(0) };
+
+        let initial_formula = match tabs.first() {
+            Some(DocumentTab::Sheet(s)) => s.active_formula_bar_text(),
+            _ => String::new(),
         };
 
         formula_input.update(cx, |input, cx| {
@@ -435,8 +442,8 @@ impl PlumeWorkspace {
                 TextInputEvent::Undo => {
                     let cur_txt = this.formula_input.read(cx).text().to_string();
                     let orig_txt = match this.current_tab() {
-                        DocumentTab::Sheet(s) => s.active_formula_bar_text(),
-                        DocumentTab::Doc(_) => String::new(),
+                        Some(DocumentTab::Sheet(s)) => s.active_formula_bar_text(),
+                        _ => String::new(),
                     };
                     if this.cell_editing && cur_txt != orig_txt {
                         this.cell_editing = false;
@@ -535,7 +542,7 @@ impl PlumeWorkspace {
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed(_) => {
                     this.doc_find_active_match = 0;
-                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                    if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                         this.sheet_find_step(0, window, cx);
                     } else {
                         this.sync_doc_find_focus_paragraph(cx);
@@ -543,7 +550,7 @@ impl PlumeWorkspace {
                     }
                 }
                 TextInputEvent::Submitted(_) => {
-                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                    if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                         this.sheet_find_step(1, window, cx);
                     } else {
                         this.doc_find_step(1, cx);
@@ -555,7 +562,7 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_find_open = false;
-                    if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                    if matches!(this.current_tab(), Some(DocumentTab::Doc(_))) {
                         this.focus_doc_editor(window, cx);
                     } else {
                         window.focus(&this.workspace_focus, cx);
@@ -577,7 +584,7 @@ impl PlumeWorkspace {
                     cx.notify();
                 }
                 TextInputEvent::Submitted(_) => {
-                    if matches!(this.current_tab(), DocumentTab::Sheet(_)) {
+                    if matches!(this.current_tab(), Some(DocumentTab::Sheet(_))) {
                         this.sheet_replace_current(window, cx);
                     } else {
                         this.doc_replace_current(cx);
@@ -589,7 +596,7 @@ impl PlumeWorkspace {
                 }
                 TextInputEvent::Cancelled => {
                     this.doc_find_open = false;
-                    if matches!(this.current_tab(), DocumentTab::Doc(_)) {
+                    if matches!(this.current_tab(), Some(DocumentTab::Doc(_))) {
                         this.focus_doc_editor(window, cx);
                     } else {
                         window.focus(&this.workspace_focus, cx);
@@ -667,7 +674,9 @@ impl PlumeWorkspace {
         Self {
             workspace_focus,
             tabs,
-            active_tab: 0,
+            active_tab,
+            recent_files,
+            home_recent_filter: RecentFilter::All,
             next_untitled_seq: 1,
             ribbon_tab: RibbonTab::Home,
             ribbon_collapsed: false,
@@ -832,26 +841,33 @@ impl PlumeWorkspace {
         cx.notify();
     }
 
-    /// 返回当前激活文档引用。
-    fn current_tab(&self) -> &DocumentTab {
-        &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
+    /// 返回当前激活文档引用（处于「首页」或无已打开文档时返回 `None`）。
+    fn current_tab(&self) -> Option<&DocumentTab> {
+        let idx = self.active_tab?;
+        self.tabs.get(idx)
     }
 
-    /// 返回当前激活文档可变引用。
-    fn current_tab_mut(&mut self) -> &mut DocumentTab {
-        let idx = self.active_tab.min(self.tabs.len() - 1);
-        &mut self.tabs[idx]
+    /// 返回当前激活文档可变引用（处于「首页」或无已打开文档时返回 `None`）。
+    fn current_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let idx = self.active_tab?;
+        self.tabs.get_mut(idx)
     }
 
-    /// 返回当前模式与对应色板。
+    /// 返回当前模式与对应色板（无激活文档时返回 `OfficeMode::Home`）。
     fn current_theme(&self) -> (OfficeMode, OfficeTheme) {
-        let mode = self.current_tab().mode();
+        let mode = self
+            .current_tab()
+            .map(DocumentTab::mode)
+            .unwrap_or(OfficeMode::Home);
         (mode, OfficeTheme::for_mode(mode))
     }
 
     /// 记录一条本地 WAL 变更日志。
     fn record_wal(&mut self, op: &str, payload: serde_json::Value) {
-        let doc_id = self.current_tab().title().to_string();
+        let doc_id = self
+            .current_tab()
+            .map(|t| t.title().to_string())
+            .unwrap_or_else(|| "PlumeOffice".to_string());
         if let Some(wal) = self.wal.as_mut()
             && wal.append(doc_id, op, payload).is_ok()
         {
@@ -888,8 +904,9 @@ impl Render for PlumeWorkspace {
             }))
             .on_action(cx.listener(|this, _: &WsOpen, w, cx| this.open_file_action(w, cx)))
             .on_action(cx.listener(|this, _: &WsCloseTab, w, cx| {
-                let idx = this.active_tab;
-                this.request_close_tab(idx, w, cx);
+                if let Some(idx) = this.active_tab {
+                    this.request_close_tab(idx, w, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &WsCopy, _, cx| this.copy_action(cx)))
             .on_action(cx.listener(|this, _: &WsCut, w, cx| this.cut_action(w, cx)))
@@ -979,7 +996,7 @@ impl Render for PlumeWorkspace {
                         ),
                 )
             })
-            // 5 & 6. 核心画布 + 右侧可折叠任务窗格/垂直图标轨
+            // 5 & 6. 核心画布 + 右侧可折叠任务窗格/垂直图标轨（首页模式下隐藏侧栏保持宽敞纯净）
             .child(
                 div()
                     .flex_1()
@@ -989,7 +1006,9 @@ impl Render for PlumeWorkspace {
                     .flex_row()
                     .overflow_hidden()
                     .child(self.render_main_canvas(theme, window, cx))
-                    .child(self.render_right_dock(theme, cx)),
+                    .when(mode != OfficeMode::Home, |d| {
+                        d.child(self.render_right_dock(theme, cx))
+                    }),
             )
             // 7a. 表格工作表切换栏
             .child(self.render_sheet_tab_bar(theme, cx))

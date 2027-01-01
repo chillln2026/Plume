@@ -463,4 +463,35 @@ mod tests {
         assert_eq!(call.func.name, "EVALUATE");
         assert_eq!(call.active_param_index, Some(0));
     }
+
+    #[test]
+    fn merged_selection_borders_and_viewport_pruning_work() {
+        let mut doc = SheetDocument::new_blank("兼容回归.xlsx").unwrap();
+        doc.commit_cell_edit(CellCoord::new(0, 0), "合并标题\n第二行").unwrap();
+        doc.selection = CellRange::new(CellCoord::new(0, 0), CellCoord::new(0, 4));
+        assert!(doc.toggle_merge_center().unwrap());
+
+        // 切回工作表 0 后，初始选区应自动展开至整个合并区域 A1:E1
+        doc.select_sheet(0);
+        assert_eq!(
+            doc.selection,
+            CellRange::new(CellCoord::new(0, 0), CellCoord::new(0, 4))
+        );
+
+        // 从合并区域向右移动应直接跨出至 F1 而非被困在合并格内
+        doc.move_active_cell(0, 1, false);
+        assert_eq!(doc.active_cell, CellCoord::new(0, 5));
+
+        // 边框样式往返保存与视口 O(log N) 合并裁剪
+        let mut st = doc.active_cell_style();
+        st.borders = plume_core::Borders::all_thin(ColorRgb::from_u32_rgb(0x334155));
+        doc.state.set_cell_style(0, 0, 5, &st).unwrap();
+        let rd = doc.cell_render_data(0, 5);
+        assert!(!rd.borders.is_empty());
+
+        let vis_hit = doc.merged_regions_in_viewport(0, 10, 0, 10);
+        assert_eq!(vis_hit.len(), 1);
+        let vis_miss = doc.merged_regions_in_viewport(100, 120, 0, 10);
+        assert!(vis_miss.is_empty());
+    }
 }

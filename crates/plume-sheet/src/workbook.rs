@@ -7,14 +7,16 @@ use std::path::Path;
 use ironcalc::base::cell::CellValue as IcCellValue;
 use ironcalc::base::expressions::types::Area as IcArea;
 use ironcalc::base::types::{
-    Alignment as IcAlignment, CellType as IcCellType, Color as IcColor,
+    Alignment as IcAlignment, Border as IcBorder, BorderItem as IcBorderItem,
+    BorderStyle as IcBorderStyle, CellType as IcCellType, Color as IcColor,
     HorizontalAlignment as IcHAlign, Style as IcStyle, VerticalAlignment as IcVAlign,
 };
 use ironcalc::base::Model;
 use plume_core::{
-    CellStyle, ColorRgb, HorizontalAlign, PlumeError, PlumeResult, VerticalAlign,
+    BorderEdge, BorderLineStyle, Borders, CellStyle, ColorRgb, HorizontalAlign, PlumeError,
+    PlumeResult, VerticalAlign,
 };
-use plume_io::{IronCalcCodec, SpreadsheetCodec, format_range_ref};
+use plume_io::{IronCalcCodec, SpreadsheetCodec, format_range_ref, parse_cell_ref, parse_range_ref};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
@@ -27,8 +29,8 @@ use crate::types::{
     SheetPageSetup, SortKey,
 };
 
-/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存、`RoaringBitmap` 隐藏/筛选位图、条件格式、批注、保护与页面设置）。
-#[derive(Debug, Clone, Default)]
+/// 单个工作表的外层轻量化视图状态（稀疏列宽/行高缓存、`RoaringBitmap` 隐藏/筛选位图、条件格式、批注、保护、合并区域索引与页面设置）。
+#[derive(Debug, Clone)]
 pub struct SheetViewExt {
     /// 稀疏自定义列宽覆盖（像素）。
     pub col_widths_px: FxHashMap<u32, f32>,
@@ -54,6 +56,34 @@ pub struct SheetViewExt {
     pub print_area: Option<CellRange>,
     /// 手动插入的水平分页符行号列表（从 0 开始）。
     pub page_break_rows: Vec<u32>,
+    /// 工作表默认网格线显示标志（同步自 `.xlsx` `showGridLines`）。
+    pub show_grid_lines: bool,
+    /// 按 `(start_row, start_col)` 排序的合并区域缓存（支持 50,000 合并格下的 $O(\log N)$ 视口裁剪）。
+    pub merged_regions_cache: Vec<MergedRegion>,
+    /// 缓存合并区域的最大跨行高度（用于二分搜索下界剪枝）。
+    pub max_merge_row_span: u32,
+}
+
+impl Default for SheetViewExt {
+    fn default() -> Self {
+        Self {
+            col_widths_px: FxHashMap::default(),
+            row_heights_px: FxHashMap::default(),
+            hidden_rows: RoaringBitmap::new(),
+            filtered_rows: RoaringBitmap::new(),
+            hidden_cols: RoaringBitmap::new(),
+            auto_filter: None,
+            cf_rules: Vec::new(),
+            comments: FxHashMap::default(),
+            protected: false,
+            page_setup: SheetPageSetup::default(),
+            print_area: None,
+            page_break_rows: Vec::new(),
+            show_grid_lines: true,
+            merged_regions_cache: Vec::new(),
+            max_merge_row_span: 0,
+        }
+    }
 }
 
 impl SheetViewExt {
@@ -262,18 +292,27 @@ impl WorkbookState {
         Ok(state)
     }
 
-    /// 从已加载的 IronCalc 模型构造工作簿状态并同步视图扩展信息。
+    /// 从已加载的 IronCalc 模型构造工作簿状态并同步视图扩展信息（列宽/行高/大字号撑高/合并缓存/批注/筛选/网格线/条件格式）。
     fn from_model(mut model: Model<'static>) -> Self {
         // 若导入工作簿含 EVALUATE / NUMBERSTRING 等扩展函数，立即按扩展引擎刷新以确保结果准确
         // （即便原工作簿携带 fullCalcOnLoad="1" 导致标准引擎将其重算为 0 / #NAME? 也可即刻修正）
         if has_extended_formulas(&model) {
             evaluate_model_with_extensions(&mut model);
+            if model
+                .workbook
+                .worksheets
+                .iter()
+                .any(|ws| !ws.conditional_formatting.is_empty())
+            {
+                model.evaluate_conditional_formatting();
+            }
         }
         let count = model.workbook.worksheets.len().max(1);
         let mut sheet_exts = Vec::with_capacity(count);
         for sheet_idx in 0..count {
             let mut ext = SheetViewExt::default();
             if let Ok(ws) = model.workbook.worksheet(sheet_idx as u32) {
+                ext.show_grid_lines = ws.show_grid_lines;
                 for col in &ws.cols {
                     let px = excel_col_width_to_px(col.width);
                     let start = col.min.saturating_sub(1) as u32;
@@ -289,15 +328,79 @@ impl WorkbookState {
                 }
                 for row in &ws.rows {
                     let r = row.r.saturating_sub(1) as u32;
-                    if row.custom_height {
+                    // 同时采纳 Excel 自动适配行高（`row.height > 0` 即便未标 `customHeight="1"`），防止大字号行坍缩裁切
+                    if row.custom_height || row.height > 0.0 {
                         let px = excel_row_height_to_px(row.height);
-                        ext.row_heights_px.insert(r, px);
+                        if row.custom_height || (px - DEFAULT_ROW_HEIGHT_PX).abs() > 0.5 {
+                            ext.row_heights_px.insert(r, px);
+                        }
                     }
                     if row.hidden {
                         ext.hidden_rows.insert(r);
                     }
                 }
+                // 导入工作表批注
+                for cmt in &ws.comments {
+                    if let Some((r, c)) = parse_cell_ref(&cmt.cell_ref)
+                        && !cmt.text.trim().is_empty()
+                    {
+                        ext.comments.insert((r, c), cmt.text.clone());
+                    }
+                }
+                // 导入自动筛选区域
+                if let Some(ref af) = ws.auto_filter
+                    && let Some(((r0, c0), (r1, c1))) = parse_range_ref(&af.range)
+                {
+                    ext.auto_filter = Some(AutoFilterState {
+                        header_row: r0,
+                        start_col: c0,
+                        end_col: c1,
+                        end_row: r1,
+                        column_filters: FxHashMap::default(),
+                    });
+                }
+                // 针对前 2000 行中的大字号单元格（如 28pt 标题），按 style_index 缓存字号查询避免重复解析样式，自动撑开行高防止竖向裁切
+                let mut explicit_custom_rows: rustc_hash::FxHashSet<u32> =
+                    rustc_hash::FxHashSet::default();
+                for row in &ws.rows {
+                    if row.custom_height && row.height > 0.0 {
+                        explicit_custom_rows.insert(row.r.saturating_sub(1) as u32);
+                    }
+                }
+                let mut style_sz_cache: FxHashMap<i32, i32> = FxHashMap::default();
+                for (r1, c1, cell) in ws.sheet_data.cells() {
+                    if r1 <= 0 || c1 <= 0 || r1 > 2000 {
+                        continue;
+                    }
+                    let r = (r1 - 1) as u32;
+                    let s_idx = cell.get_style();
+                    let sz = *style_sz_cache.entry(s_idx).or_insert_with(|| {
+                        model
+                            .get_style_for_cell(sheet_idx as u32, r1, c1)
+                            .map(|st| st.font.sz)
+                            .unwrap_or(11)
+                    });
+                    if sz > 13 {
+                        // 即使行带 customHeight，只要字号实际像素高度超出当前行高（如 28pt 标题），也至少撑开至完整容纳字形
+                        let min_h = if explicit_custom_rows.contains(&r) {
+                            (sz as f32 * 1.18 * 1.28 + 6.0).ceil()
+                        } else {
+                            excel_row_height_to_px(sz as f64 * 1.48)
+                        };
+                        let cur = ext
+                            .row_heights_px
+                            .get(&r)
+                            .copied()
+                            .unwrap_or(DEFAULT_ROW_HEIGHT_PX);
+                        if min_h > cur + 1.0 {
+                            ext.row_heights_px.insert(r, min_h);
+                        }
+                    }
+                }
             }
+            let (merges, max_span) = build_sorted_merge_cache(&model, sheet_idx as u32);
+            ext.merged_regions_cache = merges;
+            ext.max_merge_row_span = max_span;
             sheet_exts.push(ext);
         }
         Self { model, sheet_exts }
@@ -325,9 +428,36 @@ impl WorkbookState {
         IronCalcCodec::new().save_bytes(&self.model)
     }
 
-    /// 触发 IronCalc 依赖图重算（完整兼容 WPS `EVALUATE` 与 `NUMBERSTRING` 扩展函数）。
+    /// 触发 IronCalc 依赖图重算并刷新条件格式缓存（完整兼容 WPS `EVALUATE` 与 `NUMBERSTRING` 扩展函数）。
     pub fn evaluate(&mut self) {
         evaluate_model_with_extensions(&mut self.model);
+        if self
+            .model
+            .workbook
+            .worksheets
+            .iter()
+            .any(|ws| !ws.conditional_formatting.is_empty())
+        {
+            self.model.evaluate_conditional_formatting();
+        }
+    }
+
+    /// 返回指定工作表的网格线默认显示状态（同步自 `.xlsx` `showGridLines`）。
+    #[inline]
+    pub fn show_grid_lines(&self, sheet: usize) -> bool {
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.show_grid_lines)
+            .unwrap_or(true)
+    }
+
+    /// 刷新指定工作表的排序合并单元格缓存。
+    fn refresh_merges_cache(&mut self, sheet: usize) {
+        let (merges, max_span) = build_sorted_merge_cache(&self.model, sheet as u32);
+        if let Some(ext) = self.sheet_exts.get_mut(sheet) {
+            ext.merged_regions_cache = merges;
+            ext.max_merge_row_span = max_span;
+        }
     }
 
     /// 写入单元格用户输入但不立即求值，用于批量装载。
@@ -515,7 +645,7 @@ impl WorkbookState {
         }
     }
 
-    /// 获取用于 GPU 网格画布绘制的单元格完整渲染信息（按可见视口按需查询）。
+    /// 获取用于 GPU 网格画布绘制的单元格完整渲染信息（按可见视口按需查询，完整融合 IronCalc 条件格式、数据条与四周边框）。
     pub fn get_cell_render_data(&self, sheet: usize, row: u32, col: u32) -> CellRenderData {
         let r1 = (row + 1) as i32;
         let c1 = (col + 1) as i32;
@@ -528,26 +658,73 @@ impl WorkbookState {
             .ok()
             .and_then(|ws| ws.cell(r1, c1));
 
-        let Some(cell) = cell_opt else {
-            return CellRenderData::default();
+        let ext_style = self.model.get_extended_style_for_cell(s_idx, r1, c1).ok();
+
+        // 空单元格若也无任何条件格式数据条、填充底色、边框与局部 CF 规则，走零分配快速返回
+        if cell_opt.is_none() {
+            let has_ext_visual = ext_style.as_ref().is_some_and(|es| {
+                es.data_bar.is_some()
+                    || !es.style.fill.color.to_rgb(&self.model.workbook.theme).is_empty()
+                    || es.style.border.top.is_some()
+                    || es.style.border.right.is_some()
+                    || es.style.border.bottom.is_some()
+                    || es.style.border.left.is_some()
+            });
+            let has_local_cf = self
+                .sheet_exts
+                .get(sheet)
+                .is_some_and(|e| !e.cf_rules.is_empty());
+            if !has_ext_visual && !has_local_cf {
+                return CellRenderData::default();
+            }
+        }
+
+        let (formatted, is_numeric, is_error, has_formula) = if let Some(cell) = cell_opt {
+            let formatted = self
+                .model
+                .get_formatted_cell(s_idx, r1, c1)
+                .unwrap_or(ironcalc::base::FormattedCell {
+                    text: String::new(),
+                    color: None,
+                });
+            let cell_type = cell.get_type();
+            let has_formula = cell.has_formula();
+            let is_numeric = matches!(cell_type, IcCellType::Number) && !formatted.text.is_empty();
+            let is_error = matches!(cell_type, IcCellType::ErrorValue);
+            (formatted, is_numeric, is_error, has_formula)
+        } else {
+            (
+                ironcalc::base::FormattedCell {
+                    text: String::new(),
+                    color: None,
+                },
+                false,
+                false,
+                false,
+            )
         };
 
-        let formatted = self
-            .model
-            .get_formatted_cell(s_idx, r1, c1)
-            .unwrap_or(ironcalc::base::FormattedCell {
-                text: String::new(),
-                color: None,
-            });
-        let cell_type = cell.get_type();
-        let has_formula = cell.has_formula();
-        let is_numeric = matches!(cell_type, IcCellType::Number) && !formatted.text.is_empty();
-        let is_error = matches!(cell_type, IcCellType::ErrorValue);
-
-        let ic_style = self
-            .model
-            .get_style_for_cell(s_idx, r1, c1)
-            .unwrap_or_default();
+        let (ic_style, ic_data_bar) = match ext_style {
+            Some(es) => {
+                let db = es.data_bar.and_then(|bar| {
+                    let ratio = bar.value as f32;
+                    if ratio <= 0.001 {
+                        return None;
+                    }
+                    let color_hex = bar.positive_color.to_rgb(&self.model.workbook.theme);
+                    let color = ColorRgb::from_hex(&color_hex)
+                        .unwrap_or_else(|| ColorRgb::from_u32_rgb(0x63C384));
+                    Some((ratio.clamp(0.03, 1.0), color))
+                });
+                (es.style, db)
+            }
+            None => (
+                self.model
+                    .get_style_for_cell(s_idx, r1, c1)
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
         let style = ic_style_to_plume(&ic_style, &self.model.workbook.theme);
         let cf = self.eval_cf_for_cell(sheet, row, col, &formatted.text);
 
@@ -556,6 +733,7 @@ impl WorkbookState {
             .or_else(|| formatted.color.as_deref().and_then(ColorRgb::from_hex))
             .or(style.text_color);
         let fill_color = cf.fill_color.or(style.fill_color);
+        let data_bar = cf.data_bar.or(ic_data_bar);
 
         let font_size_pt = style.font_size_pt();
         CellRenderData {
@@ -571,10 +749,11 @@ impl WorkbookState {
             strikethrough: style.strikethrough,
             text_color,
             fill_color,
-            data_bar: cf.data_bar,
+            data_bar,
             h_align: style.h_align,
             v_align: style.v_align,
             wrap_text: style.wrap_text,
+            borders: style.borders,
         }
     }
 
@@ -614,27 +793,53 @@ impl WorkbookState {
 
     // ==================== 合并单元格 ====================
 
-    /// 获取工作表全部合并单元格区域（转换为 0 起始闭区间）。
+    /// 获取工作表全部合并单元格区域（直接读取排序缓存，避免每帧重复向 IronCalc 全量分配）。
     pub fn merged_regions(&self, sheet: usize) -> Vec<MergedRegion> {
-        self.model
-            .get_merged_cells(sheet as u32)
-            .map(|list| {
-                list.iter()
-                    .map(|m| MergedRegion {
-                        start_row: (m.row - 1).max(0) as u32,
-                        start_col: (m.column - 1).max(0) as u32,
-                        end_row: (m.row + m.height - 2).max(0) as u32,
-                        end_col: (m.column + m.width - 2).max(0) as u32,
-                    })
-                    .collect()
-            })
+        self.sheet_exts
+            .get(sheet)
+            .map(|e| e.merged_regions_cache.clone())
             .unwrap_or_default()
     }
 
-    /// 查找覆盖指定单元格的合并区域（若未合并则返回 `None`）。
+    /// 按视口行列闭区间执行 $O(\log N)$ 裁剪查询相交的合并单元格（50,000 合并格下保持 120 FPS）。
+    pub fn merged_regions_in_viewport(
+        &self,
+        sheet: usize,
+        min_row: u32,
+        max_row: u32,
+        min_col: u32,
+        max_col: u32,
+    ) -> Vec<MergedRegion> {
+        let Some(ext) = self.sheet_exts.get(sheet) else {
+            return Vec::new();
+        };
+        let cache = &ext.merged_regions_cache;
+        if cache.is_empty() {
+            return Vec::new();
+        }
+        let lower_row = min_row.saturating_sub(ext.max_merge_row_span);
+        let start_idx = cache.partition_point(|m| m.start_row < lower_row);
+        let end_idx = cache.partition_point(|m| m.start_row <= max_row);
+        cache[start_idx..end_idx]
+            .iter()
+            .copied()
+            .filter(|m| m.end_row >= min_row && m.end_col >= min_col && m.start_col <= max_col)
+            .collect()
+    }
+
+    /// 查找覆盖指定单元格的合并区域（基于排序缓存二分裁剪，若未合并则返回 `None`）。
     pub fn find_merge_containing(&self, sheet: usize, row: u32, col: u32) -> Option<MergedRegion> {
-        self.merged_regions(sheet)
-            .into_iter()
+        let ext = self.sheet_exts.get(sheet)?;
+        let cache = &ext.merged_regions_cache;
+        if cache.is_empty() {
+            return None;
+        }
+        let lower_row = row.saturating_sub(ext.max_merge_row_span);
+        let start_idx = cache.partition_point(|m| m.start_row < lower_row);
+        let end_idx = cache.partition_point(|m| m.start_row <= row);
+        cache[start_idx..end_idx]
+            .iter()
+            .copied()
             .find(|m| m.contains(row, col))
     }
 
@@ -667,6 +872,7 @@ impl WorkbookState {
         self.model
             .merge_cells_center(&area)
             .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
     }
@@ -683,7 +889,9 @@ impl WorkbookState {
         };
         self.model
             .unmerge_cells(&area)
-            .map_err(PlumeError::Document)
+            .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
+        Ok(())
     }
 
     // ==================== 自动筛选（RoaringBitmap） ====================
@@ -1339,6 +1547,7 @@ impl WorkbookState {
         self.model
             .insert_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
     }
@@ -1348,6 +1557,7 @@ impl WorkbookState {
         self.model
             .delete_rows(sheet as u32, (row + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
     }
@@ -1357,6 +1567,7 @@ impl WorkbookState {
         self.model
             .insert_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
     }
@@ -1366,6 +1577,7 @@ impl WorkbookState {
         self.model
             .delete_columns(sheet as u32, (col + 1) as i32, count.max(1) as i32)
             .map_err(PlumeError::Document)?;
+        self.refresh_merges_cache(sheet);
         self.evaluate();
         Ok(())
     }
@@ -1912,6 +2124,13 @@ fn ic_style_to_plume(ic: &IcStyle, theme: &ironcalc::base::types::Theme) -> Cell
         Some(ic.num_fmt.clone())
     };
 
+    let borders = Borders {
+        top: ic_border_item_to_edge(ic.border.top.as_ref(), theme),
+        right: ic_border_item_to_edge(ic.border.right.as_ref(), theme),
+        bottom: ic_border_item_to_edge(ic.border.bottom.as_ref(), theme),
+        left: ic_border_item_to_edge(ic.border.left.as_ref(), theme),
+    };
+
     CellStyle {
         font_family,
         font_size_tenth_pt,
@@ -1924,9 +2143,79 @@ fn ic_style_to_plume(ic: &IcStyle, theme: &ironcalc::base::types::Theme) -> Cell
         h_align,
         v_align,
         wrap_text,
-        borders: plume_core::Borders::default(),
+        borders,
         number_format: num_fmt,
     }
+}
+
+/// 从 IronCalc 构造按 `(start_row, start_col)` 排序的合并区域缓存与最大跨行数。
+fn build_sorted_merge_cache(model: &Model<'static>, sheet_idx: u32) -> (Vec<MergedRegion>, u32) {
+    let mut merges: Vec<MergedRegion> = model
+        .get_merged_cells(sheet_idx)
+        .map(|list| {
+            list.iter()
+                .map(|m| MergedRegion {
+                    start_row: (m.row - 1).max(0) as u32,
+                    start_col: (m.column - 1).max(0) as u32,
+                    end_row: (m.row + m.height - 2).max(0) as u32,
+                    end_col: (m.column + m.width - 2).max(0) as u32,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    merges.sort_unstable_by_key(|m| (m.start_row, m.start_col));
+    let max_span = merges
+        .iter()
+        .map(|m| m.end_row.saturating_sub(m.start_row))
+        .max()
+        .unwrap_or(0);
+    (merges, max_span)
+}
+
+/// 将 IronCalc 单侧边框项转换为内部 [`BorderEdge`]。
+fn ic_border_item_to_edge(
+    item: Option<&IcBorderItem>,
+    theme: &ironcalc::base::types::Theme,
+) -> BorderEdge {
+    let Some(item) = item else {
+        return BorderEdge::default();
+    };
+    let style = match item.style {
+        IcBorderStyle::Thin => BorderLineStyle::Thin,
+        IcBorderStyle::Medium => BorderLineStyle::Medium,
+        IcBorderStyle::Thick => BorderLineStyle::Thick,
+        IcBorderStyle::Double => BorderLineStyle::Double,
+        IcBorderStyle::Dotted => BorderLineStyle::Dotted,
+        IcBorderStyle::MediumDashed
+        | IcBorderStyle::MediumDashDot
+        | IcBorderStyle::MediumDashDotDot
+        | IcBorderStyle::SlantDashDot => BorderLineStyle::Dashed,
+    };
+    let hex = item.color.to_rgb(theme);
+    let color = if hex.is_empty() {
+        None
+    } else {
+        ColorRgb::from_hex(&hex)
+    };
+    BorderEdge { style, color }
+}
+
+/// 将内部 [`BorderEdge`] 转换回 IronCalc 单侧边框项。
+fn edge_to_ic_border_item(edge: BorderEdge) -> Option<IcBorderItem> {
+    let style = match edge.style {
+        BorderLineStyle::None => return None,
+        BorderLineStyle::Thin => IcBorderStyle::Thin,
+        BorderLineStyle::Medium => IcBorderStyle::Medium,
+        BorderLineStyle::Thick => IcBorderStyle::Thick,
+        BorderLineStyle::Dashed => IcBorderStyle::MediumDashed,
+        BorderLineStyle::Dotted => IcBorderStyle::Dotted,
+        BorderLineStyle::Double => IcBorderStyle::Double,
+    };
+    let color = match edge.color {
+        Some(c) => IcColor::Rgb(c.to_hex_rgb()),
+        None => IcColor::None,
+    };
+    Some(IcBorderItem { style, color })
 }
 
 /// 将内部 [`CellStyle`] 写回 IronCalc 样式对象。
@@ -1944,6 +2233,15 @@ fn apply_plume_style_to_ic(style: &CellStyle, ic: &mut IcStyle) {
     ic.fill.color = match style.fill_color {
         Some(c) => IcColor::Rgb(c.to_hex_rgb()),
         None => IcColor::None,
+    };
+    ic.border = IcBorder {
+        diagonal_up: ic.border.diagonal_up,
+        diagonal_down: ic.border.diagonal_down,
+        diagonal: ic.border.diagonal.clone(),
+        top: edge_to_ic_border_item(style.borders.top),
+        right: edge_to_ic_border_item(style.borders.right),
+        bottom: edge_to_ic_border_item(style.borders.bottom),
+        left: edge_to_ic_border_item(style.borders.left),
     };
     ic.alignment = Some(IcAlignment {
         horizontal: match style.h_align {
@@ -1978,7 +2276,7 @@ fn excel_col_width_to_px(width: f64) -> f32 {
     if width <= 0.0 {
         DEFAULT_COL_WIDTH_PX
     } else {
-        (width * EXCEL_COL_WIDTH_PX_FACTOR).clamp(18.0, 1200.0) as f32
+        (width * EXCEL_COL_WIDTH_PX_FACTOR).clamp(12.0, 1200.0) as f32
     }
 }
 

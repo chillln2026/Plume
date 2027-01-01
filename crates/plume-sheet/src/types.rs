@@ -1,6 +1,6 @@
 //! 电子表格核心坐标、选区、合并区域、筛选排序与渲染视图数据结构（不暴露任何第三方计算库类型）。
 
-use plume_core::{ColorRgb, HorizontalAlign, VerticalAlign};
+use plume_core::{Borders, ColorRgb, HorizontalAlign, VerticalAlign};
 use plume_io::{format_cell_ref, format_range_ref};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,8 @@ pub struct CellRenderData {
     pub v_align: VerticalAlign,
     /// 是否自动换行。
     pub wrap_text: bool,
+    /// 单元格四周边框样式与颜色。
+    pub borders: Borders,
 }
 
 impl Default for CellRenderData {
@@ -220,6 +222,7 @@ impl Default for CellRenderData {
             h_align: HorizontalAlign::General,
             v_align: VerticalAlign::Middle,
             wrap_text: false,
+            borders: Borders::default(),
         }
     }
 }

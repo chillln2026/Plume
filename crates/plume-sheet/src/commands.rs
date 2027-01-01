@@ -268,18 +268,23 @@ impl SheetDocument {
     }
 
     fn from_state(state: WorkbookState, title: String, file_path: Option<PathBuf>) -> Self {
+        let initial_gridlines = state.show_grid_lines(0);
+        let initial_selection = state
+            .find_merge_containing(0, 0, 0)
+            .map(|m| m.to_range())
+            .unwrap_or_else(|| CellRange::single(CellCoord::new(0, 0)));
         Self {
             state,
             undo_stack: UndoStack::new(500),
             active_sheet: 0,
             active_cell: CellCoord::new(0, 0),
-            selection: CellRange::single(CellCoord::new(0, 0)),
+            selection: initial_selection,
             file_path,
             title,
             scroll_x: 0.0,
             scroll_y: 0.0,
             zoom: 1.0,
-            show_gridlines: true,
+            show_gridlines: initial_gridlines,
             show_formula_bar: true,
             show_headers: true,
             reading_mode: false,
@@ -1178,10 +1183,27 @@ impl SheetDocument {
         if index < self.state.sheet_count() {
             self.active_sheet = index;
             self.active_cell = CellCoord::new(0, 0);
-            self.selection = CellRange::single(self.active_cell);
+            self.selection = self
+                .state
+                .find_merge_containing(index, 0, 0)
+                .map(|m| m.to_range())
+                .unwrap_or_else(|| CellRange::single(self.active_cell));
+            self.show_gridlines = self.state.show_grid_lines(index);
             self.scroll_x = 0.0;
             self.scroll_y = 0.0;
         }
+    }
+
+    /// 按视口行列范围查询相交的合并单元格（50,000 合并格场景下保持 $O(\log N)$）。
+    pub fn merged_regions_in_viewport(
+        &self,
+        min_row: u32,
+        max_row: u32,
+        min_col: u32,
+        max_col: u32,
+    ) -> Vec<MergedRegion> {
+        self.state
+            .merged_regions_in_viewport(self.active_sheet, min_row, max_row, min_col, max_col)
     }
 
     /// 新建工作表并自动切换激活。
@@ -1205,10 +1227,30 @@ impl SheetDocument {
         Ok(())
     }
 
-    /// 移动活动单元格（支持方向键、Tab、Enter 导航，自动跳过隐藏/筛选行）。
+    /// 移动活动单元格（支持方向键、Tab、Enter 导航，自动跨出合并单元格并跳过隐藏/筛选行）。
     pub fn move_active_cell(&mut self, d_row: i32, d_col: i32, extend_selection: bool) {
         let base = if extend_selection {
             self.selection.end
+        } else if let Some(m) =
+            self.state
+                .find_merge_containing(self.active_sheet, self.active_cell.row, self.active_cell.col)
+        {
+            // 从合并区域边缘出发，避免方向键被困在合并格内部
+            let r = if d_row > 0 {
+                m.end_row
+            } else if d_row < 0 {
+                m.start_row
+            } else {
+                self.active_cell.row
+            };
+            let c = if d_col > 0 {
+                m.end_col
+            } else if d_col < 0 {
+                m.start_col
+            } else {
+                self.active_cell.col
+            };
+            CellCoord::new(r, c)
         } else {
             self.active_cell
         };
@@ -1229,12 +1271,19 @@ impl SheetDocument {
         }
         let next_col =
             (base.col as i64 + d_col as i64).clamp(0, (MAX_COLS - 1) as i64) as u32;
-        let next = self.resolve_merge_anchor(CellCoord::new(next_row, next_col));
+        let landed_merge = self
+            .state
+            .find_merge_containing(self.active_sheet, next_row, next_col);
+        let next = landed_merge
+            .map(|m| CellCoord::new(m.start_row, m.start_col))
+            .unwrap_or_else(|| CellCoord::new(next_row, next_col));
         if extend_selection {
             self.selection.end = next;
         } else {
             self.active_cell = next;
-            self.selection = CellRange::single(next);
+            self.selection = landed_merge
+                .map(|m| m.to_range())
+                .unwrap_or_else(|| CellRange::single(next));
         }
     }
 

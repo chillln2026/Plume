@@ -83,6 +83,19 @@ fn local_name(full: &str) -> &str {
     }
 }
 
+/// 将 OOXML 主题颜色名称（`accent1`..`accent6`）映射为标准 Office/WPS 默认图表十六进制色。
+fn map_scheme_color_hex(val: &str) -> Option<&'static str> {
+    match val {
+        "accent1" => Some("#5B9BD5"),
+        "accent2" => Some("#ED7D31"),
+        "accent3" => Some("#A5A5A5"),
+        "accent4" => Some("#FFC000"),
+        "accent5" => Some("#4472C4"),
+        "accent6" => Some("#70AD47"),
+        _ => None,
+    }
+}
+
 fn attr_val(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()) == target {
@@ -111,6 +124,8 @@ pub fn parse_ooxml_chart_xml(xml: &str) -> Option<ChartSpec> {
     let mut in_xval = false;
     let mut in_yval = false;
     let mut in_sp_pr = false;
+    let mut in_fill = false;
+    let mut in_effect_or_dlbls = false;
     let mut in_text_leaf = false;
     let mut cur_pt_idx: Option<usize> = None;
 
@@ -171,7 +186,9 @@ pub fn parse_ooxml_chart_xml(xml: &str) -> Option<ChartSpec> {
                     "val" if in_ser => in_val = true,
                     "xVal" if in_ser => in_xval = true,
                     "yVal" if in_ser => in_yval = true,
-                    "spPr" if in_ser => in_sp_pr = true,
+                    "spPr" if in_ser && !in_effect_or_dlbls => in_sp_pr = true,
+                    "dLbls" | "effectLst" if in_ser => in_effect_or_dlbls = true,
+                    "solidFill" | "gradFill" if in_sp_pr && !in_effect_or_dlbls => in_fill = true,
                     "pt" if in_ser && (in_cat || in_val || in_xval || in_yval) => {
                         cur_pt_idx = attr_val(e, "idx").and_then(|s| s.parse::<usize>().ok());
                     }
@@ -183,11 +200,18 @@ pub fn parse_ooxml_chart_xml(xml: &str) -> Option<ChartSpec> {
                         in_text_leaf = true;
                         text_buf.clear();
                     }
-                    "srgbClr" if in_sp_pr && cur_ser.color_hex.is_none() => {
+                    "srgbClr" if in_sp_pr && in_fill && !in_effect_or_dlbls && cur_ser.color_hex.is_none() => {
                         if let Some(hex) = attr_val(e, "val")
                             && hex.len() == 6
                         {
                             cur_ser.color_hex = Some(format!("#{hex}"));
+                        }
+                    }
+                    "schemeClr" if in_sp_pr && in_fill && !in_effect_or_dlbls && cur_ser.color_hex.is_none() => {
+                        if let Some(val) = attr_val(e, "val")
+                            && let Some(hex) = map_scheme_color_hex(&val)
+                        {
+                            cur_ser.color_hex = Some(hex.to_string());
                         }
                     }
                     _ => {}
@@ -209,11 +233,18 @@ pub fn parse_ooxml_chart_xml(xml: &str) -> Option<ChartSpec> {
                         Some("percentStacked") => spec.grouping = ChartGrouping::PercentStacked,
                         _ => {}
                     },
-                    "srgbClr" if in_sp_pr && cur_ser.color_hex.is_none() => {
+                    "srgbClr" if in_sp_pr && in_fill && !in_effect_or_dlbls && cur_ser.color_hex.is_none() => {
                         if let Some(hex) = attr_val(e, "val")
                             && hex.len() == 6
                         {
                             cur_ser.color_hex = Some(format!("#{hex}"));
+                        }
+                    }
+                    "schemeClr" if in_sp_pr && in_fill && !in_effect_or_dlbls && cur_ser.color_hex.is_none() => {
+                        if let Some(val) = attr_val(e, "val")
+                            && let Some(hex) = map_scheme_color_hex(&val)
+                        {
+                            cur_ser.color_hex = Some(hex.to_string());
                         }
                     }
                     _ => {}
@@ -260,7 +291,12 @@ pub fn parse_ooxml_chart_xml(xml: &str) -> Option<ChartSpec> {
                     "val" => in_val = false,
                     "xVal" => in_xval = false,
                     "yVal" => in_yval = false,
-                    "spPr" => in_sp_pr = false,
+                    "spPr" => {
+                        in_sp_pr = false;
+                        in_fill = false;
+                    }
+                    "solidFill" | "gradFill" => in_fill = false,
+                    "dLbls" | "effectLst" => in_effect_or_dlbls = false,
                     "title" => in_title = false,
                     "ser" if in_ser => {
                         in_ser = false;

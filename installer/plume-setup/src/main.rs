@@ -328,8 +328,8 @@ const RECT_CHK_ASSOC: DipRect = DipRect::new(34.0, 350.0, 512.0, 30.0);
 const RECT_BTN_SECONDARY: DipRect = DipRect::new(324.0, 421.0, 88.0, 36.0);
 const RECT_BTN_PRIMARY: DipRect = DipRect::new(422.0, 421.0, 134.0, 36.0);
 
-const RECT_BTN_DONE_SECONDARY: DipRect = DipRect::new(300.0, 421.0, 88.0, 36.0);
-const RECT_BTN_DONE_PRIMARY: DipRect = DipRect::new(398.0, 421.0, 158.0, 36.0);
+const RECT_BTN_DONE_SECONDARY: DipRect = DipRect::new(276.0, 421.0, 82.0, 36.0);
+const RECT_BTN_DONE_PRIMARY: DipRect = DipRect::new(368.0, 421.0, 188.0, 36.0);
 const RECT_BTN_SINGLE_CLOSE: DipRect = DipRect::new(446.0, 421.0, 110.0, 36.0);
 
 thread_local! {
@@ -2138,7 +2138,7 @@ unsafe fn paint_footer_bar(
         draw_text(
             hdc,
             left_hint,
-            DipRect::new(24.0, 421.0, 268.0, 36.0).to_rect(s),
+            DipRect::new(24.0, 421.0, 244.0, 36.0).to_rect(s),
             st.fonts.caption,
             0x64748B,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,

@@ -797,7 +797,7 @@ impl WorkbookState {
         }
     }
 
-    /// 探测指定表头下方连续非空数据区域的末行索引。
+    /// 探测指定表头下方连续非空数据区域的末行索引（遇到整行皆空即停止，符合 Excel/WPS 连续表区域规则）。
     pub fn detect_data_end_row(
         &self,
         sheet: usize,
@@ -812,7 +812,7 @@ impl WorkbookState {
                 .any(|c| !self.get_cell_input(sheet, r, c).is_empty());
             if has_any {
                 last = r;
-            } else if r > last + 1 {
+            } else {
                 break;
             }
         }

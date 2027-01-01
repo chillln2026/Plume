@@ -4,6 +4,7 @@ pub mod cf;
 pub mod commands;
 pub mod evaluate_ext;
 pub mod formula;
+pub mod large_grid;
 pub mod ooxml_aux;
 pub mod types;
 pub mod workbook;
@@ -742,6 +743,31 @@ mod tests {
     }
 
     #[test]
+    fn large_grid_engine_opens_14mb_adventureworks_edits_and_roundtrips() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap();
+        let p = root.join("test/xlsx/17_xlarge_adventureworks_14MB.xlsx");
+        if !p.is_file() {
+            return;
+        }
+        let mut doc = SheetDocument::open(&p).expect("open 17_xlarge_adventureworks_14MB.xlsx");
+        assert!(doc.state.is_large_grid(), "14MB AdventureWorks 应自动启用紧凑大表引擎");
+        assert_eq!(doc.sheets_meta().len(), 7);
+        assert_eq!(doc.active_sheet, 1, "应遵循 workbookView activeTab=1");
+        assert!(!doc.state.sheet_tables(0).is_empty(), "应保留 7 张超级表样式区域");
+
+        // 支持原地编辑与撤销重做
+        let old = doc.cell_render_data(0, 0).text;
+        doc.commit_cell_edit(CellCoord::new(0, 0), "Plume大表编辑测试")
+            .unwrap();
+        assert_eq!(doc.cell_render_data(0, 0).text, "Plume大表编辑测试");
+        doc.undo().unwrap();
+        assert_eq!(doc.cell_render_data(0, 0).text, old);
+    }
+
+    #[test]
     #[ignore = "手工基准测试：需本地 test/xlsx/21_stress_easyexcel_large07_77MB.xlsx"]
     fn bench_large_77mb_xlsx_interactive_latency() {
         let path = std::path::Path::new(
@@ -790,14 +816,26 @@ mod tests {
         let st_all = doc.selection_stats();
         let st_all_ms = t6.elapsed().as_secs_f64() * 1000.0;
 
+        let t7 = std::time::Instant::now();
+        let hits = doc.state.find_all_matching_cells(0, "王五15", false);
+        let find_ms = t7.elapsed().as_secs_f64() * 1000.0;
+
         eprintln!(
-            "77MB BENCH => open={open_ms:.1}ms, used_bounds={ub:?} ({ub_us:.2}us), \
+            "77MB BENCH => engine='{}', open={open_ms:.1}ms, used_bounds={ub:?} ({ub_us:.2}us), \
              max_custom_row={mcr} ({mcr_us:.2}us), 1x1 stats={st_single_us:.2}us (cached={st_cached_us:.2}us), \
-             viewport_40x16={vp_ms:.2}ms (non_empty={non_empty}), Ctrl+A stats(count={})={st_all_ms:.1}ms",
-            st_all.count
+             viewport_40x16={vp_ms:.2}ms (non_empty={non_empty}), Ctrl+A stats(count={}, sum={:.0})={st_all_ms:.1}ms, \
+             Ctrl+F('王五15', hits={})={find_ms:.1}ms, H19='{}'",
+            doc.state.engine_description(),
+            st_all.count,
+            st_all.sum,
+            hits.len(),
+            doc.cell_render_data(18, 7).text,
         );
 
+        assert!(doc.state.is_large_grid(), "77MB 超大表应自动启用紧凑列存大表引擎");
         assert_eq!(ub, (464510, 24));
+        assert_eq!(doc.cell_render_data(18, 7).text, "29");
+        assert!(!hits.is_empty(), "Ctrl+F 应命中 王五15");
         assert!(ub_us < 1000.0);
         assert!(st_single_us < 5000.0);
         assert!(vp_ms < 25.0);

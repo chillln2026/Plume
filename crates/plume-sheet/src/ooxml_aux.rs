@@ -182,6 +182,76 @@ pub fn load_xlsx_aux_from_bytes(bytes: &[u8], model: &Model<'_>) -> WorkbookAuxA
     load_xlsx_aux(&mut archive, model)
 }
 
+/// 仅供紧凑大表引擎调用：仅从 `.xlsx` 提取初始工作表索引、超级表/透视表区域（不依赖 IronCalc 模型，零大文件扫描开销）。
+pub fn load_xlsx_aux_tables_only(path: &Path, sheet_count: usize) -> WorkbookAuxAssets {
+    let count = sheet_count.max(1);
+    let mut assets = WorkbookAuxAssets {
+        initial_active_sheet: 0,
+        sheet_drawings: vec![Vec::new(); count],
+        sheet_tables: vec![Vec::new(); count],
+    };
+    let Ok(file) = File::open(path) else {
+        return assets;
+    };
+    let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) else {
+        return assets;
+    };
+    let Some(wb_xml) = read_zip_string(&mut archive, "xl/workbook.xml") else {
+        return assets;
+    };
+    let (active_tab_attr, wb_sheets) = parse_workbook_xml(&wb_xml);
+    if let Some(tab) = active_tab_attr
+        && tab < count
+    {
+        assets.initial_active_sheet = tab;
+    } else if let Some(first_vis) = wb_sheets.iter().position(|s| !s.hidden)
+        && first_vis < count
+    {
+        assets.initial_active_sheet = first_vis;
+    }
+    let wb_rels = read_zip_string(&mut archive, "xl/_rels/workbook.xml.rels")
+        .map(|s| parse_rels_xml(&s))
+        .unwrap_or_default();
+
+    for (sheet_idx, meta) in wb_sheets.iter().enumerate() {
+        if sheet_idx >= count {
+            break;
+        }
+        let Some((_, target)) = wb_rels.get(&meta.r_id) else {
+            continue;
+        };
+        let sheet_path = resolve_ooxml_path("xl", target);
+        let sheet_dir = sheet_path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .unwrap_or("xl/worksheets");
+        let sheet_file = sheet_path
+            .rsplit_once('/')
+            .map(|(_, f)| f)
+            .unwrap_or(&sheet_path);
+        let rels_path = format!("{sheet_dir}/_rels/{sheet_file}.rels");
+        let Some(rels_xml) = read_zip_string(&mut archive, &rels_path) else {
+            continue;
+        };
+        let rels = parse_rels_xml(&rels_xml);
+        for (_, (rtype, rel_target)) in rels {
+            let resolved = resolve_ooxml_path(sheet_dir, &rel_target);
+            if rtype.ends_with("/table")
+                && let Some(xml) = read_zip_string(&mut archive, &resolved)
+                && let Some(reg) = parse_xlsx_table_xml(&xml)
+            {
+                assets.sheet_tables[sheet_idx].push(reg);
+            } else if rtype.ends_with("/pivotTable")
+                && let Some(xml) = read_zip_string(&mut archive, &resolved)
+                && let Some(reg) = parse_xlsx_pivot_xml(&xml)
+            {
+                assets.sheet_tables[sheet_idx].push(reg);
+            }
+        }
+    }
+    assets
+}
+
 // ==================== 通用工具函数 ====================
 
 #[inline]
